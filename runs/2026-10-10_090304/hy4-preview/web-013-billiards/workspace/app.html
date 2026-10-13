@@ -1,0 +1,461 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Playable Billiards Physics</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            background: #1a1a1a;
+            color: #fff;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            height: 100vh;
+            overflow: hidden;
+        }
+        h1 {
+            margin: 15px 0 5px 0;
+            font-size: 24px;
+            color: #f0f0f0;
+            text-shadow: 0 2px 4px rgba(0,0,0,0.5);
+        }
+        .instructions {
+            color: #ccc;
+            font-size: 15px;
+            margin-bottom: 15px;
+            text-align: center;
+            max-width: 800px;
+        }
+        canvas {
+            background: #000;
+            box-shadow: 0 10px 30px rgba(0,0,0,0.8);
+            border-radius: 10px;
+            cursor: crosshair;
+            max-width: 95vw;
+            max-height: 65vh;
+            touch-action: none; /* Prevent scrolling on touch devices while aiming */
+        }
+        .controls {
+            margin-top: 15px;
+        }
+        button {
+            background: #d4a373;
+            color: #3a2f24;
+            border: none;
+            padding: 10px 25px;
+            font-size: 16px;
+            font-weight: bold;
+            border-radius: 5px;
+            cursor: pointer;
+            box-shadow: 0 4px 6px rgba(0,0,0,0.4);
+            transition: background 0.2s, transform 0.1s;
+        }
+        button:hover {
+            background: #e6b887;
+        }
+        button:active {
+            transform: translateY(2px);
+            box-shadow: 0 2px 3px rgba(0,0,0,0.4);
+        }
+    </style>
+</head>
+<body>
+    <h1>Billiards Physics</h1>
+    <div class="instructions">
+        Press on the <b>white cue ball</b> and drag <b>backwards</b> to aim and set power. Release to shoot!
+    </div>
+    
+    <canvas id="gameCanvas"></canvas>
+    
+    <div class="controls">
+        <button onclick="initialRack()">Reset / Rack</button>
+    </div>
+
+    <script>
+        const W = 800;
+        const H = 400;
+        const R = 10;
+        const margin = 30;
+        const R_pocket = 18;
+        const friction = 200; // px/s^2 deceleration
+        const bounce = 0.8;   // wall restitution
+
+        const pockets = [
+            {x: 0, y: 0}, {x: W/2, y: 0}, {x: W, y: 0},
+            {x: 0, y: H}, {x: W/2, y: H}, {x: W, y: H}
+        ];
+
+        const ballColors = [
+            '#ffe119', '#4363d8', '#e6194b', '#911eb4', '#f58231', 
+            '#3cb44b', '#800000', '#222222', '#fabebe', '#bfef45', 
+            '#42d4f4', '#f032e6', '#a9a9a9', '#9a6324', '#808000'
+        ];
+
+        const canvas = document.getElementById('gameCanvas');
+        const ctx = canvas.getContext('2d');
+        canvas.width = W + margin * 2;
+        canvas.height = H + margin * 2;
+
+        let balls = [];
+        let isDragging = false;
+        let dragCueBall = null;
+        let mouseX = 0, mouseY = 0;
+        let animId = null;
+        let lastTime = 0;
+
+        function draw() {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+            // Outer wooden rail
+            ctx.fillStyle = '#4a2f1d';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            // Inner rail shadow
+            ctx.strokeStyle = '#2a1a0f';
+            ctx.lineWidth = 4;
+            ctx.strokeRect(2, 2, canvas.width - 4, canvas.height - 4);
+
+            // Felt surface
+            ctx.fillStyle = '#177245';
+            ctx.fillRect(margin, margin, W, H);
+
+            // Cushion shadow inside felt
+            ctx.strokeStyle = 'rgba(0,0,0,0.4)';
+            ctx.lineWidth = 6;
+            ctx.strokeRect(margin, margin, W, H);
+
+            // Pockets
+            ctx.fillStyle = '#0a0a0a';
+            for (let p of pockets) {
+                ctx.beginPath();
+                ctx.arc(p.x + margin, p.y + margin, R_pocket, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.strokeStyle = '#111';
+                ctx.lineWidth = 2;
+                ctx.stroke();
+            }
+
+            // Balls
+            for (let b of balls) {
+                if (b.potted) continue;
+
+                ctx.beginPath();
+                ctx.arc(b.x + margin, b.y + margin, R, 0, Math.PI * 2);
+                ctx.fillStyle = b.color;
+                ctx.fill();
+
+                // White number circle for object balls
+                if (!b.cue) {
+                    ctx.beginPath();
+                    ctx.arc(b.x + margin, b.y + margin, R * 0.6, 0, Math.PI * 2);
+                    ctx.fillStyle = '#f8f8f8';
+                    ctx.fill();
+                }
+
+                // 3D Specular Highlight
+                ctx.beginPath();
+                ctx.arc(b.x + margin - R*0.3, b.y + margin - R*0.3, R*0.3, 0, Math.PI*2);
+                ctx.fillStyle = 'rgba(255, 255, 255, 0.5)';
+                ctx.fill();
+            }
+
+            // Aiming mechanism
+            if (isDragging && dragCueBall && !dragCueBall.potted) {
+                let startX = dragCueBall.x + margin;
+                let startY = dragCueBall.y + margin;
+                let dx = dragCueBall.x - mouseX;
+                let dy = dragCueBall.y - mouseY;
+                let len = Math.hypot(dx, dy);
+
+                if (len > 0.1) {
+                    let dirX = dx / len;
+                    let dirY = dy / len;
+
+                    // Forward aim line (dotted)
+                    ctx.setLineDash([5, 5]);
+                    ctx.strokeStyle = 'rgba(255, 255, 255, 0.8)';
+                    ctx.lineWidth = 2;
+                    ctx.beginPath();
+                    ctx.moveTo(startX + dirX * R, startY + dirY * R);
+                    ctx.lineTo(startX + dirX * 300, startY + dirY * 300);
+                    ctx.stroke();
+                    ctx.setLineDash([]);
+
+                    // Cue stick representation
+                    let tipX = mouseX + margin;
+                    let tipY = mouseY + margin;
+                    let stickLength = 600;
+                    let endX = tipX - dirX * stickLength;
+                    let endY = tipY - dirY * stickLength;
+
+                    // Stick shadow
+                    ctx.beginPath();
+                    ctx.moveTo(tipX + 3, tipY + 3);
+                    ctx.lineTo(endX + 3, endY + 3);
+                    ctx.strokeStyle = 'rgba(0,0,0,0.5)';
+                    ctx.lineWidth = 6;
+                    ctx.stroke();
+
+                    // Stick body
+                    ctx.beginPath();
+                    ctx.moveTo(tipX, tipY);
+                    ctx.lineTo(endX, endY);
+                    ctx.strokeStyle = '#d4a373';
+                    ctx.lineWidth = 6;
+                    ctx.stroke();
+
+                    // Leather tip
+                    ctx.beginPath();
+                    ctx.moveTo(tipX, tipY);
+                    ctx.lineTo(tipX + dirX * 15, tipY + dirY * 15);
+                    ctx.strokeStyle = '#3a5a80';
+                    ctx.lineWidth = 6;
+                    ctx.stroke();
+                }
+            }
+        }
+
+        function getMousePos(e) {
+            let rect = canvas.getBoundingClientRect();
+            let scaleX = canvas.width / rect.width;
+            let scaleY = canvas.height / rect.height;
+            let clientX = e.touches ? e.touches[0].clientX : e.clientX;
+            let clientY = e.touches ? e.touches[0].clientY : e.clientY;
+            return {
+                x: (clientX - rect.left) * scaleX - margin,
+                y: (clientY - rect.top) * scaleY - margin
+            };
+        }
+
+        function handleDown(e) {
+            let pos = getMousePos(e);
+            mouseX = pos.x;
+            mouseY = pos.y;
+            
+            let cue = balls.find(b => b.cue && !b.potted);
+            if (cue && Math.hypot(cue.x - mouseX, cue.y - mouseY) < R * 3) {
+                isDragging = true;
+                dragCueBall = cue;
+                draw();
+            }
+        }
+
+        function handleMove(e) {
+            if (!isDragging) return;
+            e.preventDefault();
+            let pos = getMousePos(e);
+            mouseX = pos.x;
+            mouseY = pos.y;
+            draw();
+        }
+
+        function handleUp(e) {
+            if (!isDragging) return;
+            isDragging = false;
+            let dx = dragCueBall.x - mouseX;
+            let dy = dragCueBall.y - mouseY;
+            window.sim.shoot(dx * 5, dy * 5); // Scale drag distance to velocity
+            dragCueBall = null;
+            draw();
+        }
+
+        canvas.addEventListener('mousedown', handleDown);
+        canvas.addEventListener('mousemove', handleMove);
+        window.addEventListener('mouseup', handleUp);
+        canvas.addEventListener('touchstart', handleDown, {passive: false});
+        canvas.addEventListener('touchmove', handleMove, {passive: false});
+        window.addEventListener('touchend', handleUp);
+
+        function initialRack() {
+            let newBalls = [{x: W/4, y: H/2, cue: true}];
+            let apexX = W * 0.75;
+            let apexY = H / 2;
+            let d = 2 * R + 0.1; // tiny gap to prevent initial overlap explosions
+            for (let row = 0; row < 5; row++) {
+                for (let col = 0; col <= row; col++) {
+                    let x = apexX + row * (d * Math.sqrt(3)/2);
+                    let y = apexY + (col - row/2) * d;
+                    newBalls.push({x: x, y: y});
+                }
+            }
+            window.sim.reset(newBalls);
+        }
+
+        window.sim = {
+            W: W,
+            H: H,
+            R: R,
+            
+            reset: function(inputBalls) {
+                balls = inputBalls.map(b => ({
+                    x: b.x,
+                    y: b.y,
+                    vx: b.vx || 0,
+                    vy: b.vy || 0,
+                    cue: !!b.cue,
+                    potted: false
+                }));
+                let cIdx = 0;
+                for (let b of balls) {
+                    if (!b.cue) {
+                        b.color = ballColors[cIdx++ % ballColors.length];
+                    } else {
+                        b.color = '#ffffff';
+                    }
+                }
+                draw();
+            },
+
+            step: function(dt) {
+                const maxStep = 1 / 120; // fixed inner timestep for determinism
+                let remaining = dt;
+                
+                while (remaining > 0) {
+                    let stepDt = Math.min(remaining, maxStep);
+                    
+                    // 1. Move balls
+                    for (let b of balls) {
+                        if (!b.potted) {
+                            b.x += b.vx * stepDt;
+                            b.y += b.vy * stepDt;
+                        }
+                    }
+                    
+                    // 2. Resolve ball-to-ball collisions (3 passes for cluster stability)
+                    for (let pass = 0; pass < 3; pass++) {
+                        for (let i = 0; i < balls.length; i++) {
+                            for (let j = i + 1; j < balls.length; j++) {
+                                let b1 = balls[i];
+                                let b2 = balls[j];
+                                if (b1.potted || b2.potted) continue;
+                                
+                                let dx = b2.x - b1.x;
+                                let dy = b2.y - b1.y;
+                                let dist = Math.hypot(dx, dy);
+                                
+                                if (dist < 2 * R) {
+                                    if (dist === 0) { dx = 0.001; dy = 0.001; dist = 0.001414; }
+                                    let nx = dx / dist;
+                                    let ny = dy / dist;
+                                    
+                                    // Position separation
+                                    let overlap = 2 * R - dist;
+                                    b1.x -= nx * overlap / 2;
+                                    b1.y -= ny * overlap / 2;
+                                    b2.x += nx * overlap / 2;
+                                    b2.y += ny * overlap / 2;
+                                    
+                                    // Velocity impulse
+                                    let dvx = b2.vx - b1.vx;
+                                    let dvy = b2.vy - b1.vy;
+                                    let dotProduct = dvx * nx + dvy * ny;
+                                    
+                                    if (dotProduct < 0) {
+                                        // Perfect elastic collision (mass=1, e=1)
+                                        b1.vx += dotProduct * nx;
+                                        b1.vy += dotProduct * ny;
+                                        b2.vx -= dotProduct * nx;
+                                        b2.vy -= dotProduct * ny;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    
+                    // 3. Check pockets (before walls so balls fall in cleanly)
+                    for (let b of balls) {
+                        if (b.potted) continue;
+                        for (let p of pockets) {
+                            if (Math.hypot(b.x - p.x, b.y - p.y) < R_pocket) {
+                                b.potted = true;
+                                b.vx = 0;
+                                b.vy = 0;
+                                break;
+                            }
+                        }
+                    }
+                    
+                    // 4. Resolve wall collisions
+                    for (let b of balls) {
+                        if (b.potted) continue;
+                        if (b.x < R) { b.x = R; if (b.vx < 0) b.vx *= -bounce; }
+                        else if (b.x > W - R) { b.x = W - R; if (b.vx > 0) b.vx *= -bounce; }
+                        
+                        if (b.y < R) { b.y = R; if (b.vy < 0) b.vy *= -bounce; }
+                        else if (b.y > H - R) { b.y = H - R; if (b.vy > 0) b.vy *= -bounce; }
+                    }
+                    
+                    // 5. Apply rolling friction
+                    for (let b of balls) {
+                        if (b.potted) continue;
+                        let speed = Math.hypot(b.vx, b.vy);
+                        if (speed > 0) {
+                            let drop = friction * stepDt;
+                            let newSpeed = Math.max(0, speed - drop);
+                            let ratio = newSpeed / speed;
+                            b.vx *= ratio;
+                            b.vy *= ratio;
+                        }
+                    }
+                    
+                    remaining -= stepDt;
+                }
+                draw();
+            },
+
+            state: function() {
+                return balls.map(b => ({
+                    x: b.x,
+                    y: b.y,
+                    vx: b.vx,
+                    vy: b.vy,
+                    potted: b.potted,
+                    cue: b.cue
+                }));
+            },
+
+            shoot: function(vx, vy) {
+                let cue = balls.find(b => b.cue && !b.potted);
+                if (cue) {
+                    cue.vx = vx;
+                    cue.vy = vy;
+                }
+            },
+
+            pause: function() {
+                if (animId) {
+                    cancelAnimationFrame(animId);
+                    animId = null;
+                }
+            },
+
+            resume: function() {
+                if (!animId) {
+                    lastTime = 0;
+                    animId = requestAnimationFrame(loop);
+                }
+            }
+        };
+
+        function loop(time) {
+            if (!lastTime) lastTime = time;
+            let dt = (time - lastTime) / 1000;
+            lastTime = time;
+            
+            // Cap dt to prevent huge simulation jumps if tab loses focus
+            if (dt > 0.1) dt = 0.1;
+            
+            window.sim.step(dt);
+            animId = requestAnimationFrame(loop);
+        }
+
+        window.onload = () => {
+            initialRack();
+            window.sim.resume();
+        };
+    </script>
+</body>
+</html>

@@ -1,0 +1,390 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Maze Explorers</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, sans-serif; }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: #101622;
+      color: #eef3ff;
+      display: flex;
+      justify-content: center;
+    }
+    main { width: min(100%, 760px); padding: 20px 16px 32px; }
+    h1 { margin: 0 0 5px; font-size: 1.7rem; }
+    p { margin: 0 0 18px; color: #aebbd0; }
+    .bar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px 22px;
+      margin-bottom: 14px;
+    }
+    .stat { font-size: 1.05rem; }
+    .stat strong { font-variant-numeric: tabular-nums; color: #fff; }
+    button {
+      border: 1px solid #6385b5;
+      border-radius: 8px;
+      background: #244064;
+      color: white;
+      font: inherit;
+      padding: 8px 13px;
+      cursor: pointer;
+    }
+    button:hover { background: #30527e; }
+    button:focus-visible { outline: 3px solid #f9cb66; outline-offset: 2px; }
+    #maze {
+      display: block;
+      width: min(100%, 652px);
+      height: auto;
+      aspect-ratio: 1;
+      background: #182338;
+      border-radius: 12px;
+      box-shadow: 0 12px 35px #0006;
+    }
+    .key {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+      max-width: 652px;
+      margin-top: 15px;
+    }
+    .key span {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      min-width: 48px;
+      color: #b9c6d9;
+      font-size: 12px;
+    }
+    .key span.done { color: #fff; }
+    .key i { width: 10px; height: 10px; border-radius: 50%; display: inline-block; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Maze Explorers</h1>
+    <p>Twenty-four explorers discover their own way through a new maze.</p>
+    <div class="bar">
+      <div class="stat">Finished: <strong id="completed">0</strong> / 24</div>
+      <div class="stat">Ticks: <strong id="timer">0</strong></div>
+      <button id="reset" type="button">New maze</button>
+      <button id="pause" type="button">Pause</button>
+    </div>
+    <canvas id="maze" width="652" height="652" aria-label="Maze with moving colored explorers"></canvas>
+    <div class="key" id="key" aria-label="Explorer colors"></div>
+  </main>
+
+  <script>
+    (() => {
+      "use strict";
+
+      const ROWS = 19, COLS = 19, COUNT = 24;
+      const CELL = 32, PAD = 22, STEP_MS = 70;
+      const dr = [-1, 0, 1, 0];
+      const dc = [0, 1, 0, -1];
+      const names = ["n", "e", "s", "w"];
+      const canvas = document.getElementById("maze");
+      const ctx = canvas.getContext("2d");
+      const timerEl = document.getElementById("timer");
+      const completedEl = document.getElementById("completed");
+      const pauseButton = document.getElementById("pause");
+      const keyEl = document.getElementById("key");
+
+      const permutations = [];
+      function makePermutations(prefix, remaining) {
+        if (!remaining.length) {
+          permutations.push(prefix);
+          return;
+        }
+        for (let i = 0; i < remaining.length; i++) {
+          makePermutations(
+            prefix.concat(remaining[i]),
+            remaining.filter((_, j) => j !== i)
+          );
+        }
+      }
+      makePermutations([], [0, 1, 2, 3]);
+
+      function rng(seed) {
+        let state = seed >>> 0;
+        return () => {
+          state = (state + 0x6D2B79F5) | 0;
+          let x = Math.imul(state ^ (state >>> 15), 1 | state);
+          x ^= x + Math.imul(x ^ (x >>> 7), 61 | x);
+          return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
+        };
+      }
+
+      function shuffle(array, random) {
+        for (let i = array.length - 1; i > 0; i--) {
+          const j = Math.floor(random() * (i + 1));
+          [array[i], array[j]] = [array[j], array[i]];
+        }
+        return array;
+      }
+
+      function cellKey(r, c) { return r * COLS + c; }
+      function point(r, c) { return { r, c }; }
+      function center(r, c) {
+        return { x: PAD + (c + 0.5) * CELL, y: PAD + (r + 0.5) * CELL };
+      }
+
+      function buildMaze(random, spawn) {
+        const cells = Array.from({ length: ROWS * COLS }, () => [true, true, true, true]);
+        const visited = new Set([cellKey(spawn.r, spawn.c)]);
+        const stack = [{ r: spawn.r, c: spawn.c, depth: 0 }];
+        let farthest = { ...spawn, depth: 0 };
+
+        while (stack.length) {
+          const current = stack[stack.length - 1];
+          const choices = [];
+          for (let d = 0; d < 4; d++) {
+            const r = current.r + dr[d], c = current.c + dc[d];
+            if (r >= 0 && r < ROWS && c >= 0 && c < COLS &&
+                !visited.has(cellKey(r, c))) {
+              choices.push(d);
+            }
+          }
+          if (!choices.length) {
+            stack.pop();
+            continue;
+          }
+          const d = choices[Math.floor(random() * choices.length)];
+          const r = current.r + dr[d], c = current.c + dc[d];
+          cells[cellKey(current.r, current.c)][d] = false;
+          cells[cellKey(r, c)][(d + 2) % 4] = false;
+          visited.add(cellKey(r, c));
+          const next = { r, c, depth: current.depth + 1 };
+          if (next.depth > farthest.depth) farthest = next;
+          stack.push(next);
+        }
+        return { cells, exit: point(farthest.r, farthest.c) };
+      }
+
+      let cells = [];
+      let states = [];
+      let visuals = [];
+      let completed = 0;
+      let running = true;
+
+      const game = {
+        elapsed: 0,
+        size: { rows: ROWS, cols: COLS },
+        spawn: point(Math.floor(ROWS / 2), Math.floor(COLS / 2)),
+        exit: point(0, 0),
+        bots: [],
+        walls(r, c) {
+          if (!Number.isInteger(r) || !Number.isInteger(c) ||
+              r < 0 || r >= ROWS || c < 0 || c >= COLS) return null;
+          const w = cells[cellKey(r, c)];
+          return { n: w[0], e: w[1], s: w[2], w: w[3] };
+        },
+        tick(n = 1) {
+          if (!Number.isFinite(n) || n < 0) return;
+          const ticks = Math.floor(n);
+          for (let t = 0; t < ticks && completed < COUNT; t++) {
+            game.elapsed++;
+            const now = performance.now();
+            for (let i = 0; i < COUNT; i++) {
+              if (game.bots[i].finishTick !== null) continue;
+              const before = visualPosition(i, now);
+              advanceBot(i);
+              const last = game.bots[i].path.at(-1);
+              const target = botPosition(i, last.r, last.c);
+              visuals[i] = { from: before, to: target, start: now };
+            }
+          }
+          timerEl.textContent = String(game.elapsed);
+          completedEl.textContent = String(completed);
+          updateKey();
+          requestAnimationFrame(draw);
+        },
+        reset(seed) {
+          const numericSeed = typeof seed === "number" && Number.isFinite(seed)
+            ? seed >>> 0
+            : (Math.random() * 4294967296) >>> 0;
+          const random = rng(numericSeed);
+          const built = buildMaze(random, game.spawn);
+          cells = built.cells;
+          game.exit = built.exit;
+          game.elapsed = 0;
+          completed = 0;
+          game.bots = [];
+          states = [];
+          visuals = [];
+
+          const orders = shuffle(permutations.map(p => p.slice()), random);
+          for (let i = 0; i < COUNT; i++) {
+            const bot = {
+              path: [point(game.spawn.r, game.spawn.c)],
+              deadEnds: [],
+              finishTick: null
+            };
+            const state = {
+              visited: new Set([cellKey(game.spawn.r, game.spawn.c)]),
+              random: rng((numericSeed ^ Math.imul(i + 1, 0x9E3779B9)) >>> 0),
+              baseOrder: orders[i],
+              stack: []
+            };
+            state.stack.push(frameFor(state, game.spawn.r, game.spawn.c, true));
+            game.bots.push(bot);
+            states.push(state);
+            const p = botPosition(i, game.spawn.r, game.spawn.c);
+            visuals.push({ from: p, to: p, start: performance.now() });
+          }
+          running = true;
+          pauseButton.textContent = "Pause";
+          timerEl.textContent = "0";
+          completedEl.textContent = "0";
+          updateKey();
+          draw();
+        }
+      };
+
+      function frameFor(state, r, c, first = false) {
+        // A bot senses the four walls only when it enters this cell.
+        const sensedWalls = cells[cellKey(r, c)].slice();
+        const order = first
+          ? state.baseOrder.slice()
+          : shuffle(state.baseOrder.slice(), state.random);
+        return { r, c, sensedWalls, order, next: 0 };
+      }
+
+      function advanceBot(i) {
+        const bot = game.bots[i];
+        const state = states[i];
+        const frame = state.stack[state.stack.length - 1];
+
+        while (frame.next < 4) {
+          const d = frame.order[frame.next++];
+          if (frame.sensedWalls[d]) continue;
+          const r = frame.r + dr[d], c = frame.c + dc[d];
+          const key = cellKey(r, c);
+          if (state.visited.has(key)) continue;
+
+          state.visited.add(key);
+          bot.path.push(point(r, c));
+          state.stack.push(frameFor(state, r, c));
+          if (r === game.exit.r && c === game.exit.c) {
+            bot.finishTick = game.elapsed;
+            completed++;
+          }
+          return;
+        }
+
+        // This branch has no unexplored passage. Record it and traverse its
+        // parent edge once more. In a perfect maze, no edge is used a third time.
+        bot.deadEnds.push(point(frame.r, frame.c));
+        state.stack.pop();
+        if (state.stack.length) {
+          const parent = state.stack[state.stack.length - 1];
+          bot.path.push(point(parent.r, parent.c));
+        }
+      }
+
+      function botPosition(i, r, c) {
+        const p = center(r, c);
+        const angle = i * 2.399963229728653;
+        const radius = i === 0 ? 0 : 4.7;
+        return {
+          x: p.x + Math.cos(angle) * radius,
+          y: p.y + Math.sin(angle) * radius
+        };
+      }
+
+      function visualPosition(i, now) {
+        const v = visuals[i];
+        const t = Math.min(1, Math.max(0, (now - v.start) / STEP_MS));
+        const eased = t * t * (3 - 2 * t);
+        return {
+          x: v.from.x + (v.to.x - v.from.x) * eased,
+          y: v.from.y + (v.to.y - v.from.y) * eased
+        };
+      }
+
+      function color(i) {
+        return `hsl(${(i * 137.508) % 360} 88% 65%)`;
+      }
+
+      function updateKey() {
+        keyEl.innerHTML = game.bots.map((bot, i) =>
+          `<span class="${bot.finishTick === null ? "" : "done"}"><i style="background:${color(i)}"></i>${i + 1}${bot.finishTick === null ? "" : " ✓"}</span>`
+        ).join("");
+      }
+
+      function draw() {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.fillStyle = "#182338";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        const spawn = center(game.spawn.r, game.spawn.c);
+        const exit = center(game.exit.r, game.exit.c);
+        ctx.fillStyle = "#254469";
+        ctx.fillRect(spawn.x - 12, spawn.y - 12, 24, 24);
+        ctx.fillStyle = "#b68a30";
+        ctx.fillRect(exit.x - 12, exit.y - 12, 24, 24);
+        ctx.fillStyle = "#fff0ba";
+        ctx.font = "bold 8px system-ui";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText("EXIT", exit.x, exit.y);
+
+        ctx.strokeStyle = "#dbe7fa";
+        ctx.lineWidth = 2.5;
+        ctx.lineCap = "square";
+        ctx.beginPath();
+        for (let r = 0; r < ROWS; r++) {
+          for (let c = 0; c < COLS; c++) {
+            const w = cells[cellKey(r, c)];
+            const x = PAD + c * CELL, y = PAD + r * CELL;
+            if (w[0]) { ctx.moveTo(x, y); ctx.lineTo(x + CELL, y); }
+            if (w[3]) { ctx.moveTo(x, y); ctx.lineTo(x, y + CELL); }
+            if (r === ROWS - 1 && w[2]) {
+              ctx.moveTo(x, y + CELL); ctx.lineTo(x + CELL, y + CELL);
+            }
+            if (c === COLS - 1 && w[1]) {
+              ctx.moveTo(x + CELL, y); ctx.lineTo(x + CELL, y + CELL);
+            }
+          }
+        }
+        ctx.stroke();
+
+        const now = performance.now();
+        for (let i = 0; i < COUNT; i++) {
+          const p = visualPosition(i, now);
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, 5, 0, Math.PI * 2);
+          ctx.fillStyle = color(i);
+          ctx.fill();
+          ctx.lineWidth = 1.25;
+          ctx.strokeStyle = "#102033";
+          ctx.stroke();
+        }
+      }
+
+      document.getElementById("reset").addEventListener("click", () => game.reset());
+      pauseButton.addEventListener("click", () => {
+        running = !running;
+        pauseButton.textContent = running ? "Pause" : "Resume";
+      });
+      setInterval(() => {
+        if (running && completed < COUNT) game.tick(1);
+      }, STEP_MS);
+      function animate() {
+        draw();
+        requestAnimationFrame(animate);
+      }
+
+      window.game = game;
+      game.reset();
+      requestAnimationFrame(animate);
+    })();
+  </script>
+</body>
+</html>

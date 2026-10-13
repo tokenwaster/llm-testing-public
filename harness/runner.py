@@ -22,6 +22,38 @@ class SpendRefused(Exception):
     pass
 
 
+def _owner() -> dict:
+    import os
+    import socket
+    from .util import process_started
+    return {"host": socket.gethostname(), "pid": os.getpid(),
+            "started": process_started(os.getpid())}
+
+
+def _owner_gone(manifest: dict) -> bool:
+    import socket
+    from .util import process_alive
+    owner = manifest.get("owner") or {}
+    if not owner.get("pid") or owner.get("host") != socket.gethostname():
+        return False
+    return not process_alive(owner["pid"], owner.get("started"))
+
+
+def _close_orphan(run_dir: Path, manifest: dict) -> None:
+    import re
+    last = None
+    try:
+        for line in (run_dir / "run.log").read_text(encoding="utf-8").splitlines():
+            m = re.match(r"(\d{4}-\d\d-\d\dT\S+)\s", line)
+            if m:
+                last = m.group(1)
+    except OSError:
+        pass
+    manifest["finished"] = last or now_iso()
+    manifest["stopped_reason"] = manifest.get("stopped_reason") or "interrupted"
+    write_json(run_dir / "run.json", manifest)
+
+
 def active_run() -> str | None:
     from .util import read_json
     for base in (config.RUNS_DIR, getattr(config, "SCOUTS_DIR", None),
@@ -32,6 +64,9 @@ def active_run() -> str | None:
         for run_dir in sorted(p for p in base.iterdir() if p.is_dir()):
             manifest = read_json(run_dir / "run.json", {})
             if manifest and not manifest.get("finished"):
+                if _owner_gone(manifest):
+                    _close_orphan(run_dir, manifest)
+                    continue
                 return run_dir.name
     return None
 
@@ -96,6 +131,22 @@ def measured_window_need(model: str, task: str) -> float | None:
     return _WINDOW_NEED.get((model, task))
 
 
+def _same_delivery(m: Model, used: dict, want: dict) -> bool:
+    """True when a result's recorded sampling reached the model the same way the
+    current config would: keys the route never accepted, or sampling the model
+    ignores entirely, change nothing about the result."""
+    if used == want or not m.sampling_settable:
+        return True
+    if used in (m.sampling_equivalent or []):
+        return True
+    from .catalog import route_params
+    allowed = route_params(m, fetch=False)
+    if allowed is None:
+        return False
+    keep = lambda d: {k: v for k, v in d.items() if k in allowed}
+    return keep(used) == keep(want)
+
+
 def sampling_drift(models=None) -> dict[str, dict]:
     from .registry import load_models
     from .tasks import load_tasks
@@ -119,11 +170,10 @@ def sampling_drift(models=None) -> dict[str, dict]:
             if used is None:
                 unverified += 1
                 continue
-            want = m.sampling_payload(task.category)
-            if used != want:
-                mismatch.append(tid)
-            else:
+            if _same_delivery(m, used, m.sampling_payload(task.category)):
                 current += 1
+            else:
+                mismatch.append(tid)
         out[m.name] = {"mismatch": len(mismatch),
                        "mismatch_tasks": sorted(mismatch),
                        "unverified": unverified, "current": current,
@@ -308,6 +358,16 @@ def env_snapshot() -> dict:
     return env
 
 
+def _attempt_note(task: Task, n: int, rec: dict, then: str) -> str:
+    secs = (f" after {rec['total_ms'] / 1000:.0f}s" if rec.get("total_ms") else "")
+    toks = (f", {rec['tokens_out']:,} tokens out" if rec.get("tokens_out") else "")
+    why = str(rec.get("error") or "").split(" - ")[0].split(";")[0][:140]
+    nxt = (f" (attempt {n + 1} of {task.max_retries + 1})"
+           if then == "retrying" else "")
+    return (f"   {task.id}: attempt {n} failed [{rec.get('error_kind')}]{secs}{toks}"
+            f" - {why} -> {then}{nxt}")
+
+
 class TaskRunner:
     def __init__(self, run_dir: Path, model: Model, adapter: BaseAdapter,
                  cancel=None):
@@ -315,6 +375,15 @@ class TaskRunner:
         self.model = model
         self.adapter = adapter
         self.cancel = cancel
+        self.progress = None
+
+    def _say(self, msg: str) -> None:
+        say = getattr(self, "progress", None)
+        if say:
+            try:
+                say(msg)
+            except Exception:
+                pass
 
     def _cancelled(self) -> bool:
         return self.cancel is not None and self.cancel.is_set()
@@ -366,9 +435,13 @@ class TaskRunner:
                         "retry_after": getattr(e, "retry_after", None),
                         "total_ms": None,
                         "ttft_ms": None, "tokens_in": None, "tokens_out": None})
+            if e.stream:
+                rec["stream"] = e.stream
             self._log(task_dir, "error", {"attempt": n, "kind": e.kind,
                                           "retryable": e.retryable,
-                                          "message": str(e)})
+                                          "message": str(e),
+                                          **({"stream": e.stream}
+                                             if e.stream else {})})
             return None, rec
         rec.update({
             "error": None, "error_kind": None,
@@ -407,7 +480,13 @@ class TaskRunner:
             res, rec = self._attempt(task_dir, messages, system, tools, task.timeout_s,
                                      len(attempts) + 1)
             attempts.append(rec)
+            last_try = n == task.max_retries + 1
             if res is None:
+                if rec.get("retryable") and rec.get("error_kind") != "usage_limit":
+                    self._say(_attempt_note(task, n, rec,
+                                            "giving up" if last_try else "retrying"))
+                elif rec.get("error_kind") != "usage_limit":
+                    self._say(_attempt_note(task, n, rec, "not retryable, giving up"))
                 if rec.get("error_kind") == "usage_limit":
                     raise UsageLimitReached(rec.get("reset_at"),
                                             rec.get("reset_hint", ""))
@@ -436,7 +515,10 @@ class TaskRunner:
                     if runaway:
                         runaway_retries += 1
                         if runaway_retries > 1:
+                            self._say(_attempt_note(task, n, rec, "giving up"))
                             return None
+                    self._say(_attempt_note(task, n, rec,
+                                            "giving up" if last_try else "retrying"))
                     continue
             return res
         last = attempts[-1] if attempts else {}
@@ -588,9 +670,13 @@ class TaskRunner:
         except AdapterError as e:
             rec.update({"error": str(e), "error_kind": e.kind, "total_ms": None,
                         "ttft_ms": None, "tokens_in": None, "tokens_out": None})
+            if e.stream:
+                rec["stream"] = e.stream
             attempts.append(rec)
             self._log(task_dir, "error", {"attempt": 1, "kind": e.kind,
-                                          "message": str(e)})
+                                          "message": str(e),
+                                          **({"stream": e.stream}
+                                             if e.stream else {})})
             if e.kind == "usage_limit":
                 raise UsageLimitReached(e.reset_at, e.reset_hint)
             return 0, "", "error"
@@ -700,11 +786,13 @@ def _ctx_bucket(need: int) -> int:
     return max(_CTX_CHUNK, math.ceil(need / _CTX_CHUNK) * _CTX_CHUNK)
 
 
-def context_buckets(model: Model, tasks: list[Task]) -> list[tuple]:
-    cap = model.context_length or 0
+def context_buckets(model: Model, tasks: list[Task], fit: dict | None = None) -> list[tuple]:
+    cap = model.context_length or (fit or {}).get("max_context") or 0
+    rows = (fit or {}).get("tasks") or {}
     groups: dict[int, list] = {}
     for t in tasks:
-        need = len(t.prompt) // 3 + model.max_tokens + 1024
+        need = (rows[t.id]["need"] + 1024 if t.id in rows
+                else len(t.prompt) // 3 + model.max_tokens + 1024)
         ctx = _ctx_bucket(max(need, 4096))
         if cap:
             ctx = min(ctx, cap)
@@ -742,8 +830,69 @@ def _bucket_offload(fp: dict | None, ctx: int, vram_mb) -> str:
     return "max" if need_gb <= safe_gb else "auto"
 
 
-def load_plan(model: Model, tasks: list[Task], footprint=None, vram_mb=None) -> list[tuple]:
-    buckets = context_buckets(model, tasks)
+def _log_context_plan(model: Model, tasks: list[Task], fit: dict, progress) -> None:
+    from .ctxfit import describe
+    mx, rows = fit.get("max_context"), fit.get("tasks") or {}
+    src = f" ({fit['max_source']})" if fit.get("max_source") else ""
+    big = max(rows.items(), key=lambda kv: kv[1]["need"], default=None)
+    head = (f"[{model.name}] context: max {mx:,}{src}" if mx
+            else f"[{model.name}] context: max unknown")
+    if big:
+        head += f"; largest need {big[0]} {describe(big[1], mx)}"
+    progress(head)
+    for tid, row in sorted(rows.items(), key=lambda kv: -kv[1]["need"]):
+        if row["verdict"] in ("too-big", "no-room", "tight"):
+            progress(f"[{model.name}]   {tid}: {describe(row, mx)}")
+
+
+def _record_context(task_dir: Path, m: dict, fit: dict | None, task_id: str,
+                    loaded: int | None) -> None:
+    from .util import read_json
+    row = ((fit or {}).get("tasks") or {}).get(task_id)
+    if not row or not m:
+        return
+    actual = next((a.get("tokens_in") for a in m.get("attempts") or []
+                   if a.get("tokens_in")), None)
+    m["context"] = {"predicted_input": row["input"], "needed": row["need"],
+                    "basis": row["basis"], "verdict": row["verdict"],
+                    "loaded": loaded, "model_max": fit.get("max_context"),
+                    "model_max_source": fit.get("max_source") or None,
+                    "actual_input": actual if m.get("turns") == 1 else None}
+    path = task_dir / "metrics.json"
+    disk = read_json(path, {})
+    if disk:
+        disk["context"] = m["context"]
+        write_json(path, disk)
+
+
+def _start_ctx(fit: dict | None, task_id: str) -> str:
+    from .ctxfit import tok
+    row = ((fit or {}).get("tasks") or {}).get(task_id)
+    if not row:
+        return ""
+    flag = "" if row["verdict"] == "fits" else f" [{row['verdict']}]"
+    return f", ~{tok(row['input'])} tokens in{flag}"
+
+
+def _context_str(c: dict | None) -> str:
+    if not c:
+        return ""
+    from .ctxfit import tok
+    s = f", ctx in ~{tok(c['predicted_input'])} pred"
+    if c.get("actual_input"):
+        s += f" / {c['actual_input']:,} actual"
+    if c.get("loaded"):
+        s += f" · loaded {c['loaded']:,}"
+    if c.get("model_max"):
+        s += f" · max {c['model_max']:,}"
+    if c["verdict"] != "fits":
+        s += f" [{c['verdict']}]"
+    return s
+
+
+def load_plan(model: Model, tasks: list[Task], footprint=None, vram_mb=None,
+              fit: dict | None = None) -> list[tuple]:
+    buckets = context_buckets(model, tasks, fit)
     max_tasks, max_ctx, groups = [], 0, []
     for ctx, g in buckets:
         if _bucket_offload(footprint, ctx, vram_mb) == "max":
@@ -805,6 +954,8 @@ def run_model_cycles(run_dirs: list[Path], model: Model, tasks: list[Task],
     per_task_predicted = (predicted or {}).get(model.name, {})
     adapter = make_adapter(model)
     runners = [TaskRunner(rd, model, adapter, cancel=cancel) for rd in run_dirs]
+    for r in runners:
+        r.progress = lambda msg: progress(f"[{model.name}] {msg}")
     n_cycles = len(runners)
     progress(f"[{model.name}] start ({model.provider}"
              f"{', local' if model.local else ''}"
@@ -831,8 +982,16 @@ def run_model_cycles(run_dirs: list[Path], model: Model, tasks: list[Task],
             lms_ctl = bool(lms.lms_exe())
         _fp = gguf.footprint(model.model) if lms_ctl else None
         _vram = _gpu_vram_mb() if lms_ctl else None
-        plan = (load_plan(model, tasks, _fp, _vram) if lms_ctl
+        try:
+            from . import ctxfit
+            ctx_fit = ctxfit.plan([model], tasks)[model.name]
+        except Exception as e:
+            ctx_fit = None
+            progress(f"[{model.name}] context prediction unavailable: {e}")
+        plan = (load_plan(model, tasks, _fp, _vram, ctx_fit) if lms_ctl
                 else [(0, "auto", list(tasks))])
+        if ctx_fit:
+            _log_context_plan(model, tasks, ctx_fit, progress)
 
         def _skipped(t: Task) -> bool:
             return (t.tier >= 2 and not model.supports_tools
@@ -894,7 +1053,14 @@ def run_model_cycles(run_dirs: list[Path], model: Model, tasks: list[Task],
                     progress(f"[{model.name}] cycle {cycle + 1}/{n_cycles} @ "
                              f"context {bctx:,} ({len(live)} task(s)) "
                              f"-> {run_dir.name}")
-                for task in live:
+                for i_task, task in enumerate(live, 1):
+                    progress(f"[{model.name}] > {task.id} started "
+                             f"({i_task}/{len(live)}"
+                             f"{f', cycle {cycle + 1}/{n_cycles}' if n_cycles > 1 else ''})"
+                             f" - {getattr(task, 'category', '?')}, "
+                             f"{getattr(task, 'timeout_s', '?')}s limit, "
+                             f"up to {getattr(task, 'max_retries', 0) + 1} attempt(s)"
+                             f"{_start_ctx(ctx_fit, task.id)}")
                     if cancel is not None and cancel.is_set():
                         progress(f"[{model.name}] stopped by user — remaining "
                                  f"tasks skipped")
@@ -902,6 +1068,8 @@ def run_model_cycles(run_dirs: list[Path], model: Model, tasks: list[Task],
                     try:
                         m = runner.run_task(task)
                         rl_streak = 0
+                        _record_context(run_dir / model.name / task.id, m, ctx_fit,
+                                        task.id, loaded_ctx if lms_ctl else None)
                         if spend is not None:
                             spend.add(m.get("cost_usd"))
                     except RequestRejected as rr:
@@ -1013,7 +1181,8 @@ def run_model_cycles(run_dirs: list[Path], model: Model, tasks: list[Task],
                     progress(f"[{model.name}] {task.id}: {m['status']}, {score_str}, "
                              f"{m['wall_ms'] / 1000:.1f}s, "
                              f"tok {m['tokens_in'] or '?'}/{m['tokens_out'] or '?'}, "
-                             f"retries {m['n_retries']}{pred_str}{actual_str}")
+                             f"retries {m['n_retries']}{pred_str}{actual_str}"
+                             f"{_context_str(m.get('context'))}")
         progress(f"[{model.name}] done")
     finally:
         if sampler:
@@ -1208,6 +1377,7 @@ def _manifest(models, tasks, run_dir: Path, tag: str, parallel: bool,
         "tasks": [{"id": t.id, "hash": t.content_hash, "tier": t.tier,
                    "category": t.category} for t in tasks],
         "cost_forecast": forecast,
+        "owner": _owner(),
         "finished": None,
     }
     if n_cycles > 1:

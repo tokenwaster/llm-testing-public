@@ -24,10 +24,11 @@ def test_the_deadline_message_reports_the_think_channel():
     for fn in (OpenAICompatAdapter._chat_stream, AnthropicAdapter._chat_stream,
                adapters._stream_claude_cli):
         src = inspect.getsource(fn)
-        assert "think_timeout" in src, fn
-        assert "chars of reasoning" in src, fn
-        assert "nothing\n                            f\"arrived at all" in src \
-            or "nothing" in src, fn
+        assert "progress.deadline_error(" in src, fn
+        assert "progress.feed(" in src, fn
+        assert "nothing" in src, fn
+    shared = inspect.getsource(adapters._StreamProgress.deadline_error)
+    assert "think_timeout" in shared and "chars of reasoning" in shared
 
 
 def test_a_think_timeout_is_charged_to_the_model_not_infra():
@@ -79,4 +80,4 @@ def test_the_claude_cli_counts_thinking_blocks():
     from harness import adapters
     src = inspect.getsource(adapters._stream_claude_cli)
     assert '"thinking"' in src and "think_chars" in src
-    assert "think_timeout" in src
+    assert "progress.deadline_error(" in src

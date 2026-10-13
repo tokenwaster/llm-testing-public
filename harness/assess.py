@@ -63,6 +63,9 @@ CATEGORIES = {
     "timeout": ("infra", "the request timed out"),
     "think-timeout": ("model", "spent the whole time budget reasoning and "
                                "never produced an answer"),
+    "stream-stall": ("infra", "the provider stopped delivering tokens well "
+                              "before the deadline — the stream stalled, the "
+                              "model was not still generating"),
     "context-overflow": ("known-limit", "prompt exceeded the model's usable "
                          "context window — expected, config-visible"),
     "unknown-error": ("infra", "errored for an unclassified reason"),
@@ -201,6 +204,12 @@ def classify(result: dict, tdef, cfg: dict, suspect: dict | None = None) -> dict
     if "request_rejected" in kinds or "auth" in kinds:
         return pack("request-rejected", str(last.get("error") or "")[:120])
     if errored and "think_timeout" in kinds:
+        stream = next((a.get("stream") for a in reversed(attempts)
+                       if a.get("error_kind") == "think_timeout"), None) or {}
+        if stream.get("stalled"):
+            return pack("stream-stall",
+                        f"no tokens for the last {stream.get('silent_tail_s')}s "
+                        f"(last token at {stream.get('last_token_s')}s)")
         return pack("think-timeout")
     if errored and "timeout" in kinds:
         return pack("timeout")

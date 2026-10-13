@@ -125,3 +125,41 @@ def test_an_unranked_model_reports_no_rank_move():
         for r in d[key]:
             if r["partial"]:
                 assert r["delta"] is None
+
+def test_marked_frontier_models_define_the_frontier_tasks(monkeypatch):
+    from harness import report
+    marked = {"f1", "f2", "f3"}
+    local = {"l1"}
+    monkeypatch.setattr(report, "_registry", lambda: {
+        n: types.SimpleNamespace(frontier=n in marked, local=n in local)
+        for n in ("f1", "f2", "f3", "o1", "o2", "o3", "l1")})
+    tdefs = {t: types.SimpleNamespace(tier=1, scoring_type="answer",
+                                      category="reasoning")
+             for t in ("one_frontier_fails", "cloud_split", "cloud_aces",
+                       "only_local_fails", "all_perfect")}
+    scores = {
+        "one_frontier_fails": {"f1": 1.0, "f2": 1.0, "f3": 0.5, "o1": 1.0, "o2": 1.0, "o3": 1.0, "l1": 1.0},
+        "cloud_split":        {"f1": 1.0, "f2": 0.9, "f3": 1.0, "o1": 0.2, "o2": 0.9, "o3": 1.0, "l1": 1.0},
+        "cloud_aces":         {"f1": 1.0, "f2": 1.0, "f3": 1.0, "o1": 1.0, "o2": 0.9, "o3": 1.0, "l1": 1.0},
+        "only_local_fails":   {"f1": 1.0, "f2": 1.0, "f3": 1.0, "o1": 1.0, "o2": 1.0, "o3": 1.0, "l1": 0.0},
+        "all_perfect":        {m: 1.0 for m in ("f1", "f2", "f3", "o1", "o2", "o3", "l1")},
+    }
+    results = [_res(m, t, s) for t, row in scores.items() for m, s in row.items()]
+    d = discrimination_stats([_run(results)], tdefs)
+    flags = {r["tid"]: r["flag"] for r in d["rows"]}
+    assert flags == {"one_frontier_fails": "frontier",
+                     "cloud_split": "discriminator",
+                     "cloud_aces": "ceiling",
+                     "only_local_fails": "ceiling",
+                     "all_perfect": "dead"}
+    assert d["cohort_mode"] == "marked" and set(d["top_models"]) == marked
+    assert d["frontier_subset"] == ["one_frontier_fails"]
+
+
+def test_without_marked_models_the_ranked_cohort_still_applies(monkeypatch):
+    from harness import report
+    monkeypatch.setattr(report, "_registry", lambda: {})
+    tdefs = {"t": types.SimpleNamespace(tier=1, scoring_type="answer",
+                                        category="reasoning")}
+    d = discrimination_stats([_run([_res(f"m{i}", "t", 1.0) for i in range(6)])], tdefs)
+    assert d["cohort_mode"] == "ranked"

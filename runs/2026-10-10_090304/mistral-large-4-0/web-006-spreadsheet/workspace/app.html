@@ -1,0 +1,521 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mini Spreadsheet</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: #f8fafc;
+    font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+  }
+  .app {
+    width: 720px;
+    height: 500px;
+    box-sizing: border-box;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px;
+    background: #ffffff;
+    border: 1px solid #cbd5e1;
+    border-radius: 8px;
+  }
+  .grid {
+    flex: 1 1 auto;
+    min-height: 380px;
+    display: grid;
+    grid-template-columns: 44px repeat(10, minmax(58px, 1fr));
+    grid-template-rows: 30px repeat(10, minmax(34px, 1fr));
+    gap: 1px;
+    background: #cbd5e1;
+    border: 1px solid #94a3b8;
+  }
+  .corner, .h {
+    background: #e2e8f0;
+    color: #334155;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 12px;
+    font-weight: 600;
+    user-select: none;
+  }
+  input.cell {
+    width: 100%;
+    height: 100%;
+    border: 0;
+    margin: 0;
+    padding: 0 4px;
+    box-sizing: border-box;
+    background: #ffffff;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 13px;
+    color: #0f172a;
+  }
+  input.cell:focus {
+    outline: 2px solid #2563eb;
+    outline-offset: -2px;
+    background: #fffbeb;
+    position: relative;
+    z-index: 2;
+  }
+  .controls {
+    display: flex;
+    gap: 8px;
+    align-items: stretch;
+  }
+  #export {
+    padding: 6px 12px;
+    border: 1px solid #2563eb;
+    background: #2563eb;
+    color: #ffffff;
+    border-radius: 6px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  #export:active { transform: translateY(1px); }
+  #csv {
+    flex: 1;
+    min-height: 56px;
+    resize: vertical;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px;
+    padding: 6px;
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="grid" id="grid"></div>
+  <div class="controls">
+    <button id="export" type="button">Export CSV</button>
+    <textarea id="csv" spellcheck="false" placeholder="Exported CSV appears here"></textarea>
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  const COLS = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"];
+  const ROWS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+  const KEYS = [];
+  for (const r of ROWS) for (const c of COLS) KEYS.push(c + r);
+
+  const grid = document.getElementById("grid");
+  const csvOut = document.getElementById("csv");
+
+  const raw = {};
+  const parsed = {};
+  const display = {};
+  const editing = {};
+  const inputs = {};
+
+  // Build grid DOM
+  const corner = document.createElement("div");
+  corner.className = "corner";
+  grid.appendChild(corner);
+
+  for (const c of COLS) {
+    const h = document.createElement("div");
+    h.className = "h";
+    h.textContent = c;
+    grid.appendChild(h);
+  }
+
+  for (const r of ROWS) {
+    const rh = document.createElement("div");
+    rh.className = "h";
+    rh.textContent = String(r);
+    grid.appendChild(rh);
+
+    for (const c of COLS) {
+      const key = c + r;
+      const inp = document.createElement("input");
+      inp.className = "cell";
+      inp.id = "cell-" + key;
+      inp.type = "text";
+      inp.autocomplete = "off";
+      inp.spellcheck = false;
+
+      raw[key] = "";
+      parsed[key] = { kind: "plain" };
+      display[key] = "";
+      editing[key] = false;
+      inputs[key] = inp;
+
+      inp.addEventListener("focus", () => {
+        if (editing[key]) return;
+        editing[key] = true;
+        inp.value = raw[key];
+      });
+
+      inp.addEventListener("blur", () => commit(key));
+
+      inp.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          commit(key);
+          const nr = r + 1;
+          if (nr <= 10) inputs[c + nr].focus();
+          else inp.blur();
+        }
+      });
+
+      grid.appendChild(inp);
+    }
+  }
+
+  function norm(id) {
+    const s = String(id || "").trim().toUpperCase();
+    const m = /^([A-J])(10|[1-9])$/.exec(s);
+    if (!m) throw new Error("Bad cell id: " + id);
+    return m[1] + m[2];
+  }
+
+  // ---------- Formula parsing ----------
+  function tokenize(src) {
+    const tokens = [];
+    let i = 0;
+    while (i < src.length) {
+      const ch = src[i];
+      if (/\s/.test(ch)) { i++; continue; }
+      if (ch === "+" || ch === "-" || ch === "*" || ch === "/" || ch === "(" || ch === ")") {
+        tokens.push({ t: ch });
+        i++;
+        continue;
+      }
+      const num = /^(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/.exec(src.slice(i));
+      if (num) {
+        tokens.push({ t: "num", v: Number(num[0]) });
+        i += num[0].length;
+        continue;
+      }
+      const ref = /^[A-Ja-j](?:10|[1-9])/.exec(src.slice(i));
+      if (ref) {
+        tokens.push({ t: "ref", id: ref[0].toUpperCase() });
+        i += ref[0].length;
+        continue;
+      }
+      throw new Error("bad token");
+    }
+    return tokens;
+  }
+
+  function collectRefs(node, out) {
+    if (!node) return;
+    if (node.type === "ref") {
+      if (out.indexOf(node.id) < 0) out.push(node.id);
+      return;
+    }
+    if (node.type === "num") return;
+    if (node.type === "un") return collectRefs(node.r, out);
+    if (node.type === "bin") {
+      collectRefs(node.l, out);
+      collectRefs(node.r, out);
+    }
+  }
+
+  function parseFormula(src) {
+    const tokens = tokenize(src);
+    let pos = 0;
+
+    function peek() { return tokens[pos]; }
+    function eat(t) {
+      if (tokens[pos] && tokens[pos].t === t) { pos++; return true; }
+      return false;
+    }
+
+    function parseExpr() {
+      let node = parseTerm();
+      while (peek() && (peek().t === "+" || peek().t === "-")) {
+        const op = tokens[pos++].t;
+        const rhs = parseTerm();
+        node = { type: "bin", op, l: node, r: rhs };
+      }
+      return node;
+    }
+
+    function parseTerm() {
+      let node = parseFactor();
+      while (peek() && (peek().t === "*" || peek().t === "/")) {
+        const op = tokens[pos++].t;
+        const rhs = parseFactor();
+        node = { type: "bin", op, l: node, r: rhs };
+      }
+      return node;
+    }
+
+    function parseFactor() {
+      const tk = peek();
+      if (!tk) throw new Error("eof");
+      if (tk.t === "num") { pos++; return { type: "num", v: tk.v }; }
+      if (tk.t === "ref") { pos++; return { type: "ref", id: tk.id }; }
+      if (tk.t === "(") {
+        pos++;
+        const node = parseExpr();
+        if (!eat(")")) throw new Error("missing )");
+        return node;
+      }
+      if (tk.t === "+" || tk.t === "-") {
+        pos++;
+        const node = parseFactor();
+        return { type: "un", op: tk.t, r: node };
+      }
+      throw new Error("bad factor");
+    }
+
+    const ast = parseExpr();
+    if (pos !== tokens.length) throw new Error("trailing tokens");
+    const refs = [];
+    collectRefs(ast, refs);
+    return { ast, refs };
+  }
+
+  function parseRaw(text) {
+    if (typeof text !== "string") text = String(text);
+    if (text.charAt(0) !== "=") return { kind: "plain" };
+    try {
+      const { ast, refs } = parseFormula(text.slice(1));
+      return { kind: "formula", ast, refs };
+    } catch (e) {
+      return { kind: "error" };
+    }
+  }
+
+  // ---------- Cycle detection ----------
+  let cycleSet = new Set();
+
+  function computeCycles() {
+    const graph = {};
+    for (const k of KEYS) graph[k] = [];
+    for (const k of KEYS) {
+      const p = parsed[k];
+      if (p.kind === "formula") {
+        for (const ref of p.refs) {
+          if (graph[ref]) graph[k].push(ref);
+        }
+      }
+    }
+
+    const index = {};
+    const low = {};
+    const onStack = {};
+    const stack = [];
+    const sccs = [];
+    let idx = 0;
+
+    function strong(v) {
+      index[v] = low[v] = idx++;
+      stack.push(v);
+      onStack[v] = true;
+
+      for (const w of graph[v]) {
+        if (!(w in index)) {
+          strong(w);
+          low[v] = Math.min(low[v], low[w]);
+        } else if (onStack[w]) {
+          low[v] = Math.min(low[v], index[w]);
+        }
+      }
+
+      if (low[v] === index[v]) {
+        const scc = [];
+        let w;
+        do {
+          w = stack.pop();
+          onStack[w] = false;
+          scc.push(w);
+        } while (w !== v);
+        sccs.push(scc);
+      }
+    }
+
+    for (const k of KEYS) {
+      if (!(k in index)) strong(k);
+    }
+
+    cycleSet = new Set();
+    for (const scc of sccs) {
+      if (scc.length > 1 || graph[scc[0]].indexOf(scc[0]) >= 0) {
+        for (const k of scc) cycleSet.add(k);
+      }
+    }
+  }
+
+  // ---------- Evaluation ----------
+  const NUM_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+  function plainValue(text) {
+    if (text === "") return { status: "ok", value: 0 };
+    const t = String(text).trim();
+    if (NUM_RE.test(t)) {
+      const v = Number(t);
+      if (Number.isFinite(v)) return { status: "ok", value: v };
+    }
+    return { status: "err" };
+  }
+
+  let memo = {};
+  const visiting = new Set();
+
+  function cellValue(id) {
+    if (Object.prototype.hasOwnProperty.call(memo, id)) return memo[id];
+
+    const p = parsed[id];
+    if (p.kind === "plain") {
+      const r = plainValue(raw[id]);
+      memo[id] = r.status === "ok" ? { status: "ok", value: r.value } : { status: "err" };
+      return memo[id];
+    }
+    if (p.kind === "error") {
+      memo[id] = { status: "err" };
+      return memo[id];
+    }
+    if (cycleSet.has(id)) {
+      memo[id] = { status: "cycle" };
+      return memo[id];
+    }
+    if (visiting.has(id)) {
+      memo[id] = { status: "cycle" };
+      return memo[id];
+    }
+
+    visiting.add(id);
+    const r = evalAst(p.ast);
+    visiting.delete(id);
+
+    if (r.status === "ok") memo[id] = { status: "ok", value: r.value };
+    else if (r.status === "cycle") memo[id] = { status: "cycle" };
+    else memo[id] = { status: "err" };
+    return memo[id];
+  }
+
+  function evalAst(node) {
+    switch (node.type) {
+      case "num":
+        return Number.isFinite(node.v) ? { status: "ok", value: node.v } : { status: "err" };
+      case "ref": {
+        const r = cellValue(node.id);
+        if (r.status === "ok") return { status: "ok", value: r.value };
+        return { status: "err" };
+      }
+      case "un": {
+        const r = evalAst(node.r);
+        if (r.status !== "ok") return { status: "err" };
+        const v = node.op === "-" ? -r.value : r.value;
+        return Number.isFinite(v) ? { status: "ok", value: v } : { status: "err" };
+      }
+      case "bin": {
+        const l = evalAst(node.l);
+        if (l.status !== "ok") return { status: "err" };
+        const r = evalAst(node.r);
+        if (r.status !== "ok") return { status: "err" };
+        let v;
+        if (node.op === "+") v = l.value + r.value;
+        else if (node.op === "-") v = l.value - r.value;
+        else if (node.op === "*") v = l.value * r.value;
+        else {
+          if (r.value === 0) return { status: "err" };
+          v = l.value / r.value;
+        }
+        return Number.isFinite(v) ? { status: "ok", value: v } : { status: "err" };
+      }
+    }
+    return { status: "err" };
+  }
+
+  function formatNumber(n) {
+    if (!Number.isFinite(n)) return "#ERR";
+    if (n === 0) return "0";
+    if (Number.isInteger(n) && Math.abs(n) < 1e15) return String(n);
+    let s = n.toPrecision(12);
+    if (s.indexOf("e") >= 0) s = String(n);
+    else s = s.replace(/\.?0+$/, "");
+    return s;
+  }
+
+  function recalc() {
+    computeCycles();
+    memo = {};
+    visiting.clear();
+
+    for (const k of KEYS) {
+      const p = parsed[k];
+      let d;
+      if (p.kind === "plain") {
+        d = raw[k];
+      } else if (p.kind === "error") {
+        d = "#ERR";
+      } else {
+        if (cycleSet.has(k)) {
+          d = "#CYCLE";
+        } else {
+          const r = cellValue(k);
+          if (r.status === "ok") d = formatNumber(r.value);
+          else if (r.status === "cycle") d = "#CYCLE";
+          else d = "#ERR";
+        }
+      }
+      display[k] = d;
+      if (!editing[k]) inputs[k].value = d;
+    }
+  }
+
+  function commit(key) {
+    if (!editing[key]) return;
+    editing[key] = false;
+    raw[key] = inputs[key].value;
+    parsed[key] = parseRaw(raw[key]);
+    recalc();
+  }
+
+  // ---------- Export CSV ----------
+  function csvEscape(v) {
+    const s = String(v == null ? "" : v);
+    if (/[",\n\r]/.test(s)) return '"' + s.replace(/"/g, '""') + '"';
+    return s;
+  }
+
+  document.getElementById("export").addEventListener("click", () => {
+    for (const k of KEYS) {
+      if (editing[k]) commit(k);
+    }
+    const lines = [];
+    for (const r of ROWS) {
+      const parts = [];
+      for (const c of COLS) parts.push(csvEscape(display[c + r]));
+      lines.push(parts.join(","));
+    }
+    csvOut.value = lines.join("\n");
+  });
+
+  // ---------- Scripting API ----------
+  window.sheet = {
+    set(key, text) {
+      const k = norm(key);
+      raw[k] = text == null ? "" : String(text);
+      parsed[k] = parseRaw(raw[k]);
+      editing[k] = false;
+      recalc();
+    },
+    get(key) {
+      const k = norm(key);
+      return display[k];
+    },
+    raw(key) {
+      const k = norm(key);
+      return raw[k];
+    }
+  };
+
+  recalc();
+})();
+</script>
+</body>
+</html>

@@ -606,8 +606,12 @@ def test_the_spread_rule_is_reached_before_floor_gate():
         "hard tasks while ctx-012 (sd 0.48) sat in no bucket")
 
 
-def test_the_top_cohort_is_the_top_eight_not_a_third_of_the_fleet():
+def test_the_top_cohort_is_the_top_eight_not_a_third_of_the_fleet(monkeypatch):
+    import types
     from harness import report as rp
+    reg = rp._registry()
+    monkeypatch.setattr(rp, "_registry", lambda: {
+        n: types.SimpleNamespace(frontier=False, local=m.local) for n, m in reg.items()})
     assert rp.TOP_COHORT == 8
     d = rp.discrimination_stats(rp.load_all_runs(), rp._task_defs())
     assert d["cohort_k"] <= 8, (
@@ -650,8 +654,8 @@ def test_the_task_badge_carries_the_evidence_for_its_own_label():
     from harness import report as rp
     d0 = rp.discrimination_stats(rp.load_all_runs(), rp._task_defs())
     b = rp.lens_badge("ctx-012-aggregate-reversals-32k", d0)
-    assert b["key"] == "hard"
-    for frag in ("spread", f"top-{d0['cohort_k']} mean", "Classified"):
+    assert b["key"] in ("hard", "frontier")
+    for frag in ("spread", f"{rp._cohort_tag(d0)} mean", "Classified"):
         assert frag in b["why"], (
             f"a badge that just says 'hard' is an assertion; it has to show "
             f"the numbers that put it there. missing {frag}")

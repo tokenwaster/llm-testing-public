@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mini Spreadsheet</title>
+<style>
+  html,body{margin:0;padding:0;font-family:Arial,Helvetica,sans-serif;background:#f4f4f4;}
+  #app{min-width:600px;min-height:400px;background:#fff;padding:16px;box-sizing:border-box;max-width:900px;margin:0 auto;}
+  h1{font-size:20px;margin:0 0 12px 0;}
+  #grid{border-collapse:collapse;margin-bottom:12px;}
+  #grid th,#grid td{border:1px solid #999;padding:0;text-align:center;}
+  #grid th{background:#e8e8e8;font-weight:bold;min-width:36px;height:26px;padding:4px 6px;font-size:13px;}
+  #grid td input{width:68px;height:26px;border:none;outline:none;text-align:left;padding:2px 4px;font-size:13px;box-sizing:border-box;background:#fff;}
+  #grid td input:focus{background:#fff8c4;}
+  #controls{margin:10px 0;}
+  #export{padding:8px 16px;font-size:14px;cursor:pointer;}
+  #csv{width:100%;min-width:560px;min-height:120px;box-sizing:border-box;font-family:monospace;font-size:12px;padding:6px;}
+  .hint{font-size:12px;color:#555;margin:6px 0;}
+</style>
+</head>
+<body>
+<div id="app">
+  <h1>Mini Spreadsheet (A–J × 1–10)</h1>
+  <div class="hint">Click a cell to edit raw text. Press Enter or click away to commit. Formulas start with =.</div>
+  <table id="grid" aria-label="spreadsheet"></table>
+  <div id="controls">
+    <button id="export" type="button">Export CSV</button>
+  </div>
+  <textarea id="csv" rows="12" cols="80" placeholder="CSV output appears here"></textarea>
+</div>
+<script>
+(function(){
+  var COLS = ['A','B','C','D','E','F','G','H','I','J'];
+  function allCells(){
+    var list=[];
+    for(var r=1;r<=10;r++){
+      for(var i=0;i<COLS.length;i++){
+        list.push(COLS[i]+r);
+      }
+    }
+    return list;
+  }
+  var raw = {};
+  var memo = {};
+  var visiting = new Set();
+
+  function isValidCell(id){
+    return /^[A-J](10|[1-9])$/.test(id);
+  }
+  function normId(s){
+    return String(s).trim().toUpperCase();
+  }
+  function fmtNumber(n){
+    if(!isFinite(n) || isNaN(n)) return "#ERR";
+    if(Object.is(n,-0)) n=0;
+    if(Number.isInteger(n)) return String(n);
+    var rounded = parseFloat(n.toFixed(10));
+    if(Object.is(rounded,-0)) return "0";
+    return String(rounded);
+  }
+  function tokenize(s){
+    var tokens=[];
+    var i=0;
+    while(i<s.length){
+      var ch=s[i];
+      if(ch===' '||ch==='\t'||ch==='\n'||ch==='\r'){i++;continue;}
+      if((ch>='0'&&ch<='9')||ch==='.'){
+        var rest=s.slice(i);
+        var m=rest.match(/^(\d+(\.\d*)?|\.\d+)/);
+        if(!m) throw new Error('bad number');
+        tokens.push({type:'num', value: parseFloat(m[0])});
+        i+=m[0].length;
+        continue;
+      }
+      if((ch>='A'&&ch<='Z')||(ch>='a'&&ch<='z')){
+        var rest2=s.slice(i);
+        var m2=rest2.match(/^[A-Za-z]+[0-9]+/);
+        if(m2){
+          tokens.push({type:'cell', id: m2[0].toUpperCase()});
+          i+=m2[0].length;
+        } else {
+          throw new Error('bad token');
+        }
+        continue;
+      }
+      if(ch==='+'||ch==='-'||ch==='*'||ch==='/'){
+        tokens.push({type:'op', op:ch});
+        i++;continue;
+      }
+      if(ch==='('||ch===')'){
+        tokens.push({type:'paren', p:ch});
+        i++;continue;
+      }
+      throw new Error('bad char');
+    }
+    return tokens;
+  }
+  function parse(tokens){
+    var pos=0;
+    function peek(){return tokens[pos];}
+    function consume(){return tokens[pos++];}
+    function parseExpr(){
+      var node=parseTerm();
+      while(peek() && peek().type==='op' && (peek().op==='+'||peek().op==='-')){
+        var op=consume().op;
+        var rhs=parseTerm();
+        node={type:'bin', op:op, left:node, right:rhs};
+      }
+      return node;
+    }
+    function parseTerm(){
+      var node=parseFactor();
+      while(peek() && peek().type==='op' && (peek().op==='*'||peek().op==='/')){
+        var op=consume().op;
+        var rhs=parseFactor();
+        node={type:'bin', op:op, left:node, right:rhs};
+      }
+      return node;
+    }
+    function parseFactor(){
+      var t=peek();
+      if(!t) throw new Error('unexpected end');
+      if(t.type==='op' && (t.op==='+'||t.op==='-')){
+        var op=consume().op;
+        var operand=parseFactor();
+        return {type:'unary', op:op, expr:operand};
+      }
+      if(t.type==='num'){consume(); return {type:'num', value:t.value};}
+      if(t.type==='cell'){consume(); return {type:'cell', id:t.id};}
+      if(t.type==='paren' && t.p==='('){
+        consume();
+        var inner=parseExpr();
+        var closing=peek();
+        if(!closing || closing.type!=='paren' || closing.p!==')') throw new Error('missing )');
+        consume();
+        return {type:'paren', expr:inner};
+      }
+      throw new Error('unexpected token');
+    }
+    if(tokens.length===0) throw new Error('empty');
+    var root=parseExpr();
+    if(pos!==tokens.length) throw new Error('extra tokens');
+    return root;
+  }
+  function evalNode(node){
+    if(node.type==='num') return {status:'ok', kind:'num', num:node.value};
+    if(node.type==='cell'){
+      var id=node.id;
+      if(!isValidCell(id)) return {status:'error'};
+      var dep=evalDisplay(id);
+      if(dep.status==='cycle') return {status:'cycle'};
+      if(dep.status==='error') return {status:'error'};
+      var disp=dep.display;
+      if(disp==="") return {status:'ok', kind:'num', num:0};
+      var trimmed=String(disp).trim();
+      if(trimmed==="") return {status:'ok', kind:'num', num:0};
+      var n=Number(trimmed);
+      if(trimmed!=="" && !isNaN(n)){
+        if(!isFinite(n)) return {status:'error'};
+        return {status:'ok', kind:'num', num:n};
+      } else {
+        return {status:'ok', kind:'str', str:disp};
+      }
+    }
+    if(node.type==='paren'){
+      return evalNode(node.expr);
+    }
+    if(node.type==='unary'){
+      var v=evalNode(node.expr);
+      if(v.status!=='ok') return v;
+      if(v.kind==='str') return {status:'error'};
+      var num = node.op==='-' ? -v.num : +v.num;
+      if(!isFinite(num) || isNaN(num)) return {status:'error'};
+      return {status:'ok', kind:'num', num:num};
+    }
+    if(node.type==='bin'){
+      var l=evalNode(node.left);
+      if(l.status!=='ok') return l;
+      var r=evalNode(node.right);
+      if(r.status!=='ok') return r;
+      if(l.kind==='str' || r.kind==='str') return {status:'error'};
+      var res;
+      if(node.op==='+') res=l.num+r.num;
+      else if(node.op==='-') res=l.num-r.num;
+      else if(node.op==='*') res=l.num*r.num;
+      else if(node.op==='/'){
+        if(r.num===0) return {status:'error'};
+        res=l.num/r.num;
+      } else return {status:'error'};
+      if(!isFinite(res) || isNaN(res)) return {status:'error'};
+      return {status:'ok', kind:'num', num:res};
+    }
+    return {status:'error'};
+  }
+  function evalDisplay(cell){
+    if(Object.prototype.hasOwnProperty.call(memo, cell)) return memo[cell];
+    if(visiting.has(cell)) return {status:'cycle', display:'#CYCLE'};
+    visiting.add(cell);
+    var result;
+    var r = Object.prototype.hasOwnProperty.call(raw, cell) ? raw[cell] : "";
+    if(r==null) r="";
+    r=String(r);
+    if(r==="" ){
+      result={status:'ok', display:""};
+    } else if(r[0]!=='='){
+      result={status:'ok', display:r};
+    } else {
+      var exprStr=r.slice(1);
+      if(exprStr.trim()===""){
+        result={status:'error', display:"#ERR"};
+      } else {
+        try{
+          var toks=tokenize(exprStr);
+          var ast=parse(toks);
+          var ev=evalNode(ast);
+          if(ev.status==='cycle') result={status:'cycle', display:"#CYCLE"};
+          else if(ev.status==='error') result={status:'error', display:"#ERR"};
+          else {
+            if(ev.kind==='str') result={status:'ok', display:ev.str};
+            else result={status:'ok', display:fmtNumber(ev.num)};
+          }
+        }catch(e){
+          result={status:'error', display:"#ERR"};
+        }
+      }
+    }
+    visiting.delete(cell);
+    memo[cell]=result;
+    return result;
+  }
+  function recalcAll(){
+    memo={};
+    visiting=new Set();
+    var cells=allCells();
+    for(var i=0;i<cells.length;i++){
+      evalDisplay(cells[i]);
+    }
+    for(var j=0;j<cells.length;j++){
+      var c=cells[j];
+      var inp=document.getElementById('cell-'+c);
+      if(inp && document.activeElement!==inp){
+        inp.value=memo[c].display;
+      }
+    }
+  }
+  function csvEscape(v){
+    if(v==null) v="";
+    v=String(v);
+    if(v.indexOf('"')>=0 || v.indexOf(',')>=0 || v.indexOf('\n')>=0 || v.indexOf('\r')>=0){
+      return '"'+v.replace(/"/g,'""')+'"';
+    }
+    return v;
+  }
+  // Build grid
+  var table=document.getElementById('grid');
+  var trHead=document.createElement('tr');
+  var corner=document.createElement('th');
+  corner.textContent='';
+  trHead.appendChild(corner);
+  for(var ci=0;ci<COLS.length;ci++){
+    var th=document.createElement('th');
+    th.textContent=COLS[ci];
+    trHead.appendChild(th);
+  }
+  table.appendChild(trHead);
+  for(var row=1;row<=10;row++){
+    var tr=document.createElement('tr');
+    var rh=document.createElement('th');
+    rh.textContent=String(row);
+    tr.appendChild(rh);
+    for(var cc=0;cc<COLS.length;cc++){
+      var col=COLS[cc];
+      var cellId=col+row;
+      var td=document.createElement('td');
+      var inp=document.createElement('input');
+      inp.type='text';
+      inp.id='cell-'+cellId;
+      inp.setAttribute('data-cell', cellId);
+      inp.value='';
+      (function(id, el){
+        el.addEventListener('focus', function(){
+          var rv = Object.prototype.hasOwnProperty.call(raw, id) ? raw[id] : "";
+          el.value = rv;
+        });
+        el.addEventListener('blur', function(){
+          raw[id]=el.value;
+          recalcAll();
+          var d = memo[id] ? memo[id].display : "";
+          el.value = d;
+        });
+        el.addEventListener('keydown', function(e){
+          if(e.key==='Enter'){
+            e.preventDefault();
+            el.blur();
+          }
+        });
+      })(cellId, inp);
+      td.appendChild(inp);
+      tr.appendChild(td);
+    }
+    table.appendChild(tr);
+  }
+  document.getElementById('export').addEventListener('click', function(){
+    var lines=[];
+    for(var r=1;r<=10;r++){
+      var vals=[];
+      for(var k=0;k<COLS.length;k++){
+        var cell=COLS[k]+r;
+        var disp = memo.hasOwnProperty(cell) ? memo[cell].display : "";
+        vals.push(csvEscape(disp));
+      }
+      lines.push(vals.join(','));
+    }
+    document.getElementById('csv').value=lines.join('\n');
+  });
+  window.sheet={
+    set:function(cellId, text){
+      var c=normId(cellId);
+      if(!isValidCell(c)) return;
+      raw[c]=String(text);
+      recalcAll();
+    },
+    get:function(cellId){
+      var c=normId(cellId);
+      if(!isValidCell(c)) return "";
+      if(!Object.prototype.hasOwnProperty.call(memo,c)){
+        evalDisplay(c);
+      }
+      return memo[c].display;
+    },
+    raw:function(cellId){
+      var c=normId(cellId);
+      if(!isValidCell(c)) return "";
+      return Object.prototype.hasOwnProperty.call(raw,c) ? raw[c] : "";
+    }
+  };
+  recalcAll();
+})();
+</script>
+</body>
+</html>

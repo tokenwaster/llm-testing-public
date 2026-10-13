@@ -1,0 +1,589 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Maze Explorers</title>
+<style>
+  :root {
+    --bg: #0c1016;
+    --text: #e8eef7;
+    --muted: #93a4bb;
+    --accent: #3dd68c;
+    --panel: #182232;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: "Segoe UI", system-ui, sans-serif;
+  }
+  body {
+    min-height: 100vh;
+    display: flex;
+    justify-content: center;
+    padding: 16px 16px 24px;
+  }
+  #app { width: 600px; max-width: 100%; }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: flex-end;
+    gap: 12px 18px;
+    margin-bottom: 10px;
+  }
+  h1 {
+    margin: 0 0 4px;
+    font-size: 22px;
+    letter-spacing: 0.01em;
+  }
+  .subtitle {
+    margin: 0;
+    color: var(--muted);
+    font-size: 13px;
+    max-width: 280px;
+    line-height: 1.35;
+  }
+  .stats {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+  .stat { text-align: right; }
+  .label {
+    display: block;
+    font-size: 10px;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--muted);
+    margin-bottom: 2px;
+  }
+  #completed, #timer {
+    font-family: ui-monospace, "Cascadia Mono", Consolas, monospace;
+    font-size: 26px;
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
+  }
+  .denom {
+    font-family: ui-monospace, Consolas, monospace;
+    font-size: 16px;
+    color: var(--muted);
+  }
+  #timer { position: relative; padding-right: 16px; }
+  #timer::after {
+    content: "";
+    position: absolute;
+    right: 0;
+    top: 50%;
+    width: 8px;
+    height: 8px;
+    margin-top: -4px;
+    border-radius: 50%;
+    background: #ffcf70;
+    animation: pulse 0.9s ease-in-out infinite;
+  }
+  #timer.frozen { color: var(--accent); }
+  #timer.frozen::after {
+    background: var(--accent);
+    animation: none;
+  }
+  @keyframes pulse {
+    0%, 100% { opacity: 0.35; transform: scale(0.85); }
+    50% { opacity: 1; transform: scale(1); }
+  }
+  #reset {
+    background: var(--panel);
+    color: var(--text);
+    border: 1px solid #3c516c;
+    border-radius: 8px;
+    padding: 10px 16px;
+    font-size: 15px;
+    cursor: pointer;
+  }
+  #reset:hover { background: #223044; }
+  #reset:active { transform: translateY(1px); }
+  #maze {
+    width: 600px;
+    height: 600px;
+    min-width: 400px;
+    min-height: 400px;
+    background: #101820;
+    border-radius: 12px;
+    overflow: hidden;
+    box-shadow: 0 12px 40px rgba(0, 0, 0, 0.35);
+  }
+  #maze canvas {
+    width: 600px;
+    height: 600px;
+    display: block;
+  }
+  .hint {
+    margin: 8px 2px 0;
+    color: var(--muted);
+    font-size: 12px;
+    min-height: 16px;
+  }
+</style>
+</head>
+<body>
+  <div id="app">
+    <header>
+      <div>
+        <h1>Maze Explorers</h1>
+        <p class="subtitle">24 bots discover the exit with Tremaux backtracking. They never see the map.</p>
+      </div>
+      <div class="stats">
+        <div class="stat">
+          <span class="label">Completed</span>
+          <span class="value"><span id="completed">0</span><span class="denom">/24</span></span>
+        </div>
+        <div class="stat">
+          <span class="label">Timer</span>
+          <span id="timer">00:00.0</span>
+        </div>
+        <button id="reset" type="button">Reset</button>
+      </div>
+    </header>
+    <div id="maze" style="width:600px;height:600px;min-width:400px;min-height:400px">
+      <canvas id="cv" width="600" height="600"></canvas>
+    </div>
+    <p class="hint" id="status">Exploring…</p>
+  </div>
+  <script>
+(function () {
+  var ROWS = 17;
+  var COLS = 17;
+  var CELL = 32;
+  var PAD = 28;
+  var VIEW = PAD * 2 + COLS * CELL;
+  var BOT_COUNT = 24;
+  var TICK_MS = 80;
+  var SPAWN_R = 0;
+  var SPAWN_C = 0;
+  var EXIT_R = ROWS - 1;
+  var EXIT_C = COLS - 1;
+
+  var DIR_DELTA = {
+    n: { dr: -1, dc: 0 },
+    e: { dr: 0, dc: 1 },
+    s: { dr: 1, dc: 0 },
+    w: { dr: 0, dc: -1 }
+  };
+
+  var canvas = document.getElementById("cv");
+  var ctx = canvas.getContext("2d");
+  canvas.width = VIEW;
+  canvas.height = VIEW;
+  var timerEl = document.getElementById("timer");
+  var completedEl = document.getElementById("completed");
+  var statusEl = document.getElementById("status");
+
+  var grid = [];
+  var internals = [];
+  var allowAuto = true;
+  var acc = 0;
+  var lastTs = 0;
+
+  function makeRng(seed) {
+    var a = seed >>> 0;
+    return function () {
+      a |= 0;
+      a = (a + 0x6D2B79F5) | 0;
+      var t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function normalizeSeed(seed) {
+    if (typeof seed === "number" && isFinite(seed)) return seed >>> 0;
+    return (Math.random() * 4294967296) >>> 0;
+  }
+
+  function dirPermutations() {
+    var dirs = ["n", "e", "s", "w"];
+    var out = [];
+    function rec(pref, rest) {
+      if (rest.length === 0) {
+        out.push(pref);
+        return;
+      }
+      for (var i = 0; i < rest.length; i++) {
+        rec(pref.concat([rest[i]]), rest.slice(0, i).concat(rest.slice(i + 1)));
+      }
+    }
+    rec([], dirs);
+    return out;
+  }
+
+  function shuffle(arr, rng) {
+    for (var i = arr.length - 1; i > 0; i--) {
+      var j = Math.floor(rng() * (i + 1));
+      var tmp = arr[i];
+      arr[i] = arr[j];
+      arr[j] = tmp;
+    }
+    return arr;
+  }
+
+  function generateMaze(rows, cols, rng) {
+    var g = [];
+    var seen = [];
+    var r, c;
+    for (r = 0; r < rows; r++) {
+      g[r] = [];
+      seen[r] = [];
+      for (c = 0; c < cols; c++) {
+        g[r][c] = { n: true, e: true, s: true, w: true };
+        seen[r][c] = false;
+      }
+    }
+    var deltas = [
+      { dir: "n", dr: -1, dc: 0, opp: "s" },
+      { dir: "e", dr: 0, dc: 1, opp: "w" },
+      { dir: "s", dr: 1, dc: 0, opp: "n" },
+      { dir: "w", dr: 0, dc: -1, opp: "e" }
+    ];
+    var stack = [[0, 0]];
+    seen[0][0] = true;
+    while (stack.length) {
+      var top = stack[stack.length - 1];
+      r = top[0];
+      c = top[1];
+      var opts = [];
+      for (var d = 0; d < deltas.length; d++) {
+        var del = deltas[d];
+        var nr = r + del.dr;
+        var nc = c + del.dc;
+        if (nr >= 0 && nr < rows && nc >= 0 && nc < cols && !seen[nr][nc]) {
+          opts.push({ nr: nr, nc: nc, dir: del.dir, opp: del.opp });
+        }
+      }
+      if (opts.length === 0) {
+        stack.pop();
+        continue;
+      }
+      var pick = opts[Math.floor(rng() * opts.length)];
+      g[r][c][pick.dir] = false;
+      g[pick.nr][pick.nc][pick.opp] = false;
+      seen[pick.nr][pick.nc] = true;
+      stack.push([pick.nr, pick.nc]);
+    }
+    return g;
+  }
+
+  function botColor(i) {
+    var hue = Math.round((i * 137.508) % 360);
+    return "hsl(" + hue + ", 78%, 60%)";
+  }
+
+  function cellCenter(r, c) {
+    return {
+      x: PAD + c * CELL + CELL / 2,
+      y: PAD + r * CELL + CELL / 2
+    };
+  }
+
+  function drawPos(st, now) {
+    var a = st.anim;
+    if (!a) return cellCenter(st.r, st.c);
+    var u = (now - a.t0) / a.dur;
+    if (u < 0) u = 0;
+    if (u > 1) u = 1;
+    u = u * u * (3 - 2 * u);
+    return {
+      x: a.x0 + (a.x1 - a.x0) * u,
+      y: a.y0 + (a.y1 - a.y0) * u
+    };
+  }
+
+  function snapAnim(st) {
+    var p = cellCenter(st.r, st.c);
+    st.anim = { x0: p.x, y0: p.y, x1: p.x, y1: p.y, t0: 0, dur: 1 };
+  }
+
+  function startAnim(st, r0, c0) {
+    var now = performance.now();
+    var from = drawPos(st, now);
+    var to = cellCenter(st.r, st.c);
+    st.anim = { x0: from.x, y0: from.y, x1: to.x, y1: to.y, t0: now, dur: TICK_MS };
+  }
+
+  function countDone() {
+    var n = 0;
+    var bots = game.bots;
+    for (var i = 0; i < bots.length; i++) {
+      if (bots[i].finishTick !== null) n++;
+    }
+    return n;
+  }
+
+  function allDone() {
+    return game.bots.length === BOT_COUNT && countDone() === BOT_COUNT;
+  }
+
+  function formatTimer(ticks) {
+    var tenths = ticks % 10;
+    var secsTotal = Math.floor(ticks / 10);
+    var m = Math.floor(secsTotal / 60);
+    var s = secsTotal % 60;
+    function pad(v) { return (v < 10 ? "0" : "") + v; }
+    return pad(m) + ":" + pad(s) + "." + tenths;
+  }
+
+  function updateHUD() {
+    var done = countDone();
+    var doneText = String(done);
+    if (completedEl.textContent !== doneText) completedEl.textContent = doneText;
+    var t = formatTimer(game.elapsed);
+    if (timerEl.textContent !== t) timerEl.textContent = t;
+    timerEl.title = String(game.elapsed);
+    var frozen = done === BOT_COUNT && game.bots.length === BOT_COUNT;
+    timerEl.classList.toggle("frozen", frozen);
+    statusEl.textContent = frozen
+      ? "All bots arrived. Timer frozen."
+      : "Exploring blindly — dead branches are marked and never fully re-walked.";
+  }
+
+  function advanceBot(bot, st) {
+    if (bot.finishTick !== null) return;
+    if (st.r === EXIT_R && st.c === EXIT_C) {
+      bot.finishTick = game.elapsed;
+      return;
+    }
+    var w = grid[st.r][st.c];
+    var nxt = null;
+    for (var i = 0; i < st.dirs.length; i++) {
+      var dir = st.dirs[i];
+      if (w[dir]) continue;
+      var del = DIR_DELTA[dir];
+      var nr = st.r + del.dr;
+      var nc = st.c + del.dc;
+      if (nr < 0 || nc < 0 || nr >= ROWS || nc >= COLS) continue;
+      var k = nr + "," + nc;
+      if (st.dead.has(k) || st.visited.has(k)) continue;
+      nxt = { r: nr, c: nc, k: k };
+      break;
+    }
+    if (nxt) {
+      st.parent.set(nxt.k, { r: st.r, c: st.c });
+      st.r = nxt.r;
+      st.c = nxt.c;
+      st.visited.add(nxt.k);
+      bot.path.push({ r: st.r, c: st.c });
+      if (st.r === EXIT_R && st.c === EXIT_C) bot.finishTick = game.elapsed;
+      return;
+    }
+    var ck = st.r + "," + st.c;
+    if (!st.dead.has(ck)) {
+      st.dead.add(ck);
+      bot.deadEnds.push({ r: st.r, c: st.c });
+    }
+    var par = st.parent.get(ck);
+    if (!par) return;
+    st.r = par.r;
+    st.c = par.c;
+    bot.path.push({ r: par.r, c: par.c });
+  }
+
+  function doTick(n, fromAuto) {
+    if (!fromAuto) allowAuto = false;
+    if (typeof n !== "number" || !isFinite(n)) return;
+    n = Math.floor(n);
+    if (n <= 0) return;
+    for (var s = 0; s < n; s++) {
+      if (allDone()) break;
+      game.elapsed += 1;
+      for (var i = 0; i < BOT_COUNT; i++) {
+        var bot = game.bots[i];
+        if (bot.finishTick !== null) continue;
+        var st = internals[i];
+        var r0 = st.r;
+        var c0 = st.c;
+        advanceBot(bot, st);
+        if (fromAuto && s === n - 1) startAnim(st, r0, c0);
+      }
+    }
+    if (!fromAuto) {
+      for (var j = 0; j < internals.length; j++) snapAnim(internals[j]);
+      draw(performance.now());
+    }
+    updateHUD();
+  }
+
+  function build(seed) {
+    seed = normalizeSeed(seed);
+    acc = 0;
+    var rng = makeRng(seed);
+    grid = generateMaze(ROWS, COLS, rng);
+    var prefRng = makeRng((seed + 0x9e3779b9) >>> 0);
+    var perms = shuffle(dirPermutations(), prefRng);
+    var bots = [];
+    internals = [];
+    var origin = cellCenter(SPAWN_R, SPAWN_C);
+    for (var i = 0; i < BOT_COUNT; i++) {
+      bots.push({
+        path: [{ r: SPAWN_R, c: SPAWN_C }],
+        deadEnds: [],
+        finishTick: null
+      });
+      internals.push({
+        r: SPAWN_R,
+        c: SPAWN_C,
+        dirs: perms[i],
+        visited: new Set([SPAWN_R + "," + SPAWN_C]),
+        dead: new Set(),
+        parent: new Map(),
+        color: botColor(i),
+        anim: { x0: origin.x, y0: origin.y, x1: origin.x, y1: origin.y, t0: 0, dur: 1 }
+      });
+    }
+    game.elapsed = 0;
+    game.bots = bots;
+    game.size = { rows: ROWS, cols: COLS };
+    game.spawn = { r: SPAWN_R, c: SPAWN_C };
+    game.exit = { r: EXIT_R, c: EXIT_C };
+    updateHUD();
+    draw(performance.now());
+  }
+
+  function draw(now) {
+    ctx.clearRect(0, 0, VIEW, VIEW);
+    ctx.fillStyle = "#0e141c";
+    ctx.fillRect(0, 0, VIEW, VIEW);
+    ctx.fillStyle = "#1a2433";
+    ctx.fillRect(PAD, PAD, COLS * CELL, ROWS * CELL);
+
+    var so = { x: PAD + game.spawn.c * CELL, y: PAD + game.spawn.r * CELL };
+    ctx.fillStyle = "#1d4e89";
+    ctx.fillRect(so.x + 3, so.y + 3, CELL - 6, CELL - 6);
+
+    var eo = { x: PAD + game.exit.c * CELL, y: PAD + game.exit.r * CELL };
+    ctx.fillStyle = "#1f8f4e";
+    ctx.fillRect(eo.x + 3, eo.y + 3, CELL - 6, CELL - 6);
+    ctx.strokeStyle = "#eafff3";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(eo.x + 7, eo.y + CELL - 7);
+    ctx.lineTo(eo.x + 7, eo.y + 7);
+    ctx.stroke();
+    ctx.fillStyle = "#b8ffd8";
+    ctx.beginPath();
+    ctx.moveTo(eo.x + 7, eo.y + 7);
+    ctx.lineTo(eo.x + 18, eo.y + 11);
+    ctx.lineTo(eo.x + 7, eo.y + 15);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.save();
+    ctx.translate(0.5, 0.5);
+    ctx.strokeStyle = "#f3f7fb";
+    ctx.lineWidth = 2;
+    ctx.lineCap = "square";
+    ctx.beginPath();
+    for (var r = 0; r < ROWS; r++) {
+      for (var c = 0; c < COLS; c++) {
+        var w = grid[r][c];
+        var x = PAD + c * CELL;
+        var y = PAD + r * CELL;
+        if (w.n) { ctx.moveTo(x, y); ctx.lineTo(x + CELL, y); }
+        if (w.w) { ctx.moveTo(x, y); ctx.lineTo(x, y + CELL); }
+        if (c === COLS - 1 && w.e) { ctx.moveTo(x + CELL, y); ctx.lineTo(x + CELL, y + CELL); }
+        if (r === ROWS - 1 && w.s) { ctx.moveTo(x, y + CELL); ctx.lineTo(x + CELL, y + CELL); }
+      }
+    }
+    ctx.stroke();
+    ctx.restore();
+
+    var t = now || performance.now();
+    var order = [true, false];
+    for (var pass = 0; pass < order.length; pass++) {
+      var wantFinished = order[pass];
+      for (var i = 0; i < game.bots.length; i++) {
+        var bot = game.bots[i];
+        var finished = bot.finishTick !== null;
+        if (finished !== wantFinished) continue;
+        var st = internals[i];
+        var pos = drawPos(st, t);
+        var moving = st.anim && (st.anim.x0 !== st.anim.x1 || st.anim.y0 !== st.anim.y1);
+        if (moving && !finished) {
+          var u = (t - st.anim.t0) / st.anim.dur;
+          if (u > 0 && u < 1) {
+            ctx.save();
+            ctx.globalAlpha = 0.45;
+            ctx.strokeStyle = st.color;
+            ctx.lineWidth = 3;
+            ctx.lineCap = "round";
+            ctx.beginPath();
+            ctx.moveTo(st.anim.x0, st.anim.y0);
+            ctx.lineTo(pos.x, pos.y);
+            ctx.stroke();
+            ctx.restore();
+          }
+        }
+        var rad = finished ? 3.2 + (i % 5) * 0.7 : 6.4;
+        ctx.beginPath();
+        ctx.arc(pos.x, pos.y, rad, 0, Math.PI * 2);
+        ctx.fillStyle = st.color;
+        ctx.fill();
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = "rgba(6, 8, 12, 0.55)";
+        ctx.stroke();
+      }
+    }
+  }
+
+  function frame(now) {
+    if (!lastTs) lastTs = now;
+    var dt = now - lastTs;
+    lastTs = now;
+    if (dt > 100) dt = 100;
+    if (allowAuto && !allDone()) {
+      acc += dt;
+      if (acc >= TICK_MS) {
+        acc -= TICK_MS;
+        if (acc > TICK_MS) acc = 0;
+        doTick(1, true);
+      }
+    }
+    draw(now);
+    requestAnimationFrame(frame);
+  }
+
+  var game = {
+    elapsed: 0,
+    size: { rows: ROWS, cols: COLS },
+    spawn: { r: SPAWN_R, c: SPAWN_C },
+    exit: { r: EXIT_R, c: EXIT_C },
+    bots: [],
+    walls: function (r, c) {
+      var w = grid[r][c];
+      return { n: !!w.n, e: !!w.e, s: !!w.s, w: !!w.w };
+    },
+    tick: function (n) {
+      doTick(n, false);
+    },
+    reset: function (seed) {
+      allowAuto = false;
+      build(seed);
+    }
+  };
+
+  window.game = game;
+  build(undefined);
+  allowAuto = true;
+  updateHUD();
+
+  document.getElementById("reset").addEventListener("click", function () {
+    game.reset();
+    allowAuto = true;
+    acc = 0;
+  });
+
+  requestAnimationFrame(frame);
+})();
+  </script>
+</body>
+</html>

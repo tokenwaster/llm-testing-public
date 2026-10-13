@@ -122,21 +122,39 @@ def _shot(state, t):
     return Image.open(io.BytesIO(raw)).convert("RGB")
 
 
-def _bbox(im, q=0.985):
-    from PIL import ImageFilter
+def _coin_mask(im, q=0.985):
+    from PIL import Image, ImageDraw, ImageFilter
     g = im.convert("L").filter(ImageFilter.FIND_EDGES)
     px, (w, h) = g.load(), g.size
-    vals = sorted(px[x, y] for y in range(h) for x in range(w))
-    cut = max(vals[int(len(vals) * q)], 12)
-    xs, ys = [], []
-    for y in range(h):
-        for x in range(w):
-            if px[x, y] >= cut:
-                xs.append(x)
-                ys.append(y)
-    if not xs:
+    vals = sorted(px[x, y] for y in range(1, h - 1) for x in range(1, w - 1))
+    if not vals:
         return None
-    return min(xs), min(ys), max(xs), max(ys)
+    cut = max(vals[int(len(vals) * q)], 12)
+    points = sorted((x, y) for y in range(1, h - 1) for x in range(1, w - 1)
+                    if px[x, y] >= cut)
+    if len(points) < 3:
+        return None
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    def half(seq):
+        hull = []
+        for p in seq:
+            while len(hull) >= 2 and cross(hull[-2], hull[-1], p) <= 0:
+                hull.pop()
+            hull.append(p)
+        return hull
+    hull = half(points)[:-1] + half(reversed(points))[:-1]
+    if len(hull) < 3:
+        return None
+    mask = Image.new('L', im.size)
+    ImageDraw.Draw(mask).polygon(hull, fill=255)
+    return mask
+
+
+def _bbox(im, q=0.985):
+    mask = _coin_mask(im, q)
+    box = mask.getbbox() if mask is not None else None
+    return (box[0], box[1], box[2] - 1, box[3] - 1) if box else None
 
 
 def _analyse(state):
@@ -149,15 +167,19 @@ def _analyse(state):
         t = i / N
         full = _shot(state, t)
         im = full.resize((SZ, SZ), Image.BILINEAR)
-        bb = _bbox(im)
+        mask = _coin_mask(im)
+        box = mask.getbbox() if mask is not None else None
+        bb = (box[0], box[1], box[2] - 1, box[3] - 1) if box else None
         if not bb:
             out.append(None)
             continue
         x0, y0, x1, y1 = bb
         w, h = x1 - x0 + 1, y1 - y0 + 1
         px = im.load()
+        foreground = mask.load()
         ls = sorted((_luma(px[x, y]), x, y)
-                    for y in range(y0, y1 + 1) for x in range(x0, x1 + 1))
+                    for y in range(y0, y1 + 1) for x in range(x0, x1 + 1)
+                    if foreground[x, y])
         med = ls[len(ls) // 2][0]
         p99 = ls[min(len(ls) - 1, int(len(ls) * 0.99))][0]
         top = ls[int(len(ls) * 0.95):] or ls[-1:]

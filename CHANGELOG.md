@@ -26,6 +26,317 @@ that version — there is never an `## Unreleased` stranded between two releases
 
 ## Unreleased
 
+## 0.7.23 — easy/hard by cloud results, sampling that reaches every route
+
+### LM Studio never received `repetition_penalty`
+
+- Measured against LM Studio (gemma-3-4b, temperature 0): `repetition_penalty: 1.8`
+  left the output identical to no penalty; `repeat_penalty: 1.8` changed it. min_p,
+  top_k and seed were honoured. Local requests now send `repeat_penalty`; verified
+  through the adapter (160 repeats with no penalty, 20 with 1.8).
+- LM Studio stores its own repeat penalty as switched off (value 1), so the local
+  models whose creators specify 1.0 (Qwen 3.5/3.6/3.8, ornith-1.5-9b, agents-a1,
+  gemma-4-26b-a4b-qat) ran as configured. gpt-oss-20b (1.1) ran without its penalty.
+  Its 58 results moved to `private/cleared/2026-10-12-repeat-penalty/` for a re-run;
+  the stale-sampling check cannot see this, as the recorded key name never changed.
+
+### The house default no longer gets grok-4.6 refused
+
+- grok-4.6's house default sent top_k, which only an Amazon Bedrock us-west-2
+  endpoint lists; OpenRouter filters that endpoint out for this account (regional
+  surcharge), so with `require_parameters` no endpoint was left and every request
+  was refused (two runs on 2026-10-11/12, all tasks dropped unscored, nothing
+  zeroed). The house default now sends a key only when at least half of the
+  route's endpoints accept it. Probed every enabled OpenRouter model with the exact
+  sampling it sends: 29 of 29 served.
+
+### Easy means most cloud models solve it outright
+
+- With frontier models marked, every task is one of three: frontier when a marked
+  model scores below 0.8; easy when at least 80% of cloud models score 1.0
+  (`EASY_SHARE`); hard otherwise. Local models are left out of the easy test: they
+  run from 1B to 400B, so a task a 1B model fails says more about size than about
+  the task. No category is easy by decree; every tool-use, extraction,
+  hallucination, instruction-following and math task already clears 84%+.
+- Two report-style tests pinned to the ranked rule no longer read the operator's
+  live frontier marks.
+
+## 0.7.22 — context fit, frontier models, sampling delivery, live run log
+
+### "Sampling no longer matches" means the delivered sampling changed
+
+- The stale-sampling check compared the recorded request against the yaml, so
+  correcting a yaml to say what was really delivered flagged 58 results per model
+  whose input had not changed (gemini-3.5..3.8, laguna-s-2.1, mercury-2.5-preview).
+  It now ignores keys the route never accepts, treats a model whose sampling cannot
+  be set as current, and honours `sampling_equivalent` in a yaml: recorded sampling
+  known to reach the model the same way (mercury resets temperatures outside
+  0.5-1.0 to 1, so its old 0.2 equals sending nothing). A real change still flags.
+
+### The run log says what is running and what each failed attempt did
+
+- A line when each task starts: position in the model's queue, category, time limit,
+  attempts allowed and the predicted prompt size (with a context warning when it is
+  tight or will not fit). Before, nothing appeared until the task finished, up to
+  the 1,500s limit.
+- A line for every failed attempt: the failure kind, seconds, tokens out, the reason,
+  and whether it is retrying (and which attempt is next) or giving up. Retry lines are
+  amber in the /run log, a final give-up red. Test: `tests/test_run_progress.py`.
+
+### Sampling: creator values researched, a house default, and delivery guaranteed
+
+- 18 models ran on the house default (temperature 0.2, nothing else). Creator values
+  now set from each creator's own card or docs (source URL in each yaml): glm-5.3,
+  glm-5.3-flash, hy4-preview (temperature only; its top_p 1.0 filters nothing and
+  Tencent's own endpoint does not take it), ling-3.0-flash, ling-3.0-tiny,
+  qwen3.8-27b, minicpm5-2b, ornith-1.5-9b (coding profile 0.6 / presence 0),
+  ornith-1.5-35b-a3b, muse-glimmer. ornith-1.0-9b's source moved to `ornith-ai`.
+- Gemini 3.6/3.7/3.8 Flash: Google ignores temperature/top_p/top_k and rejects the
+  penalties, so they are `sampling_settable: false`. mercury-2.5-preview accepts only
+  0.5-1.0 and reset our 0.2 to 1, so it now sends nothing. Neither change alters what
+  those models actually received.
+- House default for a model with no creator values and a settable temperature:
+  `top_p 0.95, top_k 20` (`config.HOUSE_SAMPLING`), each key sent only where the
+  route takes it (local: both; OpenRouter: per the catalog; other APIs: neither).
+  Applies to grok-4.6/4.7, mistral-large-4-0, muse-spark-1.3-contributor,
+  qwen3.7-plus, qwen3.8-max, ling-3.1-flash.
+- OpenRouter silently drops a parameter the serving host does not support, and the
+  host is the cheapest one that answers. Requests that send sampling now set
+  `provider.require_parameters: true`, so only hosts that take every parameter serve
+  them (verified: gemini-3.8-flash with temperature/top_p is served; adding top_k is
+  refused rather than dropped). `validate` refuses a key no host on the route
+  accepts, from the OpenRouter catalog (`harness/catalog.py`, cached a day). That
+  caught gemini-3.5/3.6 (top_k, penalties) and laguna-s-2.1 (top_p, top_k), which
+  had never been delivered; removed.
+- Rebaselined per model, not by archiving the dataset: every result of the 18 models
+  whose delivered sampling changed (the 10 above, the 7 on the house default, and
+  deepseek-v4-flash, edited the same day) moved to
+  `private/cleared/2026-10-08-sampling/` (962 results in 60 run folders, plus the
+  hy4-preview run in progress; MANIFEST lists them). Gemini, mercury and laguna keep
+  theirs: what they received is unchanged.
+
+### Frontier tasks are defined by the models marked frontier
+
+- A task was "frontier" when the top 8 models by mean averaged under 0.75 on it. As
+  more frontier-grade models joined, the top 8 cleared every task (lowest 0.81) and
+  the frontier set went empty.
+- Models now carry `frontier: true` (a ◆ checkbox per model on /run, or the yaml).
+  With any model marked, a task is frontier when at least one marked model scores
+  below the 0.8 pass line the reports already use. Every other task is sorted easy
+  or hard by how the whole fleet does, as before: a first cut called a task hard
+  whenever any non-frontier model failed it, and with ~70 of them, down to 1B local
+  models, 40 of 58 tasks read as hard.
+  Nothing marked keeps the old top-8 rule, so archived datasets read as before.
+- Page text names the marked models instead of "the top 8".
+
+### /run page script error
+
+- The context tooltip added above wrote `'` inside the Python page string, which
+  became a bare quote and stopped the whole /run script: the page drew its frame and
+  never loaded models. Fixed, and `tests/test_page_scripts_parse.py` now runs
+  `node --check` over every inline script on every server page.
+
+### A repetition-loop verdict records what repeated
+
+- The loop guard aborts on an exact cycle of up to 160 characters repeated 24+ times,
+  but saved no sample, so a verdict could not be audited (a run of padding spaces
+  would trip it the same way as a model saying "let me recheck" forever). The error
+  now ends with the cycle and its repeat count.
+
+### Context fit predicted per model and task, shown before and during a run
+
+- `harness/ctxfit.py` predicts each task's prompt size on each model from the tokens
+  it actually received before: the model's own count when it has run the task,
+  otherwise other models' counts scaled by an offset-plus-ratio fit over the tasks
+  both ran (the Claude CLI adds ~18-24k of its own system prompt), otherwise a
+  per-tokenizer fit on characters, otherwise chars/3. Leave-one-out on 1,392 results:
+  long-context median error 3% (API/local) and 2% (CLI). A CLI count more than 2x
+  off the cross-model estimate is not trusted (codex sums input over its own steps).
+- Model maximum: yaml `context_length`, else what LM Studio reported at load, else
+  the GGUF header; cloud and CLI models from the OpenRouter catalog (cached a day in
+  `watch/openrouter_context.json`).
+- Verdict per task: fits / tight (within 10%) / output room cut (prompt fits, prompt
+  plus output budget does not) / won't fit. Checked against history: all 21 recorded
+  context-overflow errors were predicted won't-fit, and all 18 won't-fit cells that
+  ran failed that way. Tasks still run and score as before.
+- `/run` shows each model's maximum, its largest need and the tasks that won't fit,
+  are cut short or are tight. A run logs the plan after loading and appends the
+  prediction, the actual input, the loaded window and the maximum to each task's
+  line; `metrics.json` gains a `context` record with the same fields.
+- Local loading sizes context groups from the prediction instead of chars/3, clamped
+  to the model's maximum, so the "loaded" figure is what LM Studio really holds.
+
+### A provider's `finish_reason: error` is retried, not graded
+
+- OpenRouter ends a stream with `finish_reason: error` when the upstream fails
+  mid-generation. The harness passed that partial text on to scoring, so it read as
+  the model's own format failure (mistral-large-4-0 py-004, 2026-10-07 and
+  2026-10-08). It is now a retryable provider error.
+
+## 0.7.21 — cloud budget for UI-added models, grading audit fixes
+
+### Models added from the watch page or /backend got half the cloud budget
+
+- `add_api_model` wrote every new API model with `max_tokens: 32768`, so six cloud
+  models ran at half the 65,536 cloud budget (rule 3): mistral-large-4-0, grok-4.7,
+  gemini-3.8-flash, hy4-preview, mercury-2.5-preview, muse-spark-1.3-contributor.
+  Their yamls are corrected (hy4-preview to 64,000, its lowest provider endpoint).
+- New API models get 65,536, or the lowest OpenRouter endpoint's
+  `max_completion_tokens` when that is smaller, recorded in `max_tokens_cap_source`.
+  The `harness add claude` template now writes 65,536 and `temperature: null` (it
+  wrote 16,384 and a temperature the CLI cannot receive) and no comments.
+- `validate` refuses a cloud model below 65,536 unless `max_tokens_cap_source`
+  records the provider's real cap (ling-3.0-flash, ling-3.1-flash,
+  claude-api-haiku-4-5 carry one).
+- The 23 cells these models scored 0 after hitting the 32,768 ceiling moved to
+  `private/cleared/2026-10-08/` (MANIFEST lists them) for a re-run at the corrected
+  budget. Cells that recovered on retry keep their score.
+
+### Claude CLI calls no longer load the operator's MCP connectors
+
+- `--tools ""` disables built-in tools only; every `claude -p` call still loaded the
+  claude.ai connectors (8 Claude Docs tools on this machine). One haiku-5-5 attempt on
+  ctx-014 spent its single turn on `mcp__claude_ai_Claude_Docs__read`. Both CLI lanes
+  now pass `--strict-mcp-config`; verified the init event lists 0 tools.
+
+### Grading fixes
+
+- web-002-maze `test_runs_on_its_own`: an app that loads paused behind a visible
+  start/play control is started before it is judged dead. The prompt never says the
+  simulation starts on load. Verified on every
+  web-002 result that failed this test plus a sample of 1.0s: haiku-5-5 (2026-10-07)
+  and ornith-1.5-35b-a3b (2026-08-22) rose 0.8889 → 1.0; apps that never animate
+  still fail; empty and blank pages score 0.
+- ctx-013, ctx-014, rs-013, rs-015: answer labels match uppercase first, so a
+  lowercase code line after the answer block (`has_cycle = True`) no longer overrides
+  it. Re-graded every
+  checker-scored cell of the four tasks: one change, minicpm5-2b rs-015 0 → 0.1429.
+  Only cells whose score changed got a `grading-history/` audit.
+- Long-context titles now state measured prompt sizes; the ids keep their old labels.
+  ctx-008 "128k" is ~185k tokens (147k–225k by tokenizer), so a model with a 131,072
+  context cannot read it and keeps its 0. ctx-013 "64k" is ~27k and ctx-014 "128k"
+  is ~34k.
+- claude-cli-haiku-5-5 yaml: pricing comments removed (yaml comments are banned);
+  source: platform.claude.com/docs/en/models/haiku-5-5/overview, $0.50/$2.50 per MTok
+  above 100k input tokens.
+
+## 0.7.20 — stream stalls told apart from think-timeouts, live rebuild status
+
+### A deadline now records whether tokens were still arriving
+
+- All three streaming paths (openai-compat, anthropic, claude CLI) track when
+  token-bearing chunks arrive (`_StreamProgress`): first/last token time, longest gap,
+  characters per minute. Before, "still generating at the deadline" only meant the
+  connection was open — OpenRouter's keep-alive lines kept it alive while the
+  provider delivered nothing. grok-4.7's web-002-maze (~7 tok/s) and web-013-billiards
+  (~28 tok/s) timeouts, against 75–106 tok/s on its other tasks in the same run,
+  could not be told apart from a model that needed more time.
+- A think-timeout whose stream was silent for ≥60s at the deadline says "stream
+  stalled"; otherwise it says tokens were still arriving, and reports a collapse to
+  under 25% of the peak minute. The record is saved on the attempt (`stream`) and in
+  the transcript's error event.
+- `assess` classifies a stalled think-timeout as `stream-stall`, attributed to infra
+  like a timeout where nothing arrived. The result still scores 0 in the mean; only
+  its attribution changes. Results recorded before 0.7.20 carry no stream record and
+  stay think-timeouts. Tests: `tests/test_stream_progress.py`.
+
+### A score saved during a report rebuild no longer goes stale
+
+- The render cache stamped `reports/` with the input fingerprint taken AFTER
+  rendering, so a review saved mid-render was recorded as already rendered and every
+  later rebuild skipped: the old score stayed on the pages until some other file in
+  `runs/` changed. The stamp now records the inputs as read before rendering.
+  Test: `tests/test_render_stamp.py`.
+- Pages served by `harness serve` show a banner while a background rebuild is running
+  ("scores on this page may be out of date") and a Reload link when it finishes;
+  `GET /api/regen` exposes the state. The review page's save message says other pages
+  update when the rebuild finishes. Test: `tests/test_regen_banner.py`.
+
+## 0.7.19 — maze self-run check, killed-run recovery
+
+### web-002-maze: "runs on its own" no longer calls `reset()` first
+
+- `test_runs_on_its_own` called `window.game.reset()` and then waited for the timer to
+  move. The prompt says `reset()` gives a new maze with elapsed = 0 and is silent on
+  autoplay, so an app that pauses autoplay under scripted control (to keep `tick()`
+  deterministic) was failed as a "dead app" while animating fine on load. The check
+  now samples a fresh load with no API call; an app that only moves when ticked still
+  fails, and one that finishes every bot on its own before the second sample passes.
+- Verified: the four pause-on-reset apps pass 9/9; four dead-on-load apps and a copy
+  with its animation loop removed still fail the check; four 1.0 apps stay 1.0; empty
+  and blank submissions score 0.
+- Rescored only results whose recorded failure included this test (36), with
+  `grading-history/` audits: 4 rose 0.8889 → 1.0 (claude-cli-opus-5-5,
+  claude-cli-opus-4-8 ×2, kimi-k3), none fell, the rest were unchanged.
+
+### A killed run no longer locks the harness
+
+- `run.json` now records its `owner` (host, pid, process start time). `active_run()`
+  closes out an unfinished run whose owner process is gone on this machine: it stamps
+  `finished` with the last `run.log` timestamp and sets `stopped_reason: "interrupted"`.
+  Before this, a hard-killed server left `finished: null` and every run-gated action
+  refused forever. The start time guards against Windows reusing the PID. Manifests
+  without an owner (older runs) or from another host stay active, as before.
+- /manage shows an "interrupted" tag on such runs. Tests: `tests/test_active_run.py`.
+
+## 0.7.18 — scorer corrections and the Fable field report
+
+135 automatic results regraded with audit histories: 49 individual scores and
+42 model aggregates increased; none decreased. All 169 human-reviewed records
+were preserved exactly. [Full aggregate before/after table and receipts](docs/SCORER-CORRECTIONS-0.7.18.md).
+809 regression tests passed; the saved apps and reference/trap cases were also
+checked directly in the browser grading lane.
+
+### Repair false grading failures and retain the evidence
+
+Scorer corrections within the existing task prompts and budgets, following the
+in-place patch policy used for 0.6.4 and 0.7.11:
+
+- Coin analysis excludes the unfiltered canvas border and uses a convex mask of
+  strong image edges to measure the coin rather than its backdrop. This also
+  restores the correct scan direction for a vertically presented reeded rim.
+- Billiards locates the cue from its rendered position instead of assuming the
+  playfield starts at the canvas corner. Momentum is compared with a matched
+  friction control, rather than treating rolling resistance as collision loss.
+- Four button checks compare DOM content instead of just its length; the expense
+  check activates a date filter before testing a clear-filter action.
+- Sand visibility waits for painting after synchronous physics. The acid fixture
+  closes its diagonal escape routes, so a working acid particle cannot leave the
+  test pocket before dissolution is observed.
+- Rescoring works on copies of saved submissions and retains before/after scores,
+  the prior and current checkers, and hash provenance under each cell's
+  `grading-history/`. Human grades and generation failures retain their existing
+  treatment. Reports can recognize the new grading hash without rewriting the
+  historical generation hash.
+
+The original 25 reference, trap and reported-failure cases pass their expected
+outcomes. The repaired acid fixture passes both working controls 20/20 times and
+rejects a non-eroding control 20/20 times. The ambiguous single-letter-palindrome
+requirement and billiards stopping-time cutoff are not changed in this patch.
+
+### Fable's zero, with delivery evidence
+
+Added a dated field report to Stories: “64,092 tokens. No answer.” It compares
+the two Fable 5.1 graph-trace attempts and derives rerun counters from a
+supplemental public-safe CLI delivery audit. Observed invocation text is escaped,
+never executed. The article distinguishes process completion from task completion,
+links both receipts, and states the text-only, inherited-effort and two-attempt
+limits. The discovery and a Short draft are saved in the content backlog.
+Existing scores, task definitions and model settings are unchanged.
+
+### Restore manual-review app popouts
+
+The public viewer's raw-HTML restriction was accidentally inherited by the private
+review server, so “Open the app” showed source code. Private HTML/SVG data links
+now open the original workspace file on a separate loopback, read-only origin.
+The app origin serves workspace assets only, has no grading/configuration routes,
+and closes with the parent server. Operator requests validate the exact Origin,
+including its port. Source links and public raw-data viewing remain plain text.
+
+Verified the original app bytes and MIME types over HTTP, blocked cross-origin
+grading requests and metadata reads, and rendered/played the HY4 billiards build
+in the browser. Review grades, scoring rules and model outputs are unchanged.
+
 ## 0.7.17 — public experience and release safeguards
 
 ### Release version labels and startup feedback

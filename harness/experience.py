@@ -118,7 +118,8 @@ def story_cases(info, tdef, base: Path):
     from . import report
     cases = []
     for e in info['history']:
-        if _score(e) is None or e.get('task_hash') != tdef.content_hash:
+        graded_hash = (e.get('score') or {}).get('graded_task_hash', e.get('task_hash'))
+        if _score(e) is None or graded_hash != tdef.content_hash:
             continue
         folder = base / e['run_id'] / e['model'] / tdef.id
         app = folder / 'workspace' / 'app.html'
@@ -126,13 +127,45 @@ def story_cases(info, tdef, base: Path):
         failures = list(dict.fromkeys(line.strip() for line in detail.splitlines()
                                      if line.startswith(('E ', 'FAILED '))))[:8]
         cases.append({'model': e['model'], 'name': model_name(e['model']), 'run': e['run_id'],
-                      'score': _score(e), 'hash': e.get('task_hash'),
+                      'score': _score(e), 'hash': graded_hash,
                       'summary': (e.get('score') or {}).get('summary') or 'Scored attempt',
                       'failures': failures,
                       'output': report.last_response_text(e['run_id'], e['model'], tdef.id, 8000),
                       'app': isolated_preview(app.read_text(encoding='utf-8', errors='replace')) if app.is_file() else '',
                       'receipt': report._receipt_url(e['run_id'], e['model'], tdef.id)})
     return sorted(cases, key=lambda c: (-c['score'], c['model'], c['run']))
+
+
+def fable_story(runs):
+    """A dated case study, shown only alongside its two original receipts."""
+    from . import report
+    from .util import read_json
+    ids = ('2026-09-07_135100', '2026-09-07_230750')
+    model, task = 'claude-cli-fable-5-1', 'rs-015-graph-rewrite-trace'
+    if not set(ids) <= {r['run_id'] for r in runs}:
+        return None
+    folder = report._RUNS_BASE / ids[-1] / model / task
+    audit = read_json(folder / 'cli-delivery.audit.json', {})
+    if not audit or audit.get('final_response') != report.last_response_text(ids[-1], model, task):
+        return None
+    attempts = []
+    for rid in ids:
+        cell = report._RUNS_BASE / rid / model / task
+        metrics, score = read_json(cell / 'metrics.json', {}), read_json(cell / 'score.json', {})
+        if score.get('score') != 0 or not metrics.get('wall_ms'):
+            return None
+        seconds = round(metrics['wall_ms'] / 1000)
+        attempts.append({'run': rid, 'duration': f'{seconds // 60}m {seconds % 60:02d}s',
+                         'tokens': metrics['tokens_out'], 'receipt': report._receipt_url(rid, model, task)})
+    text = '\n'.join(audit['text_blocks'])
+    commands = re.findall(r'<parameter name="command">(.*?)</parameter>', text, re.S)
+    return {'id': 'fable-no-answer', 'task': task,
+            'title': f"{attempts[-1]['tokens']:,} tokens. No answer.",
+            'question': 'We reran Fable 5.1 after a zero. The delivery log showed why it failed.',
+            'attempts': attempts, 'invocations': text.count('<invoke name="Bash">'),
+            'echoes': sum(c.strip() == 'echo' for c in commands),
+            'tool_calls': audit['actual_tool_use_events'], 'final_response': audit['final_response'],
+            'audit_url': attempts[-1]['receipt'].rstrip('/') + '/cli-delivery.audit.json'}
 
 
 def write_experience(out: Path, runs, tdefs, key, label, write):
@@ -158,6 +191,14 @@ def write_experience(out: Path, runs, tdefs, key, label, write):
     stories = []
     story_dir = out / 'stories'
     story_dir.mkdir(exist_ok=True)
+    editorial = fable_story(runs)
+    if editorial:
+        stories.append(editorial)
+        nested = dict(common, nav=report._nav('../'), brand=report._brand('../'))
+        write(story_dir / 'fable-no-answer.html', report._compiled(report._asset('fable-story.html')).render(
+            **nested, story=editorial))
+    else:
+        (story_dir / 'fable-no-answer.html').unlink(missing_ok=True)
     for story in STORIES:
         tid = story['task']
         if tid not in tdefs or tid not in td:

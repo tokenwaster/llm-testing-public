@@ -189,3 +189,10 @@ def test_reasoning_content_is_excluded_from_the_answer(monkeypatch):
     from harness import scoring
     tdef = types.SimpleNamespace(scoring={"answer": "42", "match": "exact"})
     assert scoring.score_answer(tdef, res.text)["score"] == 0.0
+
+def test_a_loop_verdict_carries_the_text_that_repeated():
+    g = _LoopGuard()
+    hit = False
+    for _ in range(200):
+        hit = g.feed("let me recheck. ") or hit
+    assert hit and "let me recheck" in g.evidence and " x" in g.evidence

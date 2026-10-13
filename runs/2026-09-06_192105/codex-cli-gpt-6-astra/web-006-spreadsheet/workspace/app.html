@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mini Spreadsheet</title>
+<style>
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  padding: 28px;
+  background: #f3f5fa;
+  color: #18243b;
+  font-family: system-ui, sans-serif;
+}
+main {
+  min-width: 660px;
+  min-height: 480px;
+  max-width: 1200px;
+  margin: auto;
+  background: white;
+  border: 1px solid #dce2ed;
+  border-radius: 12px;
+  padding: 24px;
+  box-shadow: 0 8px 30px #172b4d0a;
+}
+h1 { margin: 0 0 8px; font-size: 25px; }
+p { color: #60708a; margin: 0 0 22px; font-size: 14px; }
+.grid-wrap { overflow-x: auto; }
+table {
+  width: 100%;
+  min-width: 950px;
+  table-layout: fixed;
+  border-collapse: collapse;
+}
+th, td { border: 1px solid #dce2ed; height: 36px; padding: 0; }
+th { background: #edf2fa; font-size: 12px; color: #53627a; }
+th:first-child { width: 42px; }
+td input {
+  display: block;
+  width: 100%;
+  height: 36px;
+  border: 0;
+  border-radius: 0;
+  padding: 7px 8px;
+  background: transparent;
+  color: #18243b;
+  font: 14px ui-monospace, monospace;
+}
+td input:focus {
+  outline: 2px solid #4169e1;
+  outline-offset: -2px;
+  background: #f0f5ff;
+}
+td input.error { color: #b52946; }
+.actions { display: flex; align-items: center; gap: 14px; margin: 20px 0 12px; }
+button {
+  background: #345bd6;
+  color: white;
+  border: 0;
+  border-radius: 6px;
+  padding: 10px 16px;
+  font: 600 14px system-ui, sans-serif;
+  cursor: pointer;
+}
+button:hover { background: #2848b3; }
+button:focus-visible { outline: 3px solid #a5b9ff; outline-offset: 3px; }
+#status { font-size: 13px; color: #60708a; }
+label { display: block; font-size: 13px; font-weight: 600; margin-bottom: 7px; }
+textarea {
+  width: 100%;
+  min-height: 130px;
+  resize: vertical;
+  padding: 12px;
+  border: 1px solid #dce2ed;
+  border-radius: 6px;
+  font: 13px ui-monospace, monospace;
+}
+</style>
+</head>
+<body>
+<main>
+  <h1>Mini Spreadsheet</h1>
+  <p>Click a cell to edit. Start formulas with = and press Enter to commit. References update automatically.</p>
+  <div class="grid-wrap">
+    <table aria-label="Spreadsheet" id="grid"></table>
+  </div>
+  <div class="actions">
+    <button id="export" type="button">Export CSV</button>
+    <span id="status" role="status" aria-live="polite"></span>
+  </div>
+  <label for="csv">Computed values · CSV</label>
+  <textarea id="csv" spellcheck="false" aria-label="Exported CSV"></textarea>
+</main>
+<script>
+(() => {
+  "use strict";
+  const columns = "ABCDEFGHIJ";
+  const ids = [];
+  const data = Object.create(null);
+  const inputs = Object.create(null);
+  let values = Object.create(null);
+  let editing = null;
+  const ERR = Symbol("error");
+  const CYCLE = Symbol("cycle");
+  const grid = document.getElementById("grid");
+
+  function validId(id) {
+    return typeof id === "string" && /^[A-J](?:10|[1-9])$/.test(id);
+  }
+
+  function parse(source) {
+    let pos = 0;
+    function space() {
+      while (/\s/.test(source[pos] || "") && pos < source.length) pos++;
+    }
+    function primary() {
+      space();
+      if (source[pos] === "(") {
+        pos++;
+        const node = expression();
+        space();
+        if (source[pos++] !== ")") throw ERR;
+        return node;
+      }
+      const rest = source.slice(pos);
+      const number = rest.match(/^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/);
+      if (number) {
+        pos += number[0].length;
+        const value = Number(number[0]);
+        if (!Number.isFinite(value)) throw ERR;
+        return { type: "number", value };
+      }
+      const reference = rest.match(/^[A-Za-z_][A-Za-z_0-9]*/);
+      if (reference) {
+        pos += reference[0].length;
+        const id = reference[0].toUpperCase();
+        if (!validId(id)) throw ERR;
+        return { type: "reference", id };
+      }
+      throw ERR;
+    }
+    function unary() {
+      space();
+      if (source[pos] === "+" || source[pos] === "-") {
+        const op = source[pos++];
+        return { type: "unary", op, child: unary() };
+      }
+      return primary();
+    }
+    function product() {
+      let node = unary();
+      space();
+      while (source[pos] === "*" || source[pos] === "/") {
+        const op = source[pos++];
+        node = { type: "binary", op, left: node, right: unary() };
+        space();
+      }
+      return node;
+    }
+    function expression() {
+      let node = product();
+      space();
+      while (source[pos] === "+" || source[pos] === "-") {
+        const op = source[pos++];
+        node = { type: "binary", op, left: node, right: product() };
+        space();
+      }
+      return node;
+    }
+    const tree = expression();
+    space();
+    if (pos !== source.length) throw ERR;
+    return tree;
+  }
+
+  function display(value) {
+    if (value === ERR) return "#ERR";
+    if (value === CYCLE) return "#CYCLE";
+    return String(value);
+  }
+
+  function recalculate() {
+    const trees = Object.create(null);
+    const state = Object.create(null);
+    const result = Object.create(null);
+    const stack = [];
+    const cyclic = new Set();
+
+    for (const id of ids) {
+      if (data[id].startsWith("=")) {
+        try { trees[id] = parse(data[id].slice(1)); }
+        catch (_) { trees[id] = ERR; }
+      }
+    }
+
+    function numeric(value) {
+      if (value === ERR || value === CYCLE) return value;
+      if (typeof value === "number") return value;
+      if (value.trim() === "") return 0;
+      const n = Number(value);
+      return Number.isFinite(n) ? n : ERR;
+    }
+
+    function evaluate(node) {
+      if (node.type === "number") return node.value;
+      if (node.type === "reference") return numeric(visit(node.id));
+      if (node.type === "unary") {
+        const value = evaluate(node.child);
+        if (value === ERR || value === CYCLE) return value;
+        return node.op === "-" ? -value : value;
+      }
+      // Evaluate both sides so errors cannot hide a circular dependency.
+      const a = evaluate(node.left);
+      const b = evaluate(node.right);
+      if (a === CYCLE || b === CYCLE) return CYCLE;
+      if (a === ERR || b === ERR) return ERR;
+      let value;
+      switch (node.op) {
+        case "+": value = a + b; break;
+        case "-": value = a - b; break;
+        case "*": value = a * b; break;
+        case "/": value = a / b; break;
+      }
+      return Number.isFinite(value) ? value : ERR;
+    }
+
+    function visit(id) {
+      if (state[id] === 2) return result[id];
+      if (state[id] === 1) {
+        const start = stack.indexOf(id);
+        for (let i = start; i < stack.length; i++) cyclic.add(stack[i]);
+        return CYCLE;
+      }
+      state[id] = 1;
+      stack.push(id);
+      let value;
+      if (!data[id].startsWith("=")) value = data[id];
+      else if (trees[id] === ERR) value = ERR;
+      else {
+        try { value = evaluate(trees[id]); }
+        catch (_) { value = ERR; }
+      }
+      stack.pop();
+      result[id] = cyclic.has(id) ? CYCLE : value;
+      state[id] = 2;
+      return result[id];
+    }
+
+    for (const id of ids) visit(id);
+    values = result;
+    for (const id of ids) {
+      inputs[id].value = editing === id ? data[id] : display(values[id]);
+      inputs[id].classList.toggle("error", values[id] === ERR || values[id] === CYCLE);
+    }
+  }
+
+  const head = grid.createTHead().insertRow();
+  const corner = document.createElement("th");
+  corner.setAttribute("aria-label", "Row");
+  head.appendChild(corner);
+  for (const letter of columns) {
+    const th = document.createElement("th");
+    th.scope = "col";
+    th.textContent = letter;
+    head.appendChild(th);
+  }
+  const body = grid.createTBody();
+  for (let row = 1; row <= 10; row++) {
+    const tr = body.insertRow();
+    const th = document.createElement("th");
+    th.scope = "row";
+    th.textContent = row;
+    tr.appendChild(th);
+    for (const letter of columns) {
+      const id = letter + row;
+      ids.push(id);
+      data[id] = "";
+      const input = document.createElement("input");
+      input.id = "cell-" + id;
+      input.type = "text";
+      input.setAttribute("aria-label", id);
+      input.autocomplete = "off";
+      input.spellcheck = false;
+      inputs[id] = input;
+      tr.insertCell().appendChild(input);
+
+      input.addEventListener("focus", () => {
+        editing = id;
+        input.value = data[id];
+      });
+      input.addEventListener("input", () => {
+        data[id] = input.value;
+        const start = input.selectionStart;
+        const end = input.selectionEnd;
+        recalculate();
+        input.setSelectionRange(start, end);
+      });
+      input.addEventListener("blur", () => {
+        data[id] = input.value;
+        editing = null;
+        recalculate();
+      });
+      input.addEventListener("keydown", event => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          input.blur();
+        }
+      });
+    }
+  }
+
+  window.sheet = {
+    set(id, text) {
+      if (!validId(id)) throw new Error("Invalid cell: " + id);
+      data[id] = String(text);
+      recalculate();
+    },
+    get(id) {
+      if (!validId(id)) throw new Error("Invalid cell: " + id);
+      return display(values[id]);
+    },
+    raw(id) {
+      if (!validId(id)) throw new Error("Invalid cell: " + id);
+      return data[id];
+    }
+  };
+
+  document.getElementById("export").addEventListener("click", () => {
+    recalculate();
+    const escapeCSV = value => /[",\r\n]/.test(value)
+      ? '"' + value.replace(/"/g, '""') + '"' : value;
+    const rows = [];
+    for (let row = 1; row <= 10; row++) {
+      rows.push([...columns].map(letter =>
+        escapeCSV(display(values[letter + row]))
+      ).join(","));
+    }
+    document.getElementById("csv").value = rows.join("\n");
+    document.getElementById("status").textContent = "Exported 100 computed cells.";
+  });
+
+  recalculate();
+})();
+</script>
+</body>
+</html>

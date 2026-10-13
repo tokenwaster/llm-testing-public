@@ -149,7 +149,7 @@ def test_no_dead_buttons(page):
     page.reload()
     page.wait_for_timeout(500)
     dead = _ev(page, """() => {
-        const sig = () => document.body.innerHTML.length + '|' +
+        const sig = () => document.body.innerHTML + '|' +
             JSON.stringify(Object.entries(localStorage)) + '|' +
             [...document.querySelectorAll('input,textarea,select')]
                 .map(i => i.value).join('\u0001');

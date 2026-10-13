@@ -1,0 +1,438 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Top-Down Billiards</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:0;background:#1a1a1a;color:#eee;font-family:Arial,Helvetica,sans-serif;display:flex;flex-direction:column;align-items:center;min-height:100vh;padding:16px}
+  h1{margin:8px 0 4px;font-size:22px}
+  #instructions{background:#222;border:1px solid #555;border-radius:8px;padding:10px 14px;max-width:888px;margin:8px 0;line-height:1.45;font-size:14px}
+  #instructions b{color:#ffd75e}
+  #bar{display:flex;gap:12px;align-items:center;margin:8px 0}
+  #resetBtn{font-size:16px;padding:8px 18px;border-radius:8px;border:1px solid #888;background:#2e7d32;color:#fff;cursor:pointer}
+  #resetBtn:hover{background:#388e3c}
+  #powerWrap{font-size:14px;color:#ffd75e;min-width:220px}
+  #powerBarOuter{width:180px;height:12px;background:#333;border:1px solid #666;border-radius:6px;display:inline-block;vertical-align:middle;overflow:hidden;margin-left:6px}
+  #powerBar{height:100%;width:0%;background:linear-gradient(90deg,#4caf50,#ffeb3b,#f44336)}
+  canvas{background:#5d4037;border-radius:12px;box-shadow:0 8px 30px rgba(0,0,0,.6);cursor:crosshair;max-width:96vw;height:auto;touch-action:none}
+  #msg{font-size:13px;color:#ffab91;min-height:18px;margin-top:6px}
+</style>
+</head>
+<body>
+<h1>Billiards — Top-Down</h1>
+<div id="instructions">
+<b>How to shoot:</b> Press (click / tap) on the <b>white cue ball</b>, <b>drag back</b> away from your target to aim (an aim line appears), then <b>release to strike</b> — longer drag = harder shot.
+If the cue ball is potted, click anywhere on the felt to place it back. Use <b>Reset / Rack</b> to return to the starting layout.
+</div>
+<div id="bar">
+<button id="resetBtn" type="button">Reset / Rack</button>
+<span id="powerWrap">Power:<span id="powerBarOuter"><span id="powerBar" style="display:block"></span></span></span>
+</div>
+<canvas id="table"></canvas>
+<div id="msg"></div>
+<script>
+(function(){
+"use strict";
+var W = 800, H = 400, R = 12;
+var RAIL = 44;
+var POCKET_R = 24;      // capture distance (centre within this => potted)
+var POCKET_DRAW = 20;
+var FRICTION = 150;     // px/s^2 linear rolling resistance
+var STOP_E = 6;         // below this speed -> stop
+var WALL_E = 0.9;
+var BALL_E = 0.98;
+var MAX_SHOT = 1600;
+var SHOT_SCALE = 4.0;
+
+var POCKETS = [
+  {x:0,y:0},{x:W/2,y:0},{x:W,y:0},
+  {x:0,y:H},{x:W/2,y:H},{x:W,y:H}
+];
+
+var balls = []; // {x,y,vx,vy,cue,potted}
+
+var canvas = document.getElementById('table');
+canvas.width = W + RAIL*2;
+canvas.height = H + RAIL*2;
+var ctx = canvas.getContext('2d');
+
+var powerBar = document.getElementById('powerBar');
+var msg = document.getElementById('msg');
+
+var PALETTE = ['#f44336','#ff9800','#ffeb3b','#4caf50','#2196f3','#9c27b0','#e91e63','#00bcd4','#8bc34a','#ff5722','#795548','#607d8b','#cddc39','#3f51b5','#009688'];
+
+function defaultRack(){
+  var arr = [];
+  arr.push({x:W*0.22, y:H/2, vx:0, vy:0, cue:true});
+  var apexX = W*0.62, apexY = H/2;
+  var gap = 2*R + 1.2;
+  var idx = 0;
+  for(var row=0; row<5; row++){
+    for(var i=0;i<=row;i++){
+      var x = apexX + row*gap*0.88;
+      var y = apexY + (i - row/2)*gap;
+      arr.push({x:x, y:y, vx:0, vy:0});
+      idx++;
+    }
+  }
+  return arr;
+}
+
+function reset(input){
+  balls = [];
+  for(var k=0;k<input.length;k++){
+    var b=input[k];
+    balls.push({
+      x:+b.x, y:+b.y,
+      vx:+(b.vx||0), vy:+(b.vy||0),
+      cue:!!b.cue,
+      potted:false
+    });
+  }
+  aiming=false;
+  updatePower(0);
+  draw();
+}
+function state(){
+  var out=[];
+  for(var i=0;i<balls.length;i++){
+    var b=balls[i];
+    out.push({x:b.x,y:b.y,vx:b.vx,vy:b.vy,potted:!!b.potted,cue:!!b.cue});
+  }
+  return out;
+}
+function shoot(vx,vy){
+  var c=null;
+  for(var i=0;i<balls.length;i++){ if(balls[i].cue && !balls[i].potted){ c=balls[i]; break; } }
+  if(!c){ for(var j=0;j<balls.length;j++){ if(balls[j].cue){ c=balls[j]; break; } } }
+  if(!c) return;
+  if(c.potted){
+    // bring back if shot while potted (API safety): unpot at current spot if playable else centre
+    var ok=false;
+    if(c.x>R && c.x<W-R && c.y>R && c.y<H-R){
+      ok=true;
+      for(var p=0;p<POCKETS.length;p++){
+        var dx=c.x-POCKETS[p].x, dy=c.y-POCKETS[p].y;
+        if(dx*dx+dy*dy < POCKET_R*POCKET_R){ ok=false; break; }
+      }
+    }
+    if(!ok){ c.x=W*0.22; c.y=H/2; }
+    c.potted=false;
+  }
+  c.vx=+vx; c.vy=+vy;
+  draw();
+}
+
+function physics(dt){
+  if(!(dt>0)) return;
+  var maxH = 1/240;
+  var n = Math.ceil(dt/maxH);
+  if(n<1) n=1;
+  if(n>2000) n=2000;
+  var h = dt/n;
+  for(var s=0;s<n;s++){
+    var i,j;
+    // friction + integrate
+    for(i=0;i<balls.length;i++){
+      var b=balls[i];
+      if(b.potted) continue;
+      var sp=Math.sqrt(b.vx*b.vx+b.vy*b.vy);
+      if(sp>0){
+        var ns=sp - FRICTION*h;
+        if(ns<0) ns=0;
+        if(ns<STOP_E) ns=0;
+        if(ns===0){ b.vx=0; b.vy=0; }
+        else { var k=ns/sp; b.vx*=k; b.vy*=k; }
+      }
+      b.x+=b.vx*h;
+      b.y+=b.vy*h;
+    }
+    // pockets (before cushions so balls falling in don't bounce)
+    for(i=0;i<balls.length;i++){
+      var bb=balls[i];
+      if(bb.potted) continue;
+      for(j=0;j<POCKETS.length;j++){
+        var dx=bb.x-POCKETS[j].x, dy=bb.y-POCKETS[j].y;
+        if(dx*dx+dy*dy < POCKET_R*POCKET_R){
+          bb.potted=true; bb.vx=0; bb.vy=0;
+          break;
+        }
+      }
+    }
+    // cushions
+    for(i=0;i<balls.length;i++){
+      var c=balls[i];
+      if(c.potted) continue;
+      if(c.x<R){ c.x=R; if(c.vx<0) c.vx=-c.vx*WALL_E; }
+      else if(c.x>W-R){ c.x=W-R; if(c.vx>0) c.vx=-c.vx*WALL_E; }
+      if(c.y<R){ c.y=R; if(c.vy<0) c.vy=-c.vy*WALL_E; }
+      else if(c.y>H-R){ c.y=H-R; if(c.vy>0) c.vy=-c.vy*WALL_E; }
+      // kill micro jitter from bounces
+      var s2=Math.sqrt(c.vx*c.vx+c.vy*c.vy);
+      if(s2>0 && s2<STOP_E){ c.vx=0; c.vy=0; }
+    }
+    // ball-ball collisions
+    for(i=0;i<balls.length;i++){
+      var a=balls[i];
+      if(a.potted) continue;
+      for(j=i+1;j<balls.length;j++){
+        var d=balls[j];
+        if(d.potted) continue;
+        var ddx=d.x-a.x, ddy=d.y-a.y;
+        var distSq=ddx*ddx+ddy*ddy;
+        var minD=2*R;
+        if(distSq>0 && distSq<minD*minD){
+          var dist=Math.sqrt(distSq);
+          var nx=ddx/dist, ny=ddy/dist;
+          var overlap=minD-dist;
+          a.x-=nx*overlap/2; a.y-=ny*overlap/2;
+          d.x+=nx*overlap/2; d.y+=ny*overlap/2;
+          var rvx=a.vx-d.vx, rvy=a.vy-d.vy;
+          var rel=rvx*nx+rvy*ny;
+          if(rel>0){
+            var e=BALL_E;
+            var imp=(1+e)/2*rel;
+            a.vx-=imp*nx; a.vy-=imp*ny;
+            d.vx+=imp*nx; d.vy+=imp*ny;
+          }
+        } else if(distSq===0){
+          a.x-=0.5; d.x+=0.5;
+        }
+      }
+    }
+    // keep inside after positional correction
+    for(i=0;i<balls.length;i++){
+      var q=balls[i];
+      if(q.potted) continue;
+      if(q.x<R) q.x=R;
+      if(q.x>W-R) q.x=W-R;
+      if(q.y<R) q.y=R;
+      if(q.y>H-R) q.y=H-R;
+    }
+  }
+}
+
+function step(dt){
+  physics(dt);
+  draw();
+}
+
+// ---- rendering ----
+function draw(){
+  // wood
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+  var g0=ctx.createLinearGradient(0,0,0,canvas.height);
+  g0.addColorStop(0,'#6d4c41'); g0.addColorStop(1,'#4e342e');
+  ctx.fillStyle=g0;
+  ctx.fillRect(0,0,canvas.width,canvas.height);
+  // felt
+  ctx.fillStyle='#0a6c2e';
+  ctx.fillRect(RAIL,RAIL,W,H);
+  // felt shading
+  ctx.fillStyle='rgba(255,255,255,0.04)';
+  ctx.fillRect(RAIL,RAIL,W,H/2);
+  // cushion edge
+  ctx.strokeStyle='#2e1a12';
+  ctx.lineWidth=4;
+  ctx.strokeRect(RAIL,RAIL,W,H);
+  // diamonds
+  ctx.fillStyle='#d7ccc8';
+  for(var di=1;di<8;di++){ if(di===4) continue; ctx.beginPath(); ctx.arc(RAIL+di*W/8, RAIL/2, 4,0,Math.PI*2); ctx.fill(); ctx.beginPath(); ctx.arc(RAIL+di*W/8, RAIL+H+RAIL/2, 4,0,Math.PI*2); ctx.fill(); }
+  for(var dj=1;dj<4;dj++){ ctx.beginPath(); ctx.arc(RAIL/2, RAIL+dj*H/4, 4,0,Math.PI*2); ctx.fill(); ctx.beginPath(); ctx.arc(RAIL+W+RAIL/2, RAIL+dj*H/4, 4,0,Math.PI*2); ctx.fill(); }
+  // pockets
+  for(var p=0;p<POCKETS.length;p++){
+    var px=RAIL+POCKETS[p].x, py=RAIL+POCKETS[p].y;
+    ctx.fillStyle='#000';
+    ctx.beginPath(); ctx.arc(px,py,POCKET_DRAW,0,Math.PI*2); ctx.fill();
+    ctx.strokeStyle='#8d6e63'; ctx.lineWidth=3;
+    ctx.beginPath(); ctx.arc(px,py,POCKET_DRAW,0,Math.PI*2); ctx.stroke();
+  }
+  // aim line
+  if(aiming){
+    var cue=getCue();
+    if(cue && !cue.potted){
+      var sx=cue.x-aimMouse.x, sy=cue.y-aimMouse.y;
+      var len=Math.sqrt(sx*sx+sy*sy);
+      if(len>4){
+        var nx=sx/len, ny=sy/len;
+        var lineLen=Math.min(380, 40+len*1.2);
+        ctx.save();
+        ctx.strokeStyle='rgba(255,255,255,0.9)';
+        ctx.lineWidth=2;
+        ctx.setLineDash([8,6]);
+        ctx.beginPath();
+        ctx.moveTo(RAIL+cue.x+nx*(R+2), RAIL+cue.y+ny*(R+2));
+        ctx.lineTo(RAIL+cue.x+nx*lineLen, RAIL+cue.y+ny*lineLen);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        // cue stick behind
+        var pull=Math.min(len,220);
+        ctx.strokeStyle='#c89b62'; ctx.lineWidth=6; ctx.lineCap='round';
+        ctx.beginPath();
+        ctx.moveTo(RAIL+cue.x-nx*(R+4+pull*0.4), RAIL+cue.y-ny*(R+4+pull*0.4));
+        ctx.lineTo(RAIL+cue.x-nx*(R+40+pull*0.4), RAIL+cue.y-ny*(R+40+pull*0.4));
+        ctx.stroke();
+        ctx.restore();
+        // ghost target circle
+        ctx.fillStyle='rgba(255,255,255,0.35)';
+        ctx.beginPath(); ctx.arc(RAIL+cue.x+nx*lineLen, RAIL+cue.y+ny*lineLen, 5,0,Math.PI*2); ctx.fill();
+      }
+    }
+  }
+  // balls
+  for(var i=0;i<balls.length;i++){
+    var b=balls[i];
+    if(b.potted) continue;
+    var bx=RAIL+b.x, by=RAIL+b.y;
+    ctx.beginPath(); ctx.arc(bx,by,R+1.5,0,Math.PI*2); ctx.fillStyle='rgba(0,0,0,0.35)'; ctx.fill();
+    ctx.beginPath(); ctx.arc(bx,by,R,0,Math.PI*2);
+    if(b.cue){ ctx.fillStyle='#ffffff'; }
+    else { ctx.fillStyle=PALETTE[(i-1)%PALETTE.length]; }
+    ctx.fill();
+    ctx.strokeStyle='rgba(0,0,0,0.5)'; ctx.lineWidth=1; ctx.stroke();
+    ctx.fillStyle='rgba(255,255,255,0.7)';
+    ctx.beginPath(); ctx.arc(bx-3.5,by-3.5,3,0,Math.PI*2); ctx.fill();
+    if(!b.cue){
+      ctx.fillStyle='#fff';
+      ctx.beginPath(); ctx.arc(bx,by,5.5,0,Math.PI*2); ctx.fill();
+      ctx.fillStyle='#111'; ctx.font='7px Arial'; ctx.textAlign='center'; ctx.textBaseline='middle';
+      ctx.fillText(String(i),bx,by);
+    }
+  }
+}
+
+function getCue(){
+  for(var i=0;i<balls.length;i++) if(balls[i].cue) return balls[i];
+  return null;
+}
+function allStopped(){
+  for(var i=0;i<balls.length;i++){ var b=balls[i]; if(!b.potted && (b.vx!==0||b.vy!==0)) return false; }
+  return true;
+}
+function updatePower(frac){
+  if(frac<0) frac=0; if(frac>1) frac=1;
+  powerBar.style.width=(frac*100).toFixed(1)+'%';
+}
+
+// ---- mouse aiming ----
+var aiming=false;
+var aimMouse={x:0,y:0};
+
+function toPlay(e){
+  var rect=canvas.getBoundingClientRect();
+  var sx=canvas.width/rect.width, sy=canvas.height/rect.height;
+  var cx=(e.clientX-rect.left)*sx - RAIL;
+  var cy=(e.clientY-rect.top)*sy - RAIL;
+  return {x:cx,y:cy};
+}
+function cueScreenDist(m){
+  var c=getCue();
+  if(!c) return 1e9;
+  var dx=m.x-c.x, dy=m.y-c.y;
+  return Math.sqrt(dx*dx+dy*dy);
+}
+canvas.addEventListener('mousedown', function(e){
+  var m=toPlay(e);
+  var cue=getCue();
+  if(!cue) return;
+  if(cue.potted){
+    // place cue ball where clicked if legal
+    var px=Math.max(R,Math.min(W-R,m.x));
+    var py=Math.max(R,Math.min(H-R,m.y));
+    var blocked=false;
+    for(var i=0;i<POCKETS.length;i++){ var dx=px-POCKETS[i].x, dy=py-POCKETS[i].y; if(dx*dx+dy*dy<POCKET_R*POCKET_R+100){ blocked=true; break; } }
+    if(!blocked){
+      for(var j=0;j<balls.length;j++){ var b=balls[j]; if(b.potted||b.cue) continue; var ddx=b.x-px, ddy=b.y-py; if(ddx*ddx+ddy*ddy < (2*R)*(2*R)){ blocked=true; break; } }
+    }
+    if(!blocked){ cue.x=px; cue.y=py; cue.vx=0; cue.vy=0; cue.potted=false; msg.textContent=''; draw(); }
+    else { msg.textContent='Cannot place cue ball there — pick a free spot.'; }
+    return;
+  }
+  if(cueScreenDist(m) < R+14){
+    aiming=true;
+    aimMouse=m;
+    msg.textContent='';
+    draw();
+    e.preventDefault();
+  }
+});
+canvas.addEventListener('mousemove', function(e){
+  if(!aiming) return;
+  aimMouse=toPlay(e);
+  var cue=getCue();
+  if(cue){
+    var dx=cue.x-aimMouse.x, dy=cue.y-aimMouse.y;
+    var len=Math.sqrt(dx*dx+dy*dy);
+    updatePower(len/220);
+  }
+  draw();
+});
+function endAim(e){
+  if(!aiming) return;
+  aiming=false;
+  var cue=getCue();
+  if(e) aimMouse=toPlay(e);
+  if(cue && !cue.potted){
+    var dx=cue.x-aimMouse.x, dy=cue.y-aimMouse.y;
+    var len=Math.sqrt(dx*dx+dy*dy);
+    if(len>6){
+      var vx=dx*SHOT_SCALE, vy=dy*SHOT_SCALE;
+      var sp=Math.sqrt(vx*vx+vy*vy);
+      if(sp>MAX_SHOT){ vx*=MAX_SHOT/sp; vy*=MAX_SHOT/sp; }
+      shoot(vx,vy);
+      var c2=getCue();
+      if(c2 && c2.potted) msg.textContent='Cue ball potted! Click on the felt to place it back.';
+    }
+  }
+  updatePower(0);
+  draw();
+}
+canvas.addEventListener('mouseup', function(e){ endAim(e); });
+canvas.addEventListener('mouseleave', function(){ if(aiming){ endAim(null); } });
+// touch support
+canvas.addEventListener('touchstart', function(e){ if(e.touches.length>0){ var t=e.touches[0]; var ev={clientX:t.clientX,clientY:t.clientY,preventDefault:function(){e.preventDefault();}}; canvas.dispatchEvent(new MouseEvent('mousedown',{clientX:t.clientX,clientY:t.clientY})); e.preventDefault(); } },{passive:false});
+canvas.addEventListener('touchmove', function(e){ if(e.touches.length>0){ e.preventDefault(); var m; var rect=canvas.getBoundingClientRect(); var sx=canvas.width/rect.width, sy=canvas.height/rect.height; m={x:(e.touches[0].clientX-rect.left)*sx-RAIL, y:(e.touches[0].clientY-rect.top)*sy-RAIL}; if(aiming){ aimMouse=m; var cue=getCue(); if(cue){ var dx=cue.x-m.x, dy=cue.y-m.y; updatePower(Math.sqrt(dx*dx+dy*dy)/220);} draw(); } } },{passive:false});
+canvas.addEventListener('touchend', function(e){ endAim(e.changedTouches&&e.changedTouches.length?{clientX:e.changedTouches[0].clientX,clientY:e.changedTouches[0].clientY}:null); e.preventDefault(); });
+
+document.getElementById('resetBtn').addEventListener('click', function(){
+  reset(defaultRack());
+  msg.textContent='';
+});
+
+// ---- loop ----
+var running=false, rafId=null, lastT=0;
+function loop(t){
+  if(!running) return;
+  var dt=(t-lastT)/1000;
+  lastT=t;
+  if(dt<0) dt=0;
+  if(dt>0.05) dt=0.05;
+  if(dt>0) step(dt);
+  // show hint if cue potted
+  var cue=getCue();
+  if(cue && cue.potted && allStopped() && msg.textContent==='') msg.textContent='Cue ball potted! Click on the felt to place it back.';
+  rafId=requestAnimationFrame(loop);
+}
+function pause(){ running=false; if(rafId!==null){ cancelAnimationFrame(rafId); rafId=null; } }
+function resume(){ if(running) return; running=true; lastT=performance.now(); rafId=requestAnimationFrame(loop); }
+
+window.sim = {
+  W: W,
+  H: H,
+  R: R,
+  reset: reset,
+  step: step,
+  state: state,
+  shoot: shoot,
+  pause: pause,
+  resume: resume
+};
+
+reset(defaultRack());
+resume();
+})();
+</script>
+</body>
+</html>

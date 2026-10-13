@@ -168,7 +168,7 @@ def test_no_dead_buttons(page):
     page.reload()
     page.wait_for_timeout(500)
     dead = _ev(page, """() => {
-        const sig = () => document.body.innerHTML.length + '|' +
+        const sig = () => document.body.innerHTML + '|' +
             JSON.stringify(Object.entries(localStorage)) + '|' +
             [...document.querySelectorAll('input,textarea,select')]
                 .map(i => i.value).join('\u0001');
@@ -178,6 +178,16 @@ def test_no_dead_buttons(page):
                 'input[type=text], input:not([type]), input[type=number]')) {
             i.value = i.type === 'number' ? '42' : 'test item';
             i.dispatchEvent(new Event('input', {bubbles: true}));
+        }
+        // A clear-filter action needs an active filter, just as submit needs
+        // valid input. Clearing an already-clear filter is a legitimate no-op.
+        for (const id of ['filter-from', 'filter-to']) {
+            const input = document.getElementById(id);
+            if (input) {
+                input.value = '2026-01-01';
+                input.dispatchEvent(new Event('input', {bubbles: true}));
+                input.dispatchEvent(new Event('change', {bubbles: true}));
+            }
         }
         const out = [];
         for (const b of document.querySelectorAll('button')) {

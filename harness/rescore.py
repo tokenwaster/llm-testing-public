@@ -1,5 +1,10 @@
 
 import fnmatch
+import hashlib
+import shutil
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
 
 from . import config, report, scoring
 from .tasks import load_tasks
@@ -34,6 +39,39 @@ class RunInProgress(Exception):
 def _active_run() -> str | None:
     from .runner import active_run
     return active_run()
+
+
+def save_rescore(tdir, record, task):
+    """Keep the prior grade and both checker versions before replacing a score."""
+    stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
+    history = tdir / 'grading-history' / stamp
+    history.mkdir(parents=True)
+    original = tdir / 'score.json'
+    before = original.read_bytes() if original.is_file() else None
+    if before is not None:
+        (history / 'before-score.json').write_bytes(before)
+    else:
+        write_json(history / 'before-score.json', None)
+    previous_checker = tdir / 'workspace' / 'test_checker.py'
+    prior_audit = read_json(original, {}).get('grading_audit')
+    if prior_audit:
+        prior = (tdir / prior_audit / 'checker.py').resolve()
+        if prior.is_relative_to(tdir.resolve()) and prior.is_file():
+            previous_checker = prior
+    if previous_checker.is_file():
+        shutil.copy2(previous_checker, history / 'before-checker.py')
+    if task.checker:
+        shutil.copy2(task.checker, history / 'checker.py')
+    record = dict(record, graded_task_hash=task.content_hash,
+                  scorer_version=config.suite_version(),
+                  grading_audit=f'grading-history/{stamp}/')
+    write_json(history / 'after-score.json', record)
+    write_json(history / 'audit.json', {
+        'reason': 'Scorer rerun; original model output and generation metadata preserved.',
+        'before_score_sha256': hashlib.sha256(before).hexdigest() if before is not None else None,
+        'checker_sha256': hashlib.sha256(task.checker.read_bytes()).hexdigest() if task.checker else None,
+    })
+    write_json(original, record)
 
 
 def _rescore(selector, progress=print, force: bool = False) -> int:
@@ -72,7 +110,7 @@ def _rescore(selector, progress=print, force: bool = False) -> int:
                                        f"({over:,} output tokens)")}
                     if old.get("scored_by") == "human":
                         rec["voided_human_score"] = old.get("score")
-                    write_json(tdir / "score.json", rec)
+                    save_rescore(tdir, rec, task)
                     progress(f"{run_dir.name} {model_dir.name} {tdir.name}: "
                              f"{old.get('score')} -> 0.0  <-- over budget")
                     n += 1
@@ -80,11 +118,17 @@ def _rescore(selector, progress=print, force: bool = False) -> int:
                 if old.get("scored_by") == "human":
                     skipped_human.append(f"{model_dir.name}/{tdir.name}")
                     continue
+                if metrics.get('status') == 'error':
+                    continue
                 if task.scoring_type in ("pytest", "webapp", "response"):
                     ws = tdir / "workspace"
                     if not ws.is_dir() or old.get("status") != "scored":
                         continue
-                    rec = scoring.run_pytest_checker(task, ws)
+                    with tempfile.TemporaryDirectory(prefix='llmtest-rescore-') as scratch:
+                        work = Path(scratch) / 'workspace'
+                        shutil.copytree(ws, work, ignore=shutil.ignore_patterns(
+                            '__pycache__', '.pytest_cache', '.git'))
+                        rec = scoring.run_pytest_checker(task, work)
                 elif task.scoring_type == "answer":
                     text = _final_response(tdir)
                     if text is None:
@@ -93,7 +137,7 @@ def _rescore(selector, progress=print, force: bool = False) -> int:
                 else:
                     continue
                 rec["summary"] += " (rescored)"
-                write_json(tdir / "score.json", rec)
+                save_rescore(tdir, rec, task)
                 mark = "" if old.get("score") == rec["score"] else "  <-- changed"
                 progress(f"{run_dir.name} {model_dir.name} {tdir.name}: "
                          f"{old.get('score')} -> {rec['score']}{mark}")

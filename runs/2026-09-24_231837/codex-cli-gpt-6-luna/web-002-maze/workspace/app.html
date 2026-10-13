@@ -1,0 +1,402 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Maze Explorers</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    display: grid;
+    place-items: center;
+    padding: 24px;
+    background: #101820;
+    color: #ecf3f7;
+    font: 15px/1.45 system-ui, sans-serif;
+  }
+  main { width: min(92vw, 760px); }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    margin-bottom: 14px;
+  }
+  h1 { margin: 0; font-size: clamp(20px, 4vw, 28px); }
+  .stats { display: flex; align-items: center; gap: 18px; }
+  .stat { color: #aabac5; }
+  .stat strong { color: #fff; font-variant-numeric: tabular-nums; }
+  #reset {
+    border: 0;
+    border-radius: 7px;
+    padding: 9px 14px;
+    background: #45c4a0;
+    color: #09251e;
+    font: inherit;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  #reset:hover { background: #69d9b9; }
+  #maze {
+    width: 100%;
+    aspect-ratio: 1;
+    min-width: 400px;
+    min-height: 400px;
+    overflow: hidden;
+    border: 1px solid #394954;
+    border-radius: 8px;
+    background: #17232c;
+  }
+  canvas { display: block; width: 100%; height: 100%; }
+  .hint { margin: 10px 0 0; color: #9aabb6; font-size: 13px; }
+  @media (max-width: 520px) {
+    body { padding: 12px; }
+    header { align-items: flex-start; flex-wrap: wrap; }
+    .stats { gap: 12px; }
+    #maze { min-width: 0; min-height: 0; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Maze Explorers</h1>
+    <div class="stats">
+      <span class="stat">Arrived <strong id="completed">0 / 24</strong></span>
+      <span class="stat">Time <strong id="timer">0</strong></span>
+      <button id="reset" type="button">Reset</button>
+    </div>
+  </header>
+  <div id="maze"><canvas aria-label="A randomly generated maze and 24 exploring bots"></canvas></div>
+  <p class="hint">Each bot explores and remembers its own routes. Press Reset for a new maze.</p>
+</main>
+<script>
+(() => {
+  "use strict";
+
+  const ROWS = 21, COLS = 21, BOT_COUNT = 24;
+  const COLORS = [
+    "#ff5d73","#42d6ff","#ffd447","#a77bff","#ff8d42","#5af0aa",
+    "#f36cda","#89e34c","#ffb2a5","#63a1ff","#d9e65c","#f58eec",
+    "#45e0d0","#ffcf9d","#bf8aff","#91f276","#ff668c","#61e7ff",
+    "#ffc04b","#89aaff","#e69bff","#58dfa1","#ff9e64","#d5ed65"
+  ];
+  const DIRS = [
+    { name: "n", dr: -1, dc: 0, opposite: "s" },
+    { name: "e", dr: 0, dc: 1, opposite: "w" },
+    { name: "s", dr: 1, dc: 0, opposite: "n" },
+    { name: "w", dr: 0, dc: -1, opposite: "e" }
+  ];
+  const canvas = document.querySelector("#maze canvas");
+  const ctx = canvas.getContext("2d");
+  const completedEl = document.getElementById("completed");
+  const timerEl = document.getElementById("timer");
+
+  let seed = 1, rng, maze, spawn, exit, bots, elapsed = 0;
+  let running = false, lastFrame = 0, accumulator = 0;
+  let cellSize = 1, offsetX = 0, offsetY = 0;
+
+  function seededRandom(s) {
+    let x = s >>> 0;
+    return function() {
+      x += 0x6D2B79F5;
+      let t = x;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function shuffled(array, random) {
+    const result = array.slice();
+    for (let i = result.length - 1; i > 0; i--) {
+      const j = Math.floor(random() * (i + 1));
+      [result[i], result[j]] = [result[j], result[i]];
+    }
+    return result;
+  }
+
+  function cell(r, c) { return maze[r][c]; }
+  function key(r, c) { return r + "," + c; }
+
+  function makeMaze() {
+    maze = Array.from({ length: ROWS }, () =>
+      Array.from({ length: COLS }, () => ({ n: true, e: true, s: true, w: true }))
+    );
+    const visited = Array.from({ length: ROWS }, () => Array(COLS).fill(false));
+    const stack = [{ r: spawn.r, c: spawn.c }];
+    visited[spawn.r][spawn.c] = true;
+
+    while (stack.length) {
+      const here = stack[stack.length - 1];
+      const choices = shuffled(DIRS, rng).filter(d => {
+        const r = here.r + d.dr, c = here.c + d.dc;
+        return r >= 0 && r < ROWS && c >= 0 && c < COLS && !visited[r][c];
+      });
+      if (!choices.length) {
+        stack.pop();
+        continue;
+      }
+      const d = choices[0], nr = here.r + d.dr, nc = here.c + d.dc;
+      cell(here.r, here.c)[d.name] = false;
+      cell(nr, nc)[d.opposite] = false;
+      visited[nr][nc] = true;
+      stack.push({ r: nr, c: nc });
+    }
+  }
+
+  function createBots() {
+    bots = Array.from({ length: BOT_COUNT }, (_, id) => ({
+      id,
+      color: COLORS[id],
+      r: spawn.r, c: spawn.c,
+      from: { r: spawn.r, c: spawn.c },
+      to: { r: spawn.r, c: spawn.c },
+      progress: 1,
+      path: [{ r: spawn.r, c: spawn.c }],
+      deadEnds: [],
+      finishTick: null,
+      // Each bot keeps its own edge-traversal counts and DFS stack.
+      edges: new Map(),
+      stack: [{ r: spawn.r, c: spawn.c }],
+      seen: new Set([key(spawn.r, spawn.c)]),
+      preference: shuffled(DIRS, seededRandom((seed + Math.imul(id + 1, 0x9e3779b9)) >>> 0))
+    }));
+  }
+
+  function edgeKey(r, c, d) {
+    const nr = r + d.dr, nc = c + d.dc;
+    return r < nr || (r === nr && c < nc)
+      ? key(r, c) + "|" + key(nr, nc)
+      : key(nr, nc) + "|" + key(r, c);
+  }
+
+  function markDead(bot, pos) {
+    const k = key(pos.r, pos.c);
+    if (!bot.deadEnds.some(p => p.r === pos.r && p.c === pos.c)) {
+      bot.deadEnds.push({ r: pos.r, c: pos.c });
+    }
+    bot.seen.add(k);
+  }
+
+  function chooseMove(bot) {
+    const current = { r: bot.r, c: bot.c };
+    // Examine only walls learned from the current cell. In a perfect maze,
+    // unvisited open neighbors form the unexplored DFS frontier.
+    const candidates = bot.preference.filter(d => {
+      if (cell(bot.r, bot.c)[d.name]) return false;
+      const nr = bot.r + d.dr, nc = bot.c + d.dc;
+      const count = bot.edges.get(edgeKey(bot.r, bot.c, d)) || 0;
+      return count < 2 && !bot.seen.has(key(nr, nc));
+    });
+
+    if (candidates.length) {
+      const d = candidates[0];
+      return { r: bot.r + d.dr, c: bot.c + d.dc, dir: d, backtrack: false };
+    }
+
+    // All available branches have been explored. Mark this cell dead and
+    // retreat along the DFS tree; each tree passage is used at most twice.
+    markDead(bot, current);
+    if (bot.stack.length > 1) {
+      bot.stack.pop();
+      const parent = bot.stack[bot.stack.length - 1];
+      const d = DIRS.find(x => bot.r + x.dr === parent.r && bot.c + x.dc === parent.c);
+      if (d && !cell(bot.r, bot.c)[d.name]) {
+        const count = bot.edges.get(edgeKey(bot.r, bot.c, d)) || 0;
+        if (count < 2) return { r: parent.r, c: parent.c, dir: d, backtrack: true };
+      }
+    }
+
+    // Defensive recovery for a fully explored component: find the nearest
+    // ancestor with an unused branch using only recorded local knowledge.
+    while (bot.stack.length > 1) {
+      const parent = bot.stack[bot.stack.length - 1];
+      if (bot.r !== parent.r || bot.c !== parent.c) {
+        const d = DIRS.find(x => bot.r + x.dr === parent.r && bot.c + x.dc === parent.c);
+        if (d && (bot.edges.get(edgeKey(bot.r, bot.c, d)) || 0) < 2)
+          return { r: parent.r, c: parent.c, dir: d, backtrack: true };
+      }
+      bot.stack.pop();
+    }
+    return null;
+  }
+
+  function stepBot(bot, tickNumber) {
+    if (bot.finishTick !== null) return;
+    const move = chooseMove(bot);
+    if (!move) {
+      // A connected perfect maze always has an exit reachable by DFS.
+      return;
+    }
+    const ek = edgeKey(bot.r, bot.c, move.dir);
+    bot.edges.set(ek, (bot.edges.get(ek) || 0) + 1);
+    bot.from = { r: bot.r, c: bot.c };
+    bot.r = move.r;
+    bot.c = move.c;
+    bot.to = { r: bot.r, c: bot.c };
+    bot.progress = 0;
+    bot.path.push({ r: bot.r, c: bot.c });
+
+    if (bot.r === exit.r && bot.c === exit.c) {
+      bot.finishTick = tickNumber;
+      bot.progress = 1;
+      bot.stack = [];
+      return;
+    }
+
+    if (!move.backtrack) {
+      bot.stack.push({ r: bot.r, c: bot.c });
+      bot.seen.add(key(bot.r, bot.c));
+    }
+  }
+
+  function tickOne() {
+    if (!running) return;
+    const nextTick = elapsed + 1;
+    for (const bot of bots) stepBot(bot, nextTick);
+    elapsed = nextTick;
+    if (bots.every(bot => bot.finishTick !== null)) running = false;
+    updateStats();
+  }
+
+  function updateStats() {
+    const done = bots.reduce((sum, bot) => sum + (bot.finishTick !== null ? 1 : 0), 0);
+    completedEl.textContent = done + " / " + BOT_COUNT;
+    timerEl.textContent = String(elapsed);
+  }
+
+  function reset(newSeed) {
+    if (typeof newSeed === "number" && Number.isFinite(newSeed)) seed = newSeed >>> 0;
+    else seed = ((Date.now() ^ Math.floor(Math.random() * 0xffffffff)) >>> 0);
+    rng = seededRandom(seed);
+    spawn = { r: 0, c: 0 };
+    exit = { r: ROWS - 1, c: COLS - 1 };
+    makeMaze();
+    createBots();
+    elapsed = 0;
+    running = true;
+    accumulator = 0;
+    updateStats();
+    draw();
+  }
+
+  function resize() {
+    const rect = canvas.getBoundingClientRect();
+    const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+    canvas.width = Math.round(rect.width * dpr);
+    canvas.height = Math.round(rect.height * dpr);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const w = rect.width, h = rect.height;
+    cellSize = Math.min(w / COLS, h / ROWS);
+    offsetX = (w - cellSize * COLS) / 2;
+    offsetY = (h - cellSize * ROWS) / 2;
+    draw();
+  }
+
+  function draw() {
+    if (!ctx || !maze) return;
+    const rect = canvas.getBoundingClientRect();
+    const w = rect.width, h = rect.height;
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = "#17232c";
+    ctx.fillRect(0, 0, w, h);
+
+    // Exit and spawn are inset so the surrounding walls remain clear.
+    ctx.fillStyle = "#245b49";
+    ctx.fillRect(offsetX + exit.c * cellSize, offsetY + exit.r * cellSize, cellSize, cellSize);
+    ctx.fillStyle = "#344052";
+    ctx.fillRect(offsetX + spawn.c * cellSize, offsetY + spawn.r * cellSize, cellSize, cellSize);
+
+    ctx.strokeStyle = "#e0e9ed";
+    ctx.lineWidth = Math.max(1, cellSize * 0.075);
+    ctx.lineCap = "square";
+    ctx.beginPath();
+    for (let r = 0; r < ROWS; r++) {
+      for (let c = 0; c < COLS; c++) {
+        const x = offsetX + c * cellSize, y = offsetY + r * cellSize;
+        const walls = cell(r, c);
+        if (walls.n) { ctx.moveTo(x, y); ctx.lineTo(x + cellSize, y); }
+        if (walls.w) { ctx.moveTo(x, y); ctx.lineTo(x, y + cellSize); }
+        if (c === COLS - 1 && walls.e) { ctx.moveTo(x + cellSize, y); ctx.lineTo(x + cellSize, y + cellSize); }
+        if (r === ROWS - 1 && walls.s) { ctx.moveTo(x, y + cellSize); ctx.lineTo(x + cellSize, y + cellSize); }
+      }
+    }
+    ctx.stroke();
+
+    // Small marker for exit.
+    ctx.fillStyle = "#8df2c7";
+    ctx.beginPath();
+    ctx.arc(offsetX + (exit.c + 0.5) * cellSize, offsetY + (exit.r + 0.5) * cellSize,
+      Math.max(1.5, cellSize * 0.12), 0, Math.PI * 2);
+    ctx.fill();
+
+    for (const bot of bots) {
+      if (bot.finishTick !== null) continue;
+      const t = bot.progress >= 1 ? 1 : bot.progress;
+      const x = offsetX + (bot.from.c + 0.5 + (bot.to.c - bot.from.c) * t) * cellSize;
+      const y = offsetY + (bot.from.r + 0.5 + (bot.to.r - bot.from.r) * t) * cellSize;
+      const radius = Math.max(2, Math.min(cellSize * 0.22, 5.5));
+      ctx.fillStyle = "rgba(0,0,0,.55)";
+      ctx.beginPath(); ctx.arc(x, y, radius + 1, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = bot.color;
+      ctx.beginPath(); ctx.arc(x, y, radius, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = "#101820";
+      ctx.lineWidth = Math.max(0.7, cellSize * 0.045);
+      ctx.stroke();
+    }
+  }
+
+  function animate(now) {
+    if (!lastFrame) lastFrame = now;
+    const delta = Math.min(100, now - lastFrame);
+    lastFrame = now;
+    if (running) {
+      accumulator += delta;
+      const tickMs = 65;
+      while (accumulator >= tickMs && running) {
+        tickOne();
+        accumulator -= tickMs;
+      }
+      const fraction = Math.min(1, accumulator / tickMs);
+      for (const bot of bots) {
+        if (bot.finishTick === null && bot.progress < 1) bot.progress = fraction;
+      }
+    } else {
+      accumulator = 0;
+    }
+    draw();
+    requestAnimationFrame(animate);
+  }
+
+  document.getElementById("reset").addEventListener("click", () => reset());
+  window.addEventListener("resize", resize);
+
+  window.game = {
+    tick(n) {
+      const count = Math.max(0, Math.floor(Number(n) || 0));
+      for (let i = 0; i < count && running; i++) tickOne();
+      for (const bot of bots) if (bot.finishTick === null && bot.progress < 1) bot.progress = 1;
+      draw();
+    },
+    reset(seedArg) { reset(seedArg); },
+    get elapsed() { return elapsed; },
+    get size() { return { rows: ROWS, cols: COLS }; },
+    get spawn() { return { r: spawn.r, c: spawn.c }; },
+    get exit() { return { r: exit.r, c: exit.c }; },
+    walls(r, c) {
+      if (!Number.isInteger(r) || !Number.isInteger(c) || r < 0 || r >= ROWS || c < 0 || c >= COLS) return null;
+      return { n: cell(r, c).n, e: cell(r, c).e, s: cell(r, c).s, w: cell(r, c).w };
+    },
+    get bots() { return bots; }
+  };
+
+  reset(1);
+  resize();
+  requestAnimationFrame(animate);
+})();
+</script>
+</body>
+</html>

@@ -129,7 +129,10 @@ __EXPECT__}
 
 
 def _last(label):
-    m = re.findall(rf"(?im)^\\s*{label}\\s*[:=]\\s*(.+?)\\s*$", TEXT)
+    # Uppercase labels win so a lowercase code line after the answer block
+    # (`has_cycle = True`) cannot override it.
+    m = (re.findall(rf"(?m)^\\s*{label}\\s*[:=]\\s*(.+?)\\s*$", TEXT)
+         or re.findall(rf"(?im)^\\s*{label}\\s*[:=]\\s*(.+?)\\s*$", TEXT))
     return m[-1].strip() if m else None
 
 

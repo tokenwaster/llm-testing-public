@@ -86,7 +86,7 @@ def _get(page, cell):
 
 def test_no_dead_buttons(page):
     dead = _ev(page, """() => {
-        const sig = () => document.body.innerHTML.length + '|' +
+        const sig = () => document.body.innerHTML + '|' +
             JSON.stringify(Object.entries(localStorage)) + '|' +
             [...document.querySelectorAll('input,textarea')]
                 .map(i => i.value).join('\\u0001');

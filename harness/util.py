@@ -77,6 +77,48 @@ def run_capped(cmd, timeout: float, **kwargs) -> CappedResult:
         return CappedResult(None, out or "", err or "", True)
 
 
+def process_started(pid: int) -> float | None:
+    """Epoch start time of a running process; 0.0 if it runs but the time is
+    unreadable; None if no such process is running."""
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return None
+        except PermissionError:
+            return 0.0
+        return 0.0
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.restype = wintypes.HANDLE
+    handle = k32.OpenProcess(0x1000, False, pid)
+    if not handle:
+        return 0.0 if ctypes.get_last_error() == 5 else None
+    try:
+        code = wintypes.DWORD()
+        if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return 0.0
+        if code.value != 259:
+            return None
+        created, _exit, _k, _u = (wintypes.FILETIME() for _ in range(4))
+        if not k32.GetProcessTimes(handle, ctypes.byref(created),
+                                   ctypes.byref(_exit), ctypes.byref(_k),
+                                   ctypes.byref(_u)):
+            return 0.0
+        ticks = (created.dwHighDateTime << 32) | created.dwLowDateTime
+        return ticks / 1e7 - 11644473600.0
+    finally:
+        k32.CloseHandle(handle)
+
+
+def process_alive(pid: int, started: float | None) -> bool:
+    now = process_started(pid)
+    if now is None:
+        return False
+    return not (started and now and abs(now - started) > 2.0)
+
+
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 

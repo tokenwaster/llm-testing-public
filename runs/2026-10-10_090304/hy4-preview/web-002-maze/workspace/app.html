@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Maze Bot Discovery</title>
+<style>
+    body {
+        margin: 0;
+        padding: 20px;
+        background: #111;
+        color: #eee;
+        font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+    }
+    h1 {
+        margin-top: 0;
+        font-size: 1.8rem;
+        color: #fff;
+    }
+    .ui {
+        display: flex;
+        gap: 20px;
+        margin-bottom: 20px;
+        font-size: 1.2rem;
+        align-items: center;
+        background: #222;
+        padding: 10px 20px;
+        border-radius: 8px;
+        box-shadow: 0 4px 6px rgba(0,0,0,0.5);
+    }
+    .stat {
+        font-weight: bold;
+    }
+    #completed { color: #4caf50; }
+    #timer { color: #2196f3; }
+    button {
+        padding: 8px 16px;
+        font-size: 1rem;
+        cursor: pointer;
+        background: #444;
+        color: #fff;
+        border: none;
+        border-radius: 4px;
+        transition: background 0.2s;
+    }
+    button:hover {
+        background: #555;
+    }
+    #maze {
+        background: #000;
+        padding: 10px;
+        border-radius: 8px;
+        border: 4px solid #333;
+        box-shadow: 0 8px 16px rgba(0,0,0,0.8);
+    }
+    canvas {
+        display: block;
+    }
+</style>
+</head>
+<body>
+
+<h1>Maze Bot Discovery</h1>
+<div class="ui">
+    <div class="stat">Completed: <span id="completed">0</span> / 24</div>
+    <div class="stat">Timer: <span id="timer">0</span> ticks</div>
+    <button id="reset">Reset</button>
+</div>
+
+<div id="maze">
+    <canvas id="mazeCanvas" width="500" height="500"></canvas>
+</div>
+
+<script>
+// Seeded PRNG (Mulberry32)
+function seededRandom(seed) {
+    let s = seed >>> 0;
+    return function() {
+        s = (s + 0x6D2B79F5) | 0;
+        var t = Math.imul(s ^ s >>> 15, 1 | s);
+        t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+        return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    }
+}
+
+// Fisher-Yates shuffle
+function shuffle(array, rng) {
+    let arr = array.slice();
+    for (let i = arr.length - 1; i > 0; i--) {
+        let j = Math.floor(rng() * (i + 1));
+        [arr[i], arr[j]] = [arr[j], arr[i]];
+    }
+    return arr;
+}
+
+const canvas = document.getElementById('mazeCanvas');
+const ctx = canvas.getContext('2d');
+const ROWS = 25;
+const COLS = 25;
+const CELL_SIZE = canvas.width / COLS;
+const TICK_RATE = 40; // ms per tick
+
+let lastTickTime = performance.now();
+let isRunning = true;
+
+function anyBotSearching() {
+    return window.game.bots.some(b => b.finishTick === null);
+}
+
+// Generate Perfect Maze using Randomized DFS
+function generateMaze(seed) {
+    let rng = seededRandom(seed);
+    window.game.maze = [];
+    for (let r = 0; r < ROWS; r++) {
+        window.game.maze[r] = [];
+        for (let c = 0; c < COLS; c++) {
+            window.game.maze[r][c] = {n: true, e: true, s: true, w: true, visited: false};
+        }
+    }
+    
+    let stack = [{r: 0, c: 0}];
+    window.game.maze[0][0].visited = true;
+    
+    while(stack.length > 0) {
+        let curr = stack[stack.length - 1];
+        let neighbors = [];
+        
+        if (curr.r > 0 && !window.game.maze[curr.r - 1][curr.c].visited) neighbors.push({dir: 'n', r: curr.r - 1, c: curr.c});
+        if (curr.c < COLS - 1 && !window.game.maze[curr.r][curr.c + 1].visited) neighbors.push({dir: 'e', r: curr.r, c: curr.c + 1});
+        if (curr.r < ROWS - 1 && !window.game.maze[curr.r + 1][curr.c].visited) neighbors.push({dir: 's', r: curr.r + 1, c: curr.c});
+        if (curr.c > 0 && !window.game.maze[curr.r][curr.c - 1].visited) neighbors.push({dir: 'w', r: curr.r, c: curr.c});
+        
+        if (neighbors.length > 0) {
+            let next = neighbors[Math.floor(rng() * neighbors.length)];
+            if (next.dir === 'n') { window.game.maze[curr.r][curr.c].n = false; window.game.maze[next.r][next.c].s = false; }
+            if (next.dir === 'e') { window.game.maze[curr.r][curr.c].e = false; window.game.maze[next.r][next.c].w = false; }
+            if (next.dir === 's') { window.game.maze[curr.r][curr.c].s = false; window.game.maze[next.r][next.c].n = false; }
+            if (next.dir === 'w') { window.game.maze[curr.r][curr.c].w = false; window.game.maze[next.r][next.c].e = false; }
+            
+            window.game.maze[next.r][next.c].visited = true;
+            stack.push({r: next.r, c: next.c});
+        } else {
+            stack.pop();
+        }
+    }
+}
+
+// Initialize 24 Bots
+function initBots(seed) {
+    let rng = seededRandom(seed + 9999);
+    window.game.bots = [];
+    for (let i = 0; i < 24; i++) {
+        let bot = {
+            id: i,
+            path: [{r: window.game.spawn.r, c: window.game.spawn.c}],
+            stack: [{r: window.game.spawn.r, c: window.game.spawn.c}], // DFS Stack
+            deadEnds: [],
+            finishTick: null,
+            knownWalls: {},
+            prefs: shuffle(['n', 'e', 's', 'w'], rng),
+            visited: new Set([`${window.game.spawn.r},${window.game.spawn.c}`]),
+            color: `hsl(${(i * 137.5) % 360}, 80%, 60%)`,
+            forceSnap: false
+        };
+        let spawnKey = `${window.game.spawn.r},${window.game.spawn.c}`;
+        bot.knownWalls[spawnKey] = window.game.walls(window.game.spawn.r, window.game.spawn.c);
+        window.game.bots.push(bot);
+    }
+}
+
+// Main Game API
+window.game = {
+    elapsed: 0,
+    size: {rows: ROWS, cols: COLS},
+    spawn: {r: 0, c: 0},
+    exit: {r: ROWS - 1, c: COLS - 1},
+    maze: [],
+    bots: [],
+    
+    walls: function(r, c) {
+        if (!window.game.maze || !window.game.maze[r] || !window.game.maze[r][c]) return null;
+        let cell = window.game.maze[r][c];
+        return {n: cell.n, e: cell.e, s: cell.s, w: cell.w};
+    },
+    
+    reset: function(seed) {
+        if (seed !== undefined) {
+            seed = Number(seed);
+            if (isNaN(seed)) seed = Math.floor(Math.random() * 1000000);
+        } else {
+            seed = Math.floor(Math.random() * 1000000);
+        }
+        window.game.seed = seed;
+        window.game.elapsed = 0;
+        
+        generateMaze(seed);
+        initBots(seed);
+        
+        document.getElementById('completed').innerText = '0';
+        document.getElementById('timer').innerText = '0';
+        
+        lastTickTime = performance.now();
+        isRunning = true;
+    },
+    
+    tick: function(n) {
+        let oldPathLengths = window.game.bots.map(b => b.path.length);
+        
+        for (let i = 0; i < n; i++) {
+            // Stop updating if all bots finished (Timer FREEZES)
+            if (window.game.bots.every(b => b.finishTick !== null)) {
+                break;
+            }
+            window.game.elapsed++;
+            
+            for (let bot of window.game.bots) {
+                if (bot.finishTick !== null) continue;
+                
+                let curr = bot.stack[bot.stack.length - 1];
+                
+                // Check if bot has arrived at exit
+                if (curr.r === window.game.exit.r && curr.c === window.game.exit.c) {
+                    bot.finishTick = window.game.elapsed;
+                    continue;
+                }
+                
+                let walls = bot.knownWalls[`${curr.r},${curr.c}`];
+                let moved = false;
+                
+                // Explore based on preferred directions
+                for (let dir of bot.prefs) {
+                    if (!walls[dir]) { // No wall
+                        let nr = curr.r, nc = curr.c;
+                        if (dir === 'n') nr--;
+                        if (dir === 's') nr++;
+                        if (dir === 'e') nc++;
+                        if (dir === 'w') nc--;
+                        
+                        // Bounds check
+                        if (nr >= 0 && nr < ROWS && nc >= 0 && nc < COLS) {
+                            let key = `${nr},${nc}`;
+                            if (!bot.visited.has(key)) {
+                                bot.visited.add(key);
+                                bot.stack.push({r: nr, c: nc});
+                                bot.path.push({r: nr, c: nc});
+                                
+                                // Learn walls of the new cell
+                                bot.knownWalls[key] = window.game.walls(nr, nc);
+                                moved = true;
+                                
+                                // Immediately check if the new cell is the exit
+                                if (nr === window.game.exit.r && nc === window.game.exit.c) {
+                                    bot.finishTick = window.game.elapsed;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                
+                // Backtrack if dead end
+                if (!moved && bot.stack.length > 1) {
+                    bot.deadEnds.push({r: curr.r, c: curr.c});
+                    bot.stack.pop();
+                    let parent = bot.stack[bot.stack.length - 1];
+                    bot.path.push({r: parent.r, c: parent.c}); // Record backtrack in path history
+                }
+            }
+        }
+        
+        // If advanced by more than 1 tick synchronously, force snap to prevent long glides
+        for (let j = 0; j < 24; j++) {
+            let bot = window.game.bots[j];
+            if (bot.path.length - oldPathLengths[j] > 1) {
+                bot.forceSnap = true;
+            }
+        }
+        
+        // Update UI
+        document.getElementById('completed').innerText = window.game.bots.filter(b => b.finishTick !== null).length;
+        document.getElementById('timer').innerText = window.game.elapsed;
+    }
+};
+
+// Rendering Loop
+function draw(time) {
+    ctx.fillStyle = '#111';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    
+    // Draw spawn and exit backgrounds
+    ctx.fillStyle = 'rgba(76, 175, 80, 0.2)';
+    ctx.fillRect(window.game.spawn.c * CELL_SIZE, window.game.spawn.r * CELL_SIZE, CELL_SIZE, CELL_SIZE);
+    
+    ctx.fillStyle = 'rgba(244, 67, 54, 0.2)';
+    ctx.fillRect(window.game.exit.c * CELL_SIZE, window.game.exit.r * CELL_SIZE, CELL_SIZE, CELL_SIZE);
+    
+    // Draw Maze Walls
+    ctx.strokeStyle = '#666';
+    ctx.lineWidth = 2;
+    ctx.lineCap = 'square';
+    ctx.beginPath();
+    for (let r = 0; r < ROWS; r++) {
+        for (let c = 0; c < COLS; c++) {
+            let x = c * CELL_SIZE;
+            let y = r * CELL_SIZE;
+            let w = window.game.walls(r, c);
+            if (w.n) { ctx.moveTo(x, y); ctx.lineTo(x + CELL_SIZE, y); }
+            if (w.w) { ctx.moveTo(x, y); ctx.lineTo(x, y + CELL_SIZE); }
+            if (r === ROWS - 1 && w.s) { ctx.moveTo(x, y + CELL_SIZE); ctx.lineTo(x + CELL_SIZE, y + CELL_SIZE); }
+            if (c === COLS - 1 && w.e) { ctx.moveTo(x + CELL_SIZE, y); ctx.lineTo(x + CELL_SIZE, y + CELL_SIZE); }
+        }
+    }
+    ctx.stroke();
+    
+    // Interpolation fraction
+    let t = anyBotSearching() ? Math.max(0, Math.min(1, (time - lastTickTime) / TICK_RATE)) : 1;
+    
+    // Draw Bots
+    for (let bot of window.game.bots) {
+        let curr = bot.path[bot.path.length - 1];
+        let prev = bot.path.length > 1 ? bot.path[bot.path.length - 2] : curr;
+        
+        let vr = prev.r + (curr.r - prev.r) * t;
+        let vc = prev.c + (curr.c - prev.c) * t;
+        
+        if (bot.forceSnap) {
+            vr = curr.r;
+            vc = curr.c;
+            bot.forceSnap = false;
+        }
+        
+        let cx = vc * CELL_SIZE + CELL_SIZE / 2;
+        let cy = vr * CELL_SIZE + CELL_SIZE / 2;
+        
+        ctx.fillStyle = bot.color;
+        ctx.beginPath();
+        ctx.arc(cx, cy, CELL_SIZE * 0.35, 0, Math.PI * 2);
+        ctx.fill();
+        
+        // Draw a subtle highlight to distinguish overlapping bots
+        ctx.fillStyle = 'rgba(255,255,255,0.4)';
+        ctx.beginPath();
+        ctx.arc(cx - 2, cy - 2, CELL_SIZE * 0.1, 0, Math.PI * 2);
+        ctx.fill();
+    }
+}
+
+function loop(time) {
+    if (isRunning && anyBotSearching()) {
+        // Catch up if tab was inactive
+        if (time - lastTickTime > TICK_RATE * 5) {
+            lastTickTime = time - TICK_RATE;
+        }
+        while (time - lastTickTime >= TICK_RATE) {
+            window.game.tick(1);
+            lastTickTime += TICK_RATE;
+        }
+    } else {
+        lastTickTime = time; 
+    }
+    
+    draw(time);
+    requestAnimationFrame(loop);
+}
+
+// Event Listeners
+document.getElementById('reset').addEventListener('click', () => {
+    window.game.reset();
+});
+
+// Initialize Game
+window.game.reset();
+requestAnimationFrame(loop);
+
+</script>
+</body>
+</html>

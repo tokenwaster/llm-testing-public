@@ -1,0 +1,427 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Falling Sand Sandbox</title>
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            background-color: #121212;
+            color: #e0e0e0;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            min-height: 100vh;
+            overflow-x: hidden;
+        }
+        h1 {
+            margin: 20px 0 15px 0;
+            font-size: 28px;
+            font-weight: 300;
+            letter-spacing: 3px;
+            color: #fff;
+            text-transform: uppercase;
+        }
+        #toolbar {
+            display: flex;
+            gap: 10px;
+            margin-bottom: 25px;
+            flex-wrap: wrap;
+            justify-content: center;
+            max-width: 800px;
+        }
+        button {
+            background-color: #2a2a2a;
+            color: #eee;
+            border: 2px solid #444;
+            padding: 10px 20px;
+            cursor: pointer;
+            border-radius: 6px;
+            font-size: 14px;
+            font-weight: 600;
+            transition: all 0.2s ease;
+            outline: none;
+            letter-spacing: 1px;
+        }
+        button:hover {
+            background-color: #3a3a3a;
+            transform: translateY(-2px);
+        }
+        button:active {
+            transform: translateY(1px);
+        }
+        button.active {
+            background-color: #333;
+            box-shadow: inset 0 0 0 2px #fff;
+        }
+        
+        /* Material indicator strips */
+        #mat-sand.active { box-shadow: inset 0 -5px 0 #e2c275; }
+        #mat-water.active { box-shadow: inset 0 -5px 0 #4a90e2; }
+        #mat-wall.active { box-shadow: inset 0 -5px 0 #888888; }
+        #mat-acid.active { box-shadow: inset 0 -5px 0 #8bc34a; }
+        #mat-empty.active { box-shadow: inset 0 -5px 0 #555555; }
+
+        #clear {
+            margin-left: 20px;
+            background-color: #4a1e1e;
+            border-color: #6a2e2e;
+        }
+        #clear:hover {
+            background-color: #6a2e2e;
+        }
+
+        canvas {
+            background-color: #000;
+            border: 1px solid #333;
+            border-radius: 8px;
+            box-shadow: 0 0 0 4px #1a1a1a, 0 15px 50px rgba(0,0,0,0.8);
+            image-rendering: pixelated;
+            cursor: crosshair;
+            touch-action: none;
+            max-width: 100%;
+            height: auto;
+            width: 600px;
+        }
+        #info {
+            margin-top: 20px;
+            color: #777;
+            font-size: 14px;
+            letter-spacing: 0.5px;
+        }
+    </style>
+</head>
+<body>
+    <h1>Falling Sand</h1>
+    <div id="toolbar">
+        <button id="mat-sand" class="active">Sand</button>
+        <button id="mat-water">Water</button>
+        <button id="mat-wall">Wall</button>
+        <button id="mat-acid">Acid</button>
+        <button id="mat-empty">Eraser</button>
+        <button id="clear">Clear Grid</button>
+    </div>
+    
+    <canvas id="sand" width="600" height="600"></canvas>
+    
+    <div id="info">Click and drag to paint materials.</div>
+
+    <script>
+        const canvas = document.getElementById('sand');
+        const ctx = canvas.getContext('2d', { alpha: false });
+        
+        // Grid configuration (100x100 cells)
+        const w = 100;
+        const h = 100;
+        const cellSize = canvas.width / w; // 6 pixels per cell
+
+        // Materials
+        const EMPTY = 0, SAND = 1, WATER = 2, WALL = 3, ACID = 4;
+        const MAT_NAMES = ["empty", "sand", "water", "wall", "acid"];
+
+        // Grid state
+        const grid = new Uint8Array(w * h);
+        const lastMoved = new Uint32Array(w * h);
+        let currentTick = 0;
+
+        // Deterministic PRNG for reproducible ticks
+        let seed = 1337;
+        function random() {
+            seed = (seed * 1664525 + 1013904223) >>> 0;
+            return seed / 4294967296;
+        }
+
+        // Colors matching the CSS theme
+        const COLORS = [
+            [0, 0, 0, 255],        // empty: black
+            [226, 194, 117, 255],  // sand: #e2c275
+            [74, 144, 226, 255],   // water: #4a90e2
+            [136, 136, 136, 255],  // wall: #888888
+            [139, 195, 74, 255]    // acid: #8bc34a
+        ];
+
+        // Offscreen canvas for fast pixel rendering
+        const offscreen = document.createElement('canvas');
+        offscreen.width = w;
+        offscreen.height = h;
+        const offCtx = offscreen.getContext('2d', { alpha: false });
+        const imgData = offCtx.createImageData(w, h);
+
+        // Draw the grid to the canvas
+        function draw() {
+            for (let i = 0; i < w * h; i++) {
+                const mat = grid[i];
+                const color = COLORS[mat];
+                const idx = i * 4;
+                imgData.data[idx] = color[0];
+                imgData.data[idx+1] = color[1];
+                imgData.data[idx+2] = color[2];
+                imgData.data[idx+3] = color[3];
+            }
+            offCtx.putImageData(imgData, 0, 0);
+            
+            ctx.imageSmoothingEnabled = false;
+            ctx.drawImage(offscreen, 0, 0, canvas.width, canvas.height);
+        }
+
+        // Advance the simulation by n steps
+        function tick(n = 1) {
+            for (let step = 0; step < n; step++) {
+                currentTick++;
+                
+                // Process bottom-row-up
+                for (let y = h - 1; y >= 0; y--) {
+                    // Alternate horizontal processing direction to prevent drift bias
+                    let dirX = (currentTick % 2 === 0) ? 1 : -1;
+                    let startX = (dirX === 1) ? 0 : w - 1;
+                    let endX = (dirX === 1) ? w : -1;
+
+                    for (let x = startX; x !== endX; x += dirX) {
+                        let idx = y * w + x;
+                        
+                        // Prevent cells from moving more than once per tick (fixes anti-gravity liquid transport)
+                        if (lastMoved[idx] === currentTick) continue;
+
+                        let mat = grid[idx];
+                        if (mat === EMPTY || mat === WALL) continue;
+
+                        if (mat === SAND) {
+                            // 1. Try to fall straight down
+                            let downIdx = (y + 1) * w + x;
+                            if (y + 1 < h) {
+                                let downMat = grid[downIdx];
+                                if (downMat === EMPTY) {
+                                    grid[idx] = EMPTY;
+                                    grid[downIdx] = SAND;
+                                    lastMoved[downIdx] = currentTick;
+                                    continue;
+                                } else if (downMat === WATER || downMat === ACID) {
+                                    // Sand sinks in liquids
+                                    if (lastMoved[downIdx] !== currentTick) {
+                                        grid[idx] = downMat;
+                                        grid[downIdx] = SAND;
+                                        lastMoved[downIdx] = currentTick;
+                                        lastMoved[idx] = currentTick; // Liquid pushed up is marked as moved
+                                        continue;
+                                    }
+                                }
+                            }
+
+                            // 2. Try to slide diagonally down
+                            let d1 = random() < 0.5 ? 1 : -1;
+                            let d2 = -d1;
+                            let movedDiag = false;
+                            
+                            for (let dx of [d1, d2]) {
+                                let nx = x + dx;
+                                if (nx >= 0 && nx < w && y + 1 < h) {
+                                    let nIdx = (y + 1) * w + nx;
+                                    let nMat = grid[nIdx];
+                                    if (nMat === EMPTY) {
+                                        grid[idx] = EMPTY;
+                                        grid[nIdx] = SAND;
+                                        lastMoved[nIdx] = currentTick;
+                                        movedDiag = true;
+                                        break;
+                                    } else if (nMat === WATER || nMat === ACID) {
+                                        if (lastMoved[nIdx] !== currentTick) {
+                                            grid[idx] = nMat;
+                                            grid[nIdx] = SAND;
+                                            lastMoved[nIdx] = currentTick;
+                                            lastMoved[idx] = currentTick;
+                                            movedDiag = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if (movedDiag) continue;
+                        }
+
+                        else if (mat === WATER || mat === ACID) {
+                            // Acid dissolves sand/walls below or beside
+                            if (mat === ACID) {
+                                let candidates = [];
+                                if (y + 1 < h) {
+                                    let dIdx = (y + 1) * w + x;
+                                    let dMat = grid[dIdx];
+                                    if (dMat === SAND || dMat === WALL) candidates.push(dIdx);
+                                }
+                                if (x - 1 >= 0) {
+                                    let lIdx = y * w + (x - 1);
+                                    let lMat = grid[lIdx];
+                                    if (lMat === SAND || lMat === WALL) candidates.push(lIdx);
+                                }
+                                if (x + 1 < w) {
+                                    let rIdx = y * w + (x + 1);
+                                    let rMat = grid[rIdx];
+                                    if (rMat === SAND || rMat === WALL) candidates.push(rIdx);
+                                }
+                                if (candidates.length > 0) {
+                                    // Dissolve one random touched cell
+                                    let target = candidates[Math.floor(random() * candidates.length)];
+                                    grid[target] = EMPTY;
+                                }
+                            }
+
+                            // 1. Try to fall straight down
+                            let downIdx = (y + 1) * w + x;
+                            if (y + 1 < h) {
+                                if (grid[downIdx] === EMPTY) {
+                                    grid[idx] = EMPTY;
+                                    grid[downIdx] = mat;
+                                    lastMoved[downIdx] = currentTick;
+                                    continue;
+                                }
+                            }
+
+                            let d1 = random() < 0.5 ? 1 : -1;
+                            let d2 = -d1;
+                            let moved = false;
+
+                            // 2. Try to slide diagonally down
+                            for (let dx of [d1, d2]) {
+                                let nx = x + dx;
+                                if (nx >= 0 && nx < w && y + 1 < h) {
+                                    let nIdx = (y + 1) * w + nx;
+                                    if (grid[nIdx] === EMPTY) {
+                                        grid[idx] = EMPTY;
+                                        grid[nIdx] = mat;
+                                        lastMoved[nIdx] = currentTick;
+                                        moved = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (moved) continue;
+
+                            // 3. Spread horizontally
+                            for (let dx of [d1, d2]) {
+                                let nx = x + dx;
+                                if (nx >= 0 && nx < w) {
+                                    let nIdx = y * w + nx;
+                                    if (grid[nIdx] === EMPTY) {
+                                        grid[idx] = EMPTY;
+                                        grid[nIdx] = mat;
+                                        lastMoved[nIdx] = currentTick;
+                                        moved = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (moved) continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Painting interaction
+        let isDrawing = false;
+        let currentMat = SAND;
+
+        function getCoords(e) {
+            if (e.touches && e.touches.length > 0) {
+                return { clientX: e.touches[0].clientX, clientY: e.touches[0].clientY };
+            }
+            return { clientX: e.clientX, clientY: e.clientY };
+        }
+
+        function paint(e) {
+            if (!isDrawing) return;
+            const coords = getCoords(e);
+            const rect = canvas.getBoundingClientRect();
+            
+            // Handle responsive scaling
+            const scaleX = canvas.width / rect.width;
+            const scaleY = canvas.height / rect.height;
+            
+            const x = Math.floor((coords.clientX - rect.left) * scaleX / cellSize);
+            const y = Math.floor((coords.clientY - rect.top) * scaleY / cellSize);
+
+            const brushRadius = 2; // Creates a satisfying round brush
+            for (let dy = -brushRadius; dy <= brushRadius; dy++) {
+                for (let dx = -brushRadius; dx <= brushRadius; dx++) {
+                    if (dx*dx + dy*dy <= brushRadius*brushRadius) {
+                        let nx = x + dx;
+                        let ny = y + dy;
+                        if (nx >= 0 && nx < w && ny >= 0 && ny < h) {
+                            grid[ny * w + nx] = currentMat;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Mouse events
+        canvas.addEventListener('mousedown', (e) => { isDrawing = true; paint(e); });
+        window.addEventListener('mouseup', () => { isDrawing = false; });
+        canvas.addEventListener('mousemove', paint);
+
+        // Touch events
+        canvas.addEventListener('touchstart', (e) => { isDrawing = true; e.preventDefault(); paint(e); }, { passive: false });
+        window.addEventListener('touchend', () => { isDrawing = false; });
+        canvas.addEventListener('touchmove', (e) => { e.preventDefault(); paint(e); }, { passive: false });
+
+        // UI Controls
+        const buttons = {
+            'mat-sand': SAND,
+            'mat-water': WATER,
+            'mat-wall': WALL,
+            'mat-acid': ACID,
+            'mat-empty': EMPTY
+        };
+
+        for (let id in buttons) {
+            document.getElementById(id).addEventListener('click', (e) => {
+                currentMat = buttons[id];
+                document.querySelectorAll('#toolbar button:not(#clear)').forEach(b => b.classList.remove('active'));
+                e.target.classList.add('active');
+            });
+        }
+
+        document.getElementById('clear').addEventListener('click', () => {
+            grid.fill(EMPTY);
+        });
+
+        // Exposed Programmatic API
+        window.sim = {
+            w: w,
+            h: h,
+            tick: function(n) {
+                if (typeof n !== 'number' || n < 1) n = 1;
+                tick(n);
+            },
+            get: function(x, y) {
+                if (x < 0 || x >= w || y < 0 || y >= h) return "empty";
+                return MAT_NAMES[grid[y * w + x]];
+            },
+            set: function(x, y, material) {
+                if (typeof material !== 'string') return;
+                let matIdx = MAT_NAMES.indexOf(material);
+                if (matIdx !== -1) {
+                    if (x >= 0 && x < w && y >= 0 && y < h) {
+                        grid[y * w + x] = matIdx;
+                    }
+                }
+            },
+            clear: function() {
+                grid.fill(EMPTY);
+            }
+        };
+
+        // Animation Loop
+        function loop() {
+            tick(1);
+            draw();
+            requestAnimationFrame(loop);
+        }
+        
+        // Start
+        requestAnimationFrame(loop);
+    </script>
+</body>
+</html>

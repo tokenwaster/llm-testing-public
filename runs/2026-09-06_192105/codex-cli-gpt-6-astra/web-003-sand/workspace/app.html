@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Elemental · Sand Sandbox</title>
+<style>
+  :root { color-scheme: dark; font-family: system-ui, sans-serif; background: #101218; color: #edf0f6; }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 28px 12px; }
+  main { width: 600px; max-width: 100%; }
+  header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 20px; }
+  h1 { margin: 0; font-size: 25px; letter-spacing: -.8px; }
+  .eyebrow { color: #a0a8bb; font-size: 10px; letter-spacing: 3px; margin-bottom: 7px; }
+  .badge { color: #8fe2b0; background: #183126; border: 1px solid #294e39; padding: 7px 10px; border-radius: 20px; font-size: 11px; }
+  .materials { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+  button { font: inherit; cursor: pointer; border: 1px solid #323746; border-radius: 10px; color: #bcc3d3; background: #1c202b; padding: 10px 13px; transition: background .15s, border-color .15s; }
+  button:hover { background: #292f3d; border-color: #626d83; }
+  button:focus-visible, input:focus-visible { outline: 2px solid #e7c67b; outline-offset: 3px; }
+  button[aria-pressed="true"] { color: #fff; border-color: var(--color); background: #30323a; box-shadow: inset 0 -2px var(--color); }
+  .dot { display: inline-block; width: 9px; height: 9px; background: var(--color); border-radius: 50%; margin-right: 7px; }
+  .canvas-wrap { overflow: auto; border: 1px solid #343a49; border-radius: 13px; background: #090d14; box-shadow: 0 20px 65px #0005; }
+  #sand { display: block; width: 100%; min-width: 400px; height: auto; aspect-ratio: 1; min-height: 400px; image-rendering: pixelated; touch-action: none; cursor: crosshair; }
+  .tools { display: flex; align-items: center; gap: 9px; margin-top: 14px; flex-wrap: wrap; }
+  label { display: flex; align-items: center; gap: 9px; color: #a0a8bb; font-size: 12px; margin-right: auto; }
+  input { width: 95px; accent-color: #e7c67b; }
+  output { min-width: 18px; color: #edf0f6; }
+  .hint { color: #7e889c; font-size: 12px; line-height: 1.6; margin: 16px 0 0; }
+  footer { display: flex; justify-content: space-between; margin-top: 14px; font-size: 10px; color: #647087; letter-spacing: 1px; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div><div class="eyebrow">A LITTLE WORLD IN MOTION</div><h1>Elemental<span style="color:#e7c67b">.</span></h1></div>
+    <span class="badge" id="status">● LIVE</span>
+  </header>
+  <div class="materials" aria-label="Painting material">
+    <button id="mat-sand" style="--color:#e7c67b" aria-pressed="true"><span class="dot"></span>Sand</button>
+    <button id="mat-water" style="--color:#579ffc" aria-pressed="false"><span class="dot"></span>Water</button>
+    <button id="mat-wall" style="--color:#919aaa" aria-pressed="false"><span class="dot"></span>Wall</button>
+    <button id="mat-acid" style="--color:#b3ed67" aria-pressed="false"><span class="dot"></span>Acid</button>
+    <button id="mat-empty" style="--color:#d7a3c5" aria-pressed="false"><span class="dot"></span>Eraser</button>
+  </div>
+  <div class="canvas-wrap">
+    <canvas id="sand" width="120" height="120" aria-label="Falling sand sandbox. Drag to paint."></canvas>
+  </div>
+  <div class="tools">
+    <label>Brush <input id="brush" type="range" min="1" max="8" value="3"><output id="brush-value">3</output></label>
+    <button id="pause">Pause</button>
+    <button id="step">Step</button>
+    <button id="clear">Clear</button>
+  </div>
+  <p class="hint">Drag to pour. Build a basin, fill it with water, then add sand.<br>Acid eats through sand and walls. Try holding your brush in one spot.</p>
+  <footer><span>120 × 120 CELLS</span><span id="count">0 PARTICLES</span></footer>
+</main>
+<script>
+(() => {
+  'use strict';
+  const w = 120, h = 120, size = w * h;
+  const names = ['empty', 'sand', 'water', 'wall', 'acid'];
+  const EMPTY = 0, SAND = 1, WATER = 2, WALL = 3, ACID = 4;
+  const grid = new Uint8Array(size);
+  const moved = new Uint32Array(size);
+
+  // Each liquid particle has one upward-swap credit. Only descending
+  // restores it; sideways travel never does. Repeated sand swaps therefore
+  // cannot pump a liquid particle up a falling column.
+  const lifted = new Uint8Array(size);
+  let frame = 0, seed = 0x12345678, selected = SAND;
+  let paused = false, radius = 3, pointer = null;
+
+  const canvas = document.getElementById('sand');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  const pixels = ctx.createImageData(w, h);
+  const colors = [[9,13,20], [231,194,112], [65,143,238], [129,141,160], [166,226,83]];
+
+  function random() {
+    seed ^= seed << 13;
+    seed ^= seed >>> 17;
+    seed ^= seed << 5;
+    return (seed >>> 0) / 4294967296;
+  }
+  function inside(x, y) {
+    return Number.isInteger(x) && Number.isInteger(y) && x >= 0 && x < w && y >= 0 && y < h;
+  }
+  function liquid(m) { return m === WATER || m === ACID; }
+
+  function transfer(from, to) {
+    const wentDown = Math.floor(to / w) > Math.floor(from / w);
+    grid[to] = grid[from];
+    lifted[to] = wentDown ? 0 : lifted[from];
+    grid[from] = EMPTY;
+    lifted[from] = 0;
+    moved[to] = frame;
+  }
+
+  function sandMove(from, x, y) {
+    if (!inside(x, y)) return false;
+    const to = y * w + x;
+    if (grid[to] === EMPTY) {
+      transfer(from, to);
+      return true;
+    }
+    if (!liquid(grid[to]) || moved[to] === frame) return false;
+
+    // Prefer local sideways displacement, so liquid escapes around a pour.
+    const direction = random() < .5 ? -1 : 1;
+    for (const dx of [direction, -direction]) {
+      const nx = x + dx;
+      if (!inside(nx, y)) continue;
+      const side = y * w + nx;
+      if (grid[side] === EMPTY) {
+        transfer(to, side);
+        transfer(from, to);
+        return true;
+      }
+    }
+
+    // An enclosed particle may swap upward once, then must escape locally
+    // or descend before another upward swap. No anti-gravity conveyor.
+    if (lifted[to]) return false;
+    grid[from] = grid[to];
+    lifted[from] = 1;
+    grid[to] = SAND;
+    lifted[to] = 0;
+    moved[from] = moved[to] = frame;
+    return true;
+  }
+
+  function fluidMove(from, x, y) {
+    if (!inside(x, y)) return false;
+    const to = y * w + x;
+    if (grid[to] !== EMPTY) return false;
+    transfer(from, to);
+    return true;
+  }
+
+  function step() {
+    frame = (frame + 1) >>> 0;
+    if (frame === 0) {
+      moved.fill(0);
+      frame = 1;
+    }
+
+    // Bottom-up processing plus destination stamps also prevents a fluid
+    // from moving multiple times during a horizontal scan or after a swap.
+    for (let y = h - 1; y >= 0; y--) {
+      const reverse = random() < .5;
+      for (let k = 0; k < w; k++) {
+        const x = reverse ? w - 1 - k : k;
+        const i = y * w + x, material = grid[i];
+        if (material === EMPTY || material === WALL || moved[i] === frame) continue;
+
+        if (material === ACID) {
+          // Acid survives contact; its neighboring targets dissolve.
+          for (const [nx, ny] of [[x, y + 1], [x - 1, y], [x + 1, y]]) {
+            if (!inside(nx, ny)) continue;
+            const target = ny * w + nx;
+            if (grid[target] === SAND || grid[target] === WALL) {
+              grid[target] = EMPTY;
+              lifted[target] = 0;
+            }
+          }
+        }
+
+        const direction = random() < .5 ? -1 : 1;
+        if (material === SAND) {
+          if (sandMove(i, x, y + 1)) continue;
+          if (sandMove(i, x + direction, y + 1)) continue;
+          sandMove(i, x - direction, y + 1);
+        } else {
+          if (fluidMove(i, x, y + 1)) continue;
+          if (fluidMove(i, x + direction, y + 1)) continue;
+          if (fluidMove(i, x - direction, y + 1)) continue;
+          if (fluidMove(i, x + direction, y)) continue;
+          fluidMove(i, x - direction, y);
+        }
+      }
+    }
+  }
+
+  function render() {
+    let count = 0;
+    for (let i = 0; i < size; i++) {
+      const m = grid[i], color = colors[m], p = i * 4;
+      const variation = m === SAND || m === WALL ? ((i * 37 + (i >>> 4)) % 17) - 8 : 0;
+      pixels.data[p] = color[0] + variation;
+      pixels.data[p + 1] = color[1] + variation;
+      pixels.data[p + 2] = color[2] + variation;
+      pixels.data[p + 3] = 255;
+      if (m) count++;
+    }
+    ctx.putImageData(pixels, 0, 0);
+    document.getElementById('count').textContent = count.toLocaleString() + ' PARTICLES';
+  }
+
+  function clear() {
+    grid.fill(EMPTY);
+    lifted.fill(0);
+    moved.fill(0);
+    frame = 0;
+    seed = 0x12345678;
+    pointer = null;
+    render();
+  }
+
+  window.sim = {
+    w, h,
+    tick(n = 1) {
+      if (!Number.isInteger(n) || n < 0) throw new RangeError('tick requires a nonnegative integer');
+      for (let i = 0; i < n; i++) step();
+      render();
+    },
+    get(x, y) {
+      if (!inside(x, y)) throw new RangeError('Cell is outside the grid');
+      return names[grid[y * w + x]];
+    },
+    set(x, y, material) {
+      if (!inside(x, y)) throw new RangeError('Cell is outside the grid');
+      const value = names.indexOf(material);
+      if (value < 0) throw new TypeError('Unknown material: ' + material);
+      const i = y * w + x;
+      grid[i] = value;
+      lifted[i] = 0;
+      moved[i] = 0;
+      render();
+    },
+    clear
+  };
+
+  names.forEach((name, value) => {
+    document.getElementById('mat-' + name).addEventListener('click', () => {
+      selected = value;
+      names.forEach(n => document.getElementById('mat-' + n)
+        .setAttribute('aria-pressed', String(n === name)));
+    });
+  });
+
+  function setPaused(value) {
+    paused = value;
+    document.getElementById('pause').textContent = paused ? 'Resume' : 'Pause';
+    document.getElementById('status').textContent = paused ? 'Ⅱ PAUSED' : '● LIVE';
+  }
+  document.getElementById('pause').onclick = () => setPaused(!paused);
+  document.getElementById('step').onclick = () => { setPaused(true); window.sim.tick(1); };
+  document.getElementById('clear').onclick = clear;
+  document.getElementById('brush').oninput = event => {
+    radius = Number(event.target.value);
+    document.getElementById('brush-value').value = radius;
+  };
+
+  function position(event) {
+    const bounds = canvas.getBoundingClientRect();
+    return {
+      x: Math.max(0, Math.min(w - 1, Math.floor((event.clientX - bounds.left) * w / bounds.width))),
+      y: Math.max(0, Math.min(h - 1, Math.floor((event.clientY - bounds.top) * h / bounds.height)))
+    };
+  }
+  function paint(point) {
+    const r = radius - 1;
+    for (let dy = -r; dy <= r; dy++) {
+      for (let dx = -r; dx <= r; dx++) {
+        if (dx * dx + dy * dy > r * r) continue;
+        const x = point.x + dx, y = point.y + dy;
+        if (!inside(x, y)) continue;
+        const i = y * w + x;
+        if (selected !== EMPTY && grid[i] !== EMPTY) continue;
+        grid[i] = selected;
+        lifted[i] = 0;
+        moved[i] = 0;
+      }
+    }
+  }
+  canvas.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || pointer) return;
+    event.preventDefault();
+    canvas.setPointerCapture(event.pointerId);
+    pointer = { ...position(event), id: event.pointerId };
+    paint(pointer);
+    render();
+  });
+  canvas.addEventListener('pointermove', event => {
+    if (!pointer || pointer.id !== event.pointerId) return;
+    const next = position(event);
+    const distance = Math.max(Math.abs(next.x - pointer.x), Math.abs(next.y - pointer.y));
+    for (let j = 1; j <= distance; j++) {
+      paint({
+        x: Math.round(pointer.x + (next.x - pointer.x) * j / distance),
+        y: Math.round(pointer.y + (next.y - pointer.y) * j / distance)
+      });
+    }
+    pointer = { ...next, id: event.pointerId };
+    render();
+  });
+  for (const name of ['pointerup', 'pointercancel', 'lostpointercapture']) {
+    canvas.addEventListener(name, event => {
+      if (pointer && pointer.id === event.pointerId) pointer = null;
+    });
+  }
+  canvas.addEventListener('contextmenu', event => event.preventDefault());
+
+  let previous = 0, accumulator = 0;
+  function animate(time) {
+    accumulator += Math.min(time - (previous || time), 80);
+    previous = time;
+    let dirty = false;
+    while (accumulator >= 1000 / 60) {
+      accumulator -= 1000 / 60;
+      if (pointer) { paint(pointer); dirty = true; }
+      if (!paused) { step(); dirty = true; }
+    }
+    if (dirty) render();
+    requestAnimationFrame(animate);
+  }
+  render();
+  requestAnimationFrame(animate);
+})();
+</script>
+</body>
+</html>

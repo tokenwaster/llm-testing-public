@@ -1,0 +1,335 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Maze Explorers</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#0b1020;color:#edf3ff;font-family:system-ui,sans-serif}
+main{max-width:1000px;margin:auto;padding:28px 20px}
+h1{margin:0 0 8px;font-size:30px}
+p{color:#a8b6ce;line-height:1.6;margin:8px 0 20px}
+.controls{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:18px}
+.stat{background:#172139;border:1px solid #293752;border-radius:10px;padding:10px 16px}
+.stat small{display:block;color:#9aaccc;font-size:11px;letter-spacing:1px;text-transform:uppercase}
+.stat strong{font-size:22px;font-variant-numeric:tabular-nums}
+button{border:0;border-radius:8px;padding:13px 18px;font:600 14px system-ui;cursor:pointer;background:#77e0c2;color:#08251e}
+button:hover{filter:brightness(1.12)}
+button:focus-visible{outline:3px solid #fff;outline-offset:3px}
+#pause{background:#293752;color:white}
+.board{overflow:auto;padding:3px}
+#maze{display:block;width:630px;height:630px;background:#111a2c;border-radius:8px;box-shadow:0 12px 45px #0006}
+.bottom{display:flex;gap:18px;flex-wrap:wrap;margin-top:16px;color:#a8b6ce;font-size:13px}
+.key{display:inline-flex;gap:7px;align-items:center}
+.swatch{width:12px;height:12px;border-radius:3px;display:inline-block}
+#status{margin-top:14px;color:#77e0c2}
+#palette{display:flex;gap:5px;flex-wrap:wrap;margin-top:14px}
+.bot-key{width:13px;height:13px;border-radius:50%;transition:opacity .2s}
+</style>
+</head>
+<body>
+<main>
+<h1>Maze Explorers</h1>
+<p>24 independent explorers discover a perfect maze. Each remembers its own journey, closes exhausted branches, and backtracks until it finds the exit.</p>
+<div class="controls">
+<div class="stat"><small>Arrived</small><strong id="completed">0 / 24</strong></div>
+<div class="stat"><small>Simulation time</small><strong id="timer">0.0 s</strong></div>
+<button id="reset" type="button">New maze</button>
+<button id="pause" type="button">Pause</button>
+</div>
+<div class="board">
+<canvas id="maze" width="630" height="630" aria-label="Maze with 24 exploring bots, a blue spawn, and a green exit"></canvas>
+</div>
+<div class="bottom">
+<span class="key"><i class="swatch" style="background:#558dff"></i>Spawn</span>
+<span class="key"><i class="swatch" style="background:#77e0c2"></i>Exit</span>
+<span>21 × 21 cells · One cell per tick · 110 ms per tick</span>
+</div>
+<div id="palette" aria-label="Bot colors"></div>
+<div id="status" role="status">Exploring…</div>
+</main>
+<script>
+(() => {
+"use strict";
+const ROWS = 21, COLS = 21, COUNT = 24, STEP_MS = 110;
+const N = 1, E = 2, S = 4, W = 8;
+const directions = [
+  {dr:-1, dc:0, bit:N, opposite:S},
+  {dr:0, dc:1, bit:E, opposite:W},
+  {dr:1, dc:0, bit:S, opposite:N},
+  {dr:0, dc:-1, bit:W, opposite:E}
+];
+const canvas = document.getElementById("maze");
+const ctx = canvas.getContext("2d");
+const completed = document.getElementById("completed");
+const timer = document.getElementById("timer");
+const status = document.getElementById("status");
+const pause = document.getElementById("pause");
+const palette = document.getElementById("palette");
+const cell = canvas.width / COLS;
+let grid, playing = true, accumulator = 0, lastFrame = performance.now();
+let paletteDots = [];
+
+function randomGenerator(seed) {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6D2B79F5) >>> 0;
+    let x = state;
+    x = Math.imul(x ^ (x >>> 15), x | 1);
+    x ^= x + Math.imul(x ^ (x >>> 7), x | 61);
+    return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
+  };
+}
+function shuffledDirections(rng) {
+  const order = [0,1,2,3];
+  for (let i = 3; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    [order[i], order[j]] = [order[j], order[i]];
+  }
+  return order;
+}
+const index = (r,c) => r * COLS + c;
+const copy = p => ({r:p.r,c:p.c});
+
+function generateMaze(rng, spawn) {
+  grid = new Uint8Array(ROWS * COLS).fill(15);
+  const visited = new Uint8Array(ROWS * COLS);
+  const stack = [copy(spawn)];
+  visited[index(spawn.r,spawn.c)] = 1;
+  while (stack.length) {
+    const p = stack[stack.length - 1];
+    const options = [];
+    for (let d = 0; d < 4; d++) {
+      const dir = directions[d];
+      const r = p.r + dir.dr, c = p.c + dir.dc;
+      if (r >= 0 && r < ROWS && c >= 0 && c < COLS && !visited[index(r,c)])
+        options.push(d);
+    }
+    if (!options.length) {
+      stack.pop();
+      continue;
+    }
+    const dir = directions[options[Math.floor(rng() * options.length)]];
+    const next = {r:p.r + dir.dr,c:p.c + dir.dc};
+    grid[index(p.r,p.c)] &= ~dir.bit;
+    grid[index(next.r,next.c)] &= ~dir.opposite;
+    visited[index(next.r,next.c)] = 1;
+    stack.push(next);
+  }
+}
+
+const game = window.game = {
+  elapsed:0,
+  size:{rows:ROWS,cols:COLS},
+  spawn:{r:10,c:10},
+  exit:{r:0,c:0},
+  bots:[],
+  walls(r,c) {
+    if (!Number.isInteger(r) || !Number.isInteger(c) ||
+        r < 0 || r >= ROWS || c < 0 || c >= COLS)
+      throw new RangeError("Cell outside maze");
+    const value = grid[index(r,c)];
+    return {n:!!(value & N),e:!!(value & E),s:!!(value & S),w:!!(value & W)};
+  },
+  reset(seed) {
+    if (typeof seed !== "number" || !Number.isFinite(seed)) {
+      const values = new Uint32Array(1);
+      crypto.getRandomValues(values);
+      seed = values[0];
+    }
+    game.seed = seed;
+    const normalizedSeed = seed >>> 0;
+    const rng = randomGenerator(normalizedSeed);
+    game.elapsed = 0;
+    game.size = {rows:ROWS,cols:COLS};
+    game.spawn = {r:10,c:10};
+    const corners = [{r:0,c:0},{r:0,c:20},{r:20,c:20},{r:20,c:0}];
+    game.exit = copy(corners[Math.floor(rng() * corners.length)]);
+    generateMaze(rng, game.spawn);
+    const now = performance.now();
+    game.bots = Array.from({length:COUNT}, (_,id) => {
+      const start = copy(game.spawn);
+      return {
+        id,
+        color:`hsl(${id * 360 / COUNT} 85% 65%)`,
+        r:start.r, c:start.c,
+        path:[copy(start)],
+        deadEnds:[],
+        finishTick:null,
+        // Initially only the spawn cell is known; its walls are not sensed yet.
+        memory:new Map([[index(start.r,start.c), {walls:null,order:null,dead:false}]]),
+        stack:[copy(start)],
+        rng:randomGenerator((normalizedSeed ^ Math.imul(id + 1, 0x9E3779B1)) >>> 0),
+        from:copy(start),
+        animationStart:now
+      };
+    });
+    playing = true;
+    accumulator = 0;
+    lastFrame = now;
+    pause.textContent = "Pause";
+    palette.replaceChildren();
+    paletteDots = game.bots.map(bot => {
+      const dot = document.createElement("span");
+      dot.className = "bot-key";
+      dot.style.background = bot.color;
+      dot.title = `Bot ${bot.id + 1}: searching`;
+      palette.append(dot);
+      return dot;
+    });
+    updateHUD();
+    draw(now);
+  },
+  tick(n = 1) {
+    if (!Number.isFinite(n) || n <= 0) return;
+    n = Math.floor(n);
+    const now = performance.now();
+    for (let t = 0; t < n; t++) {
+      // Check before incrementing: elapsed freezes at the final arrival.
+      if (game.bots.every(bot => bot.finishTick !== null)) break;
+      game.elapsed++;
+      for (const bot of game.bots) {
+        if (bot.finishTick === null) advanceBot(bot, now);
+      }
+    }
+    updateHUD();
+    draw(now);
+  }
+};
+
+// This sensor exposes only the walls at the bot's occupied cell.
+// Exploration decisions never consult the full grid or the exit coordinates.
+function sense(bot) {
+  const node = bot.memory.get(index(bot.r,bot.c));
+  if (node.walls === null) {
+    node.walls = game.walls(bot.r,bot.c);
+    node.order = shuffledDirections(bot.rng);
+  }
+  return node;
+}
+function move(bot, destination, now) {
+  bot.from = {r:bot.r,c:bot.c};
+  bot.r = destination.r;
+  bot.c = destination.c;
+  bot.animationStart = now;
+  bot.path.push(copy(destination));
+  // The environment reveals an exit only upon arrival.
+  if (bot.r === game.exit.r && bot.c === game.exit.c)
+    bot.finishTick = game.elapsed;
+}
+function advanceBot(bot, now) {
+  const node = sense(bot);
+  const wallNames = ["n","e","s","w"];
+  for (const d of node.order) {
+    if (node.walls[wallNames[d]]) continue;
+    const dir = directions[d];
+    const destination = {r:bot.r + dir.dr,c:bot.c + dir.dc};
+    const key = index(destination.r,destination.c);
+    if (bot.memory.has(key)) continue;
+    // A DFS tree edge is crossed once outward and at most once returning.
+    bot.memory.set(key, {walls:null,order:null,dead:false});
+    bot.stack.push(copy(destination));
+    move(bot, destination, now);
+    return;
+  }
+  // Every descendant has been exhausted. Permanently close this branch.
+  if (!node.dead) {
+    node.dead = true;
+    bot.deadEnds.push({r:bot.r,c:bot.c});
+  }
+  if (bot.stack.length > 1) {
+    bot.stack.pop();
+    move(bot, bot.stack[bot.stack.length - 1], now);
+  }
+}
+function updateHUD() {
+  const finished = game.bots.filter(bot => bot.finishTick !== null).length;
+  completed.textContent = `${finished} / ${COUNT}`;
+  timer.textContent = `${(game.elapsed * STEP_MS / 1000).toFixed(1)} s`;
+  timer.title = `${game.elapsed} ticks`;
+  status.textContent = finished === COUNT
+    ? `All explorers arrived. Timer frozen at tick ${game.elapsed}.`
+    : playing ? "Exploring…" : "Paused";
+  game.bots.forEach((bot,i) => {
+    if (!paletteDots[i]) return;
+    paletteDots[i].style.opacity = bot.finishTick === null ? "1" : ".35";
+    paletteDots[i].title = bot.finishTick === null
+      ? `Bot ${i + 1}: searching`
+      : `Bot ${i + 1}: arrived at tick ${bot.finishTick}`;
+  });
+}
+function draw(now) {
+  ctx.fillStyle = "#111a2c";
+  ctx.fillRect(0,0,canvas.width,canvas.height);
+  const mark = (p,color) => {
+    ctx.fillStyle = color;
+    ctx.fillRect(p.c * cell + 4,p.r * cell + 4,cell - 8,cell - 8);
+  };
+  mark(game.spawn,"#31568b");
+  mark(game.exit,"#236956");
+  ctx.fillStyle = "#b9ffea";
+  ctx.font = "bold 16px system-ui";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText("E",(game.exit.c + .5) * cell,(game.exit.r + .5) * cell);
+  ctx.strokeStyle = "#c4d1e8";
+  ctx.lineWidth = 2;
+  ctx.lineCap = "square";
+  ctx.beginPath();
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      const value = grid[index(r,c)], x = c * cell, y = r * cell;
+      if (value & N) {ctx.moveTo(x,y);ctx.lineTo(x + cell,y);}
+      if (value & W) {ctx.moveTo(x,y);ctx.lineTo(x,y + cell);}
+      if (r === ROWS - 1 && (value & S)) {
+        ctx.moveTo(x,y + cell);ctx.lineTo(x + cell,y + cell);
+      }
+      if (c === COLS - 1 && (value & E)) {
+        ctx.moveTo(x + cell,y);ctx.lineTo(x + cell,y + cell);
+      }
+    }
+  }
+  ctx.stroke();
+  for (const bot of game.bots) {
+    const progress = Math.max(0,Math.min(1,(now - bot.animationStart) / STEP_MS));
+    const r = bot.from.r + (bot.r - bot.from.r) * progress;
+    const c = bot.from.c + (bot.c - bot.from.c) * progress;
+    ctx.beginPath();
+    ctx.arc((c + .5) * cell,(r + .5) * cell,4.6,0,Math.PI * 2);
+    ctx.fillStyle = bot.color;
+    ctx.fill();
+    ctx.strokeStyle = "#071020";
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+}
+document.getElementById("reset").addEventListener("click", () => game.reset());
+pause.addEventListener("click", () => {
+  playing = !playing;
+  accumulator = 0;
+  lastFrame = performance.now();
+  pause.textContent = playing ? "Pause" : "Resume";
+  updateHUD();
+});
+function frame(now) {
+  const delta = Math.min(100,Math.max(0,now - lastFrame));
+  lastFrame = now;
+  if (playing && game.bots.some(bot => bot.finishTick === null)) {
+    accumulator += delta;
+    if (accumulator >= STEP_MS) {
+      accumulator -= STEP_MS;
+      game.tick(1);
+    }
+  } else {
+    accumulator = 0;
+  }
+  draw(now);
+  requestAnimationFrame(frame);
+}
+game.reset();
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

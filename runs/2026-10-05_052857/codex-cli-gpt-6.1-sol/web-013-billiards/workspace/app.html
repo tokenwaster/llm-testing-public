@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Velvet Billiards</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;background:radial-gradient(ellipse at top,#26353a,#11191c 70%);color:#edf3ef;font:16px system-ui,sans-serif;display:flex;align-items:center;justify-content:center;padding:24px}
+main{width:min(1100px,100%)}
+header{display:flex;justify-content:space-between;align-items:center;gap:20px;margin-bottom:14px}
+h1{margin:0;font-size:28px;letter-spacing:1px}
+.subtitle{color:#a5b9b0;font-size:13px;margin-top:5px}
+button{border:1px solid #c7a665;background:#d8b778;color:#20251d;padding:11px 19px;border-radius:7px;font:600 14px system-ui;cursor:pointer}
+button:hover{background:#efd49b}
+canvas{display:block;width:100%;height:auto;touch-action:none;border-radius:18px;box-shadow:0 22px 55px #0009}
+footer{display:flex;justify-content:space-between;gap:16px;margin-top:17px;line-height:1.6;font-size:14px;color:#c0cfc7}
+#status{color:#e8cf98;text-align:right;min-width:160px}
+strong{color:#fff}
+@media(max-width:600px){body{padding:12px}h1{font-size:22px}footer{flex-direction:column}#status{text-align:left}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div><h1>VELVET BILLIARDS</h1><div class="subtitle">A quiet table. A clean shot.</div></div>
+<button id="rack">Reset / rack</button>
+</header>
+<canvas id="table" aria-label="Billiards table. Drag backward from the white cue ball and release to shoot."></canvas>
+<footer>
+<div><strong>Press the white cue ball, drag back, then release to shoot.</strong><br>Longer drag = more power. Wait for the balls to stop before shooting.<br>Scratched? Click an empty spot on the table to place the cue ball.</div>
+<div id="status" aria-live="polite">Ready to shoot</div>
+</footer>
+</main>
+<script>
+"use strict";
+(() => {
+  const W = 1000, H = 500, R = 11, BORDER = 50;
+  const POCKET_R = 26, FRICTION = 20, WALL_RESTITUTION = 0.96;
+  const canvas = document.getElementById("table");
+  const ctx = canvas.getContext("2d");
+  const status = document.getElementById("status");
+  const pockets = [
+    {x:0,y:0}, {x:W/2,y:0}, {x:W,y:0},
+    {x:0,y:H}, {x:W/2,y:H}, {x:W,y:H}
+  ];
+  const colors = ["#efc642","#347ecc","#df4548","#8b63bb","#e98935","#369e68","#673335",
+                  "#efc642","#347ecc","#df4548","#8b63bb","#e98935","#369e68","#673335"];
+  let balls = [], aim = null, running = false, frame = null, previous = null;
+
+  function rack() {
+    const layout = [{x:W*0.25,y:H/2,vx:0,vy:0,cue:true}];
+    const gap = 2*R + 0.3;
+    for (let row=0;row<5;row++) {
+      for (let col=0;col<=row;col++) {
+        layout.push({
+          x:W*0.69 + row*gap*Math.sqrt(3)/2,
+          y:H/2 + (col-row/2)*gap, vx:0,vy:0,cue:false
+        });
+      }
+    }
+    return layout;
+  }
+  function reset(input) {
+    balls = (input === undefined ? rack() : input).map(b => ({
+      x:Number(b.x), y:Number(b.y),
+      vx:b.vx === undefined ? 0 : Number(b.vx),
+      vy:b.vy === undefined ? 0 : Number(b.vy),
+      potted:false, cue:b.cue === true
+    }));
+    aim = null;
+    previous = null;
+    draw();
+  }
+  function moving() {
+    return balls.some(b => !b.potted && (b.vx !== 0 || b.vy !== 0));
+  }
+  function pot(b) {
+    for (const p of pockets) {
+      const dx=b.x-p.x, dy=b.y-p.y;
+      if (dx*dx+dy*dy <= POCKET_R*POCKET_R) {
+        b.potted=true;
+        b.vx=0;
+        b.vy=0;
+        return true;
+      }
+    }
+    return false;
+  }
+  function cushion(b) {
+    if (b.potted || pot(b)) return;
+    if (b.x<R) {
+      b.x=R;
+      if (b.vx<0) b.vx=-b.vx*WALL_RESTITUTION;
+    } else if (b.x>W-R) {
+      b.x=W-R;
+      if (b.vx>0) b.vx=-b.vx*WALL_RESTITUTION;
+    }
+    if (b.y<R) {
+      b.y=R;
+      if (b.vy<0) b.vy=-b.vy*WALL_RESTITUTION;
+    } else if (b.y>H-R) {
+      b.y=H-R;
+      if (b.vy>0) b.vy=-b.vy*WALL_RESTITUTION;
+    }
+    pot(b);
+  }
+  function integrate(b, h) {
+    if (b.potted) return;
+    const speed=Math.hypot(b.vx,b.vy);
+    if (speed>0) {
+      const travelTime=Math.min(h,speed/FRICTION);
+      const distance=speed*travelTime-0.5*FRICTION*travelTime*travelTime;
+      b.x+=b.vx/speed*distance;
+      b.y+=b.vy/speed*distance;
+      const next=Math.max(0,speed-FRICTION*h);
+      b.vx*=next/speed;
+      b.vy*=next/speed;
+    }
+    cushion(b);
+  }
+  function collide() {
+    // Equal masses: exchange only the approaching normal velocity.
+    // Tangential velocity is unchanged; impulses never add energy.
+    for (let pass=0;pass<6;pass++) {
+      let contact=false;
+      for (let i=0;i<balls.length;i++) {
+        const a=balls[i];
+        if (a.potted) continue;
+        for (let j=i+1;j<balls.length;j++) {
+          const b=balls[j];
+          if (b.potted) continue;
+          let dx=b.x-a.x, dy=b.y-a.y;
+          const d2=dx*dx+dy*dy;
+          if (d2>4*R*R) continue;
+          contact=true;
+          const d=Math.sqrt(d2);
+          const nx=d>1e-12 ? dx/d : 1;
+          const ny=d>1e-12 ? dy/d : 0;
+          const overlap=2*R-d;
+          if (overlap>0) {
+            a.x-=nx*overlap/2; a.y-=ny*overlap/2;
+            b.x+=nx*overlap/2; b.y+=ny*overlap/2;
+          }
+          const relative=(b.vx-a.vx)*nx+(b.vy-a.vy)*ny;
+          if (relative<0) {
+            a.vx+=relative*nx; a.vy+=relative*ny;
+            b.vx-=relative*nx; b.vy-=relative*ny;
+          }
+        }
+      }
+      for (const b of balls) cushion(b);
+      if (!contact) break;
+    }
+  }
+  function step(dt) {
+    dt=Number(dt);
+    if (!Number.isFinite(dt) || dt<0) throw new RangeError("dt must be a finite, nonnegative number");
+    let remaining=dt;
+    while (remaining>0) {
+      let maxSpeed=0;
+      for (const b of balls) if (!b.potted) maxSpeed=Math.max(maxSpeed,Math.hypot(b.vx,b.vy));
+      // Small adaptive increments prevent fast balls crossing one another
+      // or skipping pocket openings, independent of display frame rate.
+      const h=Math.min(remaining,1/240,maxSpeed>0 ? R*0.25/maxSpeed : 1/240);
+      for (const b of balls) integrate(b,h);
+      collide();
+      remaining-=h;
+      if (remaining<1e-12) remaining=0;
+    }
+    draw();
+  }
+  function shoot(vx,vy) {
+    const cue=balls.find(b=>b.cue && !b.potted);
+    if (!cue) return;
+    vx=Number(vx); vy=Number(vy);
+    if (!Number.isFinite(vx) || !Number.isFinite(vy)) return;
+    cue.vx=vx; cue.vy=vy;
+    aim=null;
+    draw();
+  }
+  function loop(time) {
+    if (!running) return;
+    if (previous !== null) step(Math.min((time-previous)/1000,0.05));
+    previous=time;
+    frame=requestAnimationFrame(loop);
+  }
+  function pause() {
+    running=false;
+    if (frame !== null) cancelAnimationFrame(frame);
+    frame=null; previous=null;
+  }
+  function resume() {
+    if (running) return;
+    running=true; previous=null;
+    frame=requestAnimationFrame(loop);
+  }
+  window.sim = {
+    W,H,R,reset,step,
+    state:()=>balls.map(b=>({
+      x:b.x,y:b.y,vx:b.vx,vy:b.vy,potted:b.potted,cue:b.cue
+    })),
+    shoot,pause,resume
+  };
+
+  function circle(x,y,r,fill) {
+    ctx.beginPath();ctx.arc(x,y,r,0,Math.PI*2);ctx.fillStyle=fill;ctx.fill();
+  }
+  function draw() {
+    const cw=W+2*BORDER, ch=H+2*BORDER;
+    ctx.clearRect(0,0,cw,ch);
+    const wood=ctx.createLinearGradient(0,0,0,ch);
+    wood.addColorStop(0,"#68432b");wood.addColorStop(0.5,"#362319");wood.addColorStop(1,"#745034");
+    ctx.fillStyle=wood;ctx.fillRect(0,0,cw,ch);
+    ctx.strokeStyle="#b58c52";ctx.lineWidth=2;ctx.strokeRect(12,12,cw-24,ch-24);
+    ctx.save();ctx.translate(BORDER,BORDER);
+    ctx.fillStyle="#0b4937";ctx.fillRect(-15,-15,W+30,H+30);
+    const felt=ctx.createRadialGradient(W*0.45,H*0.4,20,W/2,H/2,W*0.8);
+    felt.addColorStop(0,"#238260");felt.addColorStop(1,"#12543e");
+    ctx.fillStyle=felt;ctx.fillRect(0,0,W,H);
+    ctx.strokeStyle="#043a2c";ctx.lineWidth=5;ctx.strokeRect(-2,-2,W+4,H+4);
+    for (const p of pockets) {
+      circle(p.x,p.y,POCKET_R+5,"#906b3a");
+      circle(p.x,p.y,POCKET_R+1,"#080e0d");
+      circle(p.x+2,p.y+3,POCKET_R-5,"#030606");
+    }
+    ctx.fillStyle="#d4c399";
+    for(let i=1;i<8;i++) {
+      if(i===4) continue;
+      diamond(i*W/8,-32);diamond(i*W/8,H+32);
+    }
+    for(let i=1;i<4;i++) {
+      diamond(-32,i*H/4);diamond(W+32,i*H/4);
+    }
+    if (aim) {
+      const b=balls[aim.index];
+      const dx=b.x-aim.x,dy=b.y-aim.y,d=Math.hypot(dx,dy);
+      if(d>0) {
+        const nx=dx/d,ny=dy/d,power=Math.min(d,200);
+        ctx.save();
+        ctx.setLineDash([8,7]);ctx.lineWidth=2;ctx.strokeStyle="#ffffffb0";
+        ctx.beginPath();ctx.moveTo(b.x+nx*(R+4),b.y+ny*(R+4));
+        ctx.lineTo(b.x+nx*260,b.y+ny*260);ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.strokeStyle="#e1bd7d";ctx.lineWidth=5;
+        ctx.beginPath();ctx.moveTo(b.x-nx*(R+12+power*0.3),b.y-ny*(R+12+power*0.3));
+        ctx.lineTo(b.x-nx*(R+150+power*0.3),b.y-ny*(R+150+power*0.3));ctx.stroke();
+        ctx.restore();
+        ctx.fillStyle="#0008";ctx.fillRect(b.x-41,b.y+23,82,9);
+        ctx.fillStyle="#eac777";ctx.fillRect(b.x-40,b.y+24,80*power/200,7);
+      }
+    }
+    let number=0;
+    for (const b of balls) {
+      if (!b.cue) number++;
+      if(b.potted) continue;
+      circle(b.x+3,b.y+4,R+1,"#0005");
+      ctx.save();
+      ctx.beginPath();ctx.arc(b.x,b.y,R,0,Math.PI*2);ctx.clip();
+      const color=b.cue ? "#f6f2e7" : number===8 ? "#202329" : colors[(number-1)%colors.length];
+      circle(b.x,b.y,R,color);
+      if (!b.cue && number>8) {
+        ctx.fillStyle="#eee9dd";
+        ctx.fillRect(b.x-R,b.y-R,2*R,5);
+        ctx.fillRect(b.x-R,b.y+R-5,2*R,5);
+      }
+      if(!b.cue) {
+        circle(b.x,b.y,5.8,"#f6f2e7");
+        ctx.fillStyle="#242424";ctx.font="bold 8px system-ui";
+        ctx.textAlign="center";ctx.textBaseline="middle";ctx.fillText(number,b.x,b.y+0.3);
+      }
+      const shine=ctx.createRadialGradient(b.x-4,b.y-5,0,b.x,b.y,R*1.2);
+      shine.addColorStop(0,"#ffffff88");shine.addColorStop(0.4,"#ffffff08");shine.addColorStop(1,"#0006");
+      circle(b.x,b.y,R,shine);
+      ctx.restore();
+    }
+    ctx.restore();
+    const count=balls.filter(b=>b.potted&&!b.cue).length;
+    const scratched=balls.some(b=>b.cue&&b.potted);
+    status.textContent=(moving() ? "Balls rolling…" : scratched ? "Scratch — click to place cue" : aim ? "Release to strike" : "Ready to shoot")+" · "+count+" potted";
+  }
+  function diamond(x,y) {
+    ctx.beginPath();ctx.moveTo(x,y-4);ctx.lineTo(x+3,y);
+    ctx.lineTo(x,y+4);ctx.lineTo(x-3,y);ctx.closePath();ctx.fill();
+  }
+  function resize() {
+    const dpr=window.devicePixelRatio||1;
+    canvas.width=Math.round((W+BORDER*2)*dpr);
+    canvas.height=Math.round((H+BORDER*2)*dpr);
+    ctx.setTransform(dpr,0,0,dpr,0,0);
+    draw();
+  }
+  function position(e) {
+    const rect=canvas.getBoundingClientRect();
+    return {
+      x:(e.clientX-rect.left)*(W+2*BORDER)/rect.width-BORDER,
+      y:(e.clientY-rect.top)*(H+2*BORDER)/rect.height-BORDER
+    };
+  }
+  canvas.addEventListener("pointerdown",e=>{
+    if(e.button!==0 || moving()) return;
+    const p=position(e),index=balls.findIndex(b=>b.cue);
+    if(index<0) return;
+    const b=balls[index];
+    if(b.potted) {
+      if(p.x<R || p.x>W-R || p.y<R || p.y>H-R) return;
+      if(pockets.some(q=>Math.hypot(p.x-q.x,p.y-q.y)<=POCKET_R+R)) return;
+      if(balls.some(q=>q!==b&&!q.potted&&Math.hypot(p.x-q.x,p.y-q.y)<2*R+1)) return;
+      b.x=p.x;b.y=p.y;b.vx=0;b.vy=0;b.potted=false;draw();return;
+    }
+    if(Math.hypot(p.x-b.x,p.y-b.y)>R+7) return;
+    aim={index,x:p.x,y:p.y,pointer:e.pointerId};
+    canvas.setPointerCapture(e.pointerId);
+    e.preventDefault();draw();
+  });
+  canvas.addEventListener("pointermove",e=>{
+    if(!aim || aim.pointer!==e.pointerId) return;
+    const p=position(e);aim.x=p.x;aim.y=p.y;draw();
+  });
+  canvas.addEventListener("pointerup",e=>{
+    if(!aim || aim.pointer!==e.pointerId) return;
+    const p=position(e),b=balls[aim.index];
+    const dx=b.x-p.x,dy=b.y-p.y,d=Math.hypot(dx,dy);
+    aim=null;
+    if(d>3) {
+      const speed=Math.min(d,200)*6;
+      shoot(dx/d*speed,dy/d*speed);
+    } else draw();
+    if(canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
+  });
+  canvas.addEventListener("pointercancel",()=>{aim=null;draw();});
+  document.getElementById("rack").addEventListener("click",()=>reset(rack()));
+  window.addEventListener("resize",resize);
+  reset(rack());resize();resume();
+})();
+</script>
+</body>
+</html>

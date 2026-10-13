@@ -4,7 +4,8 @@ from harness.validate import validate_models
 
 def _m(**kw):
     base = dict(name="m", provider="openai", model="x", base_url="http://x",
-                source_file="m.yaml", temperature=0.2)
+                source_file="m.yaml", temperature=0.2,
+                max_tokens=65536)
     base.update(kw)
     return Model(**base)
 
@@ -157,3 +158,44 @@ def test_an_unset_effort_reads_as_inherited_not_as_a_level():
     assert _m(provider="claude-cli", temperature=None,
               effort="max").effort_as_tested == "max"
     assert _m().effort_as_tested == ""
+
+
+def test_catches_a_cloud_model_below_the_cloud_budget():
+    p = validate_models([_m(max_tokens=32768)])
+    assert _has(p, "max_tokens=32,768", "below the cloud budget")
+
+
+def test_a_recorded_provider_cap_allows_a_lower_cloud_budget():
+    assert validate_models([_m(max_tokens=32768,
+                               max_tokens_cap_source="https://x")]) == []
+
+
+def test_a_local_model_keeps_its_smaller_budget():
+    assert validate_models([_m(local=True, max_tokens=32768)]) == []
+
+
+def test_new_api_model_yaml_gets_the_cloud_budget(tmp_path, monkeypatch):
+    from harness import config, interfaces
+    from harness.registry import load_models
+    monkeypatch.setattr(config, "MODELS_DIR", tmp_path)
+    monkeypatch.setattr(interfaces, "endpoint_completion_cap", lambda mid: None)
+    iface = {"name": "openrouter", "kind": "openai",
+             "base_url": "https://openrouter.ai/api/v1", "key_env": "K"}
+    interfaces.add_api_model(iface, "acme/big", in_price=1, out_price=2,
+                             progress=lambda m: None)
+    m = load_models(tmp_path, include_disabled=True)[0]
+    assert m.max_tokens == 65536 and not m.max_tokens_cap_source
+
+
+def test_new_api_model_yaml_records_a_lower_provider_cap(tmp_path, monkeypatch):
+    from harness import config, interfaces
+    from harness.registry import load_models
+    monkeypatch.setattr(config, "MODELS_DIR", tmp_path)
+    monkeypatch.setattr(interfaces, "endpoint_completion_cap", lambda mid: 32768)
+    iface = {"name": "openrouter", "kind": "openai",
+             "base_url": "https://openrouter.ai/api/v1", "key_env": "K"}
+    interfaces.add_api_model(iface, "acme/small", in_price=1, out_price=2,
+                             progress=lambda m: None)
+    m = load_models(tmp_path, include_disabled=True)[0]
+    assert m.max_tokens == 32768
+    assert "acme/small/endpoints" in m.max_tokens_cap_source

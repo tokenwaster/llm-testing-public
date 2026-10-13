@@ -177,14 +177,15 @@ def test_water_spreads_horizontally(page):
 def test_acid_dissolves_walls(page):
     got = _ev(page, """() => {
         // acid moves like water, so on an open wall it may slide off before
-        // it dissolves anything; pocket it (wall below and on both sides) so
+        // it dissolves anything; pocket it (including both lower diagonals) so
         // the only thing it can do is erode. Dissolution may be random per
-        // the spec: best of three trials, any of the three walls gone.
+        // the spec: best of three trials, any of the enclosing walls gone.
         let eroded = false;
         for (let trial = 0; trial < 3 && !eroded; trial++) {
             window.sim.clear();
             const x = Math.floor(window.sim.w / 2), wy = window.sim.h - 5;
-            const walls = [[x, wy], [x - 1, wy - 1], [x + 1, wy - 1]];
+            const walls = [[x - 1, wy], [x, wy], [x + 1, wy],
+                           [x - 1, wy - 1], [x + 1, wy - 1]];
             for (const [wx, wy2] of walls) window.sim.set(wx, wy2, 'wall');
             window.sim.set(x, wy - 1, 'acid');
             window.sim.tick(200);
@@ -192,11 +193,11 @@ def test_acid_dissolves_walls(page):
         }
         return eroded ? 'eroded' : 'wall';
     }""")
-    assert got != "wall",         "acid pocketed by three walls eroded none of them in 200 ticks (three trials)"
+    assert got != "wall",         "acid in an enclosed pocket eroded no wall in 200 ticks (three trials)"
 
 
 def test_canvas_visibly_drawn(page):
-    colors = _ev(page, """() => {
+    _ev(page, """() => {
         window.sim.clear();
         const midx = Math.floor(window.sim.w / 2);
         for (let i = 0; i < 12; i++) {
@@ -205,6 +206,9 @@ def test_canvas_visibly_drawn(page):
             window.sim.set(50 + i, window.sim.h - 2, 'wall');
         }
         window.sim.tick(2);
+    }""")
+    colors = _ev(page, """async () => {
+        await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
         const c = document.querySelector('#sand');
         if (!c || c.tagName !== 'CANVAS') return -1;
         const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;

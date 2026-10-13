@@ -1645,7 +1645,7 @@ def lens_badge(tid: str, dstats: dict | None = None) -> dict | None:
     top = row.get("top_mean")
     gap = row.get("gap")
     why = (f"{LENS_LABEL[key]} — spread {row['sd']:.2f} across "
-           f"{row['n']} models, top-{d['cohort_k']} mean "
+           f"{row['n']} models, {_cohort_tag(d)} mean "
            f"{'—' if top is None else f'{top:.2f}'}"
            + ("" if gap is None else f", top-to-bottom gap {gap:+.2f}")
            + f". Classified {flag}.")
@@ -2175,8 +2175,8 @@ def _lens_row(model: str, dstats: dict | None = None) -> dict | None:
                     'The same runs, split by how much each task separates the '
                     'fleet. A single mean hides where a model actually loses: '
                     'easy tasks are the ones nearly everything passes, hard '
-                    'ones split the fleet, frontier ones the top cohort still '
-                    'fails. '
+                    'ones split the fleet, frontier ones even frontier models '
+                    'still fail. '
                     '<a href="../discriminate.html">How each task is '
                     'classified</a>.'
                   + (f' No data yet on: {", ".join(missing)}.' if missing
@@ -3007,10 +3007,11 @@ def build_index(runs: list[dict], tasks_dir: Path | None = None,
         "title": ("Small gaps at the top"
                   if _dstats["top_spread"] <= 0.05 else
                   "Where the leading models separate"),
-        "body": (f"The top {_dstats['cohort_k']} models span only "
+        "body": (f"The {_cohort_tag(_dstats, long=True)} span only "
                  f"{_dstats['top_spread']:.2f} in mean score. "
-                 f"{_dstats['n_frontier']} frontier task(s) still beat the top "
-                 f"cohort; {_dstats['n_ceiling']} are already ceiling tasks."),
+                 f"{_dstats['n_frontier']} frontier task(s) still beat "
+                 f"{'at least one of them' if _dstats.get('cohort_mode') == 'marked' else 'the top cohort'}"
+                 f"; {_dstats['n_ceiling']} are already ceiling tasks."),
     } if _dstats.get("rows") else None
     _tone = {"frontier": "frontier", "discriminator": "hard",
              "floor-gate": "hard", "ceiling": "easy", "dead": "easy"}
@@ -3595,8 +3596,32 @@ def _pearson(a: dict, b: dict) -> float | None:
 
 
 TOP_COHORT = 8
+PASS_LINE = 0.8
+EASY_SHARE = 0.8
 
 HARD_FLAGS = ("discriminator", "floor-gate")
+
+
+def _cohort_tag(d: dict, long: bool = False) -> str:
+    k = d.get("cohort_k")
+    if d.get("cohort_mode") == "marked":
+        return f"{k} frontier models" if long else "frontier"
+    return f"top {k} models" if long else f"top-{k}"
+
+
+def _marked_flag(frontier_scores: list, sc: dict, vals: list) -> str:
+    """Frontier when a marked model fails it; easy when most cloud models solve it
+    outright (local models span 1B to 400B, so they would only measure size);
+    hard otherwise."""
+    if not frontier_scores:
+        return "mixed"
+    if min(frontier_scores) < PASS_LINE:
+        return "frontier"
+    reg = _registry()
+    cloud = [v for m, v in sc.items() if m in reg and not reg[m].local]
+    if cloud and sum(v >= 0.999 for v in cloud) / len(cloud) >= EASY_SHARE:
+        return "dead" if min(vals) >= 0.999 else "ceiling"
+    return "discriminator"
 
 
 def discrimination_stats(runs: list[dict], tdefs: dict) -> dict:
@@ -3620,6 +3645,17 @@ def discrimination_stats(runs: list[dict], tdefs: dict) -> dict:
     top, bot = set(ranked[:k]), set(ranked[-k:])
     top_spread = ((means[ranked[0]] - means[ranked[k - 1]])
                   if len(ranked) >= k >= 1 and ranked else 0.0)
+    marked = {n for n, m in _registry().items() if m.frontier} & set(by_model)
+    if marked:
+        fmeans = {m: sum(by_model[m]) / len(by_model[m]) for m in marked}
+        franked = sorted(marked, key=lambda m: -fmeans[m])
+        top, bot = marked, set(by_model) - marked
+        k = len(top)
+        top_spread = fmeans[franked[0]] - fmeans[franked[-1]]
+        top_list = franked
+        bot_list = sorted(bot, key=lambda m: -(sum(by_model[m]) / len(by_model[m])))
+    else:
+        top_list, bot_list = ranked[:k], ranked[-k:]
 
     rows, tvecs = [], {}
     for tid, info in td.items():
@@ -3640,11 +3676,13 @@ def discrimination_stats(runs: list[dict], tdefs: dict) -> dict:
         pct1 = sum(1 for v in vals if v >= 0.999) / n
         pct0 = sum(1 for v in vals if v <= 0.001) / n
         t = tdefs[tid]
-        if gap is not None and abs(gap) < 0.06 and mean > 0.9:
+        if marked:
+            flag = _marked_flag(tvv, sc, vals)
+        elif gap is not None and abs(gap) < 0.06 and mean > 0.9:
             flag = "dead"
-        elif top_mean is not None and top_mean < 0.75:
+        elif not marked and top_mean is not None and top_mean < 0.75:
             flag = "frontier"
-        elif top_mean is not None and top_mean < 0.85:
+        elif not marked and top_mean is not None and top_mean < 0.85:
             flag = "discriminator"
         elif sd >= 0.28 and 0.2 <= mean <= 0.85:
             flag = "discriminator"
@@ -3724,8 +3762,9 @@ def discrimination_stats(runs: list[dict], tdefs: dict) -> dict:
         "per_model_scores": per_model_scores,
         "top_spread": top_spread,
         "cohort_k": k,
-        "top_models": ranked[:k],
-        "bot_models": ranked[-k:],
+        "cohort_mode": "marked" if marked else "ranked",
+        "top_models": top_list,
+        "bot_models": bot_list,
         "n_tasks": len(rows),
         "n_dead": sum(1 for r in rows if r["flag"] == "dead"),
         "n_ceiling": sum(1 for r in rows if r["flag"] == "ceiling"),
@@ -3827,7 +3866,7 @@ def build_discriminate_page(runs: list[dict], tdefs: dict,
 
     tiles = [
         {"v": str(d["n_tasks"]), "k": "tasks scored"},
-        {"v": f"{d['top_spread']:.2f}", "k": f"top-{d['cohort_k']} spread (smaller = frontier bunched)"},
+        {"v": f"{d['top_spread']:.2f}", "k": f"{_cohort_tag(d)} spread (smaller = frontier bunched)"},
         {"v": str(d["n_frontier"]), "k": "frontier-hard (best still struggle)"},
         {"v": str(d["n_ceiling"]), "k": "ceiling (≥70% score 1.0)"},
         {"v": str(d["n_dead"]), "k": "dead (no separation)"},
@@ -3904,6 +3943,7 @@ def build_discriminate_page(runs: list[dict], tdefs: dict,
         top_models=", ".join(d["top_models"]),
         bot_models=", ".join(d["bot_models"]),
         cohort_k=d["cohort_k"], top_spread=f"{d['top_spread']:.2f}",
+        cohort_mode=d.get("cohort_mode", "ranked"),
         dataset_label=dataset_label, dataset_key=dataset_key,
         suite_version=config.suite_version())
 
@@ -4752,8 +4792,7 @@ def _one_render_at_a_time(fn):
                      tasks_dir, public_nav)
             if default_live:
                 try:
-                    stamp.write_text(_render_fingerprint(config.RUNS_DIR),
-                                     encoding="utf-8")
+                    stamp.write_text(fp, encoding="utf-8")
                 except OSError:
                     pass
             return out

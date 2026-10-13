@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mini Spreadsheet</title>
+<style>
+  body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: #f2f2f2; color: #222; }
+  #app { min-width: 600px; min-height: 400px; box-sizing: border-box; padding: 16px; background: #fff; }
+  h1 { font-size: 18px; margin: 0 0 12px; }
+  .toolbar { margin-bottom: 10px; }
+  button { padding: 6px 12px; font: inherit; cursor: pointer; }
+  .grid-wrap { overflow: auto; border: 1px solid #bbb; }
+  table { border-collapse: collapse; table-layout: fixed; }
+  th, td { border: 1px solid #ccc; padding: 0; }
+  th { background: #efefef; font-weight: 600; font-size: 13px; height: 26px; }
+  th.row, th.corner { width: 40px; }
+  th.col, td { width: 72px; height: 26px; }
+  input { display: block; width: 100%; height: 100%; box-sizing: border-box; border: 0; padding: 2px 4px; margin: 0; font: inherit; font-size: 13px; background: transparent; outline: none; }
+  input:focus { background: #eaf3ff; box-shadow: inset 0 0 0 2px #1a73e8; }
+  input.num { text-align: right; }
+  input.err { color: #c00; }
+  textarea { display: block; width: 100%; height: 150px; box-sizing: border-box; margin-top: 12px; font-family: ui-monospace, Consolas, monospace; font-size: 13px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <h1>Mini Spreadsheet</h1>
+  <div class="toolbar"><button id="export" type="button">Export CSV</button></div>
+  <div class="grid-wrap">
+    <table id="grid">
+      <thead><tr id="head"><th class="corner"></th></tr></thead>
+      <tbody id="body"></tbody>
+    </table>
+  </div>
+  <textarea id="csv" spellcheck="false"></textarea>
+</div>
+<script>
+(function () {
+  'use strict';
+
+  var COLS = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J'];
+  var ROWS = 10;
+  var raw = {};
+  var vals = {};
+  var cells = {};
+  var editing = null;
+  var memo = {};
+  var visiting = {};
+
+  function CellErr(code) { this.code = code; }
+
+  function normAddr(a) {
+    var m = /^([A-Ja-j])(10|[1-9])$/.exec(String(a).trim());
+    return m ? m[1].toUpperCase() + m[2] : null;
+  }
+
+  function formatNum(n) {
+    return String(Number(n.toPrecision(15)));
+  }
+
+  function tokenize(src) {
+    var out = [], i = 0, m, c, rest;
+    while (i < src.length) {
+      c = src.charAt(i);
+      rest = src.slice(i);
+      if (/\s/.test(c)) {
+        i++;
+      } else if ((m = /^(\d+\.?\d*|\.\d+)/.exec(rest))) {
+        out.push({ t: 'num', v: parseFloat(m[1]) });
+        i += m[0].length;
+      } else if ((m = /^[A-Za-z]+[0-9]*/.exec(rest))) {
+        out.push({ t: 'ref', v: m[0] });
+        i += m[0].length;
+      } else if ('+-*/()'.indexOf(c) >= 0) {
+        out.push({ t: c });
+        i++;
+      } else {
+        throw new CellErr('#ERR');
+      }
+    }
+    return out;
+  }
+
+  function refNum(name) {
+    var addr = normAddr(name);
+    if (!addr) throw new CellErr('#ERR');
+    var v = getVal(addr);
+    if (v.k === 'num') return v.n;
+    if (v.k === 'empty') return 0;
+    throw new CellErr(v.k === 'err' ? v.s : '#ERR');
+  }
+
+  function evalFormula(src) {
+    var toks = tokenize(src), p = 0;
+    if (!toks.length) throw new CellErr('#ERR');
+
+    function peekT() { return toks[p] ? toks[p].t : null; }
+
+    function expr() {
+      var v = term(), op, r;
+      while (peekT() === '+' || peekT() === '-') {
+        op = toks[p++].t;
+        r = term();
+        v = op === '+' ? v + r : v - r;
+      }
+      return v;
+    }
+
+    function term() {
+      var v = unary(), op, r;
+      while (peekT() === '*' || peekT() === '/') {
+        op = toks[p++].t;
+        r = unary();
+        if (op === '*') {
+          v *= r;
+        } else {
+          if (r === 0) throw new CellErr('#ERR');
+          v /= r;
+        }
+      }
+      return v;
+    }
+
+    function unary() {
+      if (peekT() === '-') { p++; return -unary(); }
+      if (peekT() === '+') { p++; return unary(); }
+      return primary();
+    }
+
+    function primary() {
+      var t = toks[p++], v;
+      if (!t) throw new CellErr('#ERR');
+      if (t.t === 'num') return t.v;
+      if (t.t === 'ref') return refNum(t.v);
+      if (t.t === '(') {
+        v = expr();
+        if (peekT() !== ')') throw new CellErr('#ERR');
+        p++;
+        return v;
+      }
+      throw new CellErr('#ERR');
+    }
+
+    var result = expr();
+    if (p !== toks.length || !isFinite(result)) throw new CellErr('#ERR');
+    return result;
+  }
+
+  function computeCell(addr) {
+    var text = raw[addr] || '';
+    if (text === '') return { k: 'empty', s: '' };
+    if (text.charAt(0) === '=') {
+      try {
+        var n = evalFormula(text.slice(1));
+        return { k: 'num', n: n, s: formatNum(n) };
+      } catch (e) {
+        return { k: 'err', s: e instanceof CellErr ? e.code : '#ERR' };
+      }
+    }
+    var t = text.trim();
+    if (/^[+-]?(\d+\.?\d*|\.\d+)$/.test(t)) {
+      return { k: 'num', n: Number(t), s: text };
+    }
+    return { k: 'txt', s: text };
+  }
+
+  function getVal(addr) {
+    if (memo.hasOwnProperty(addr)) return memo[addr];
+    if (visiting[addr]) return { k: 'err', s: '#CYCLE' };
+    visiting[addr] = true;
+    var v = computeCell(addr);
+    delete visiting[addr];
+    memo[addr] = v;
+    return v;
+  }
+
+  function recalc() {
+    memo = {};
+    visiting = {};
+    COLS.forEach(function (c) {
+      for (var r = 1; r <= ROWS; r++) {
+        var a = c + r;
+        vals[a] = getVal(a);
+      }
+    });
+  }
+
+  function render() {
+    Object.keys(cells).forEach(function (a) {
+      var el = cells[a], v = vals[a];
+      if (editing !== a) el.value = v.s;
+      el.classList.toggle('err', v.k === 'err');
+      el.classList.toggle('num', v.k === 'num');
+    });
+  }
+
+  function csvCell(s) {
+    return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  }
+
+  var head = document.getElementById('head');
+  var body = document.getElementById('body');
+
+  COLS.forEach(function (c) {
+    var th = document.createElement('th');
+    th.className = 'col';
+    th.textContent = c;
+    head.appendChild(th);
+  });
+
+  for (let r = 1; r <= ROWS; r++) {
+    var tr = document.createElement('tr');
+    var rh = document.createElement('th');
+    rh.className = 'row';
+    rh.textContent = r;
+    tr.appendChild(rh);
+    COLS.forEach(function (c) {
+      let a = c + r;
+      var td = document.createElement('td');
+      var input = document.createElement('input');
+      input.type = 'text';
+      input.id = 'cell-' + a;
+      input.autocomplete = 'off';
+      input.spellcheck = false;
+      input.addEventListener('focus', function () {
+        editing = a;
+        input.value = raw[a] || '';
+      });
+      input.addEventListener('blur', function () {
+        raw[a] = input.value;
+        editing = null;
+        recalc();
+        render();
+      });
+      input.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          input.blur();
+        }
+      });
+      cells[a] = input;
+      td.appendChild(input);
+      tr.appendChild(td);
+    });
+    body.appendChild(tr);
+  }
+
+  document.getElementById('export').addEventListener('click', function () {
+    var lines = [];
+    for (let r = 1; r <= ROWS; r++) {
+      lines.push(COLS.map(function (c) { return csvCell(vals[c + r].s); }).join(','));
+    }
+    document.getElementById('csv').value = lines.join('\n');
+  });
+
+  window.sheet = {
+    set: function (addr, text) {
+      var a = normAddr(addr);
+      if (!a) return;
+      var el = cells[a];
+      if (document.activeElement === el) el.blur();
+      raw[a] = text == null ? '' : String(text);
+      recalc();
+      render();
+    },
+    get: function (addr) {
+      var a = normAddr(addr);
+      return a ? vals[a].s : undefined;
+    },
+    raw: function (addr) {
+      var a = normAddr(addr);
+      return a ? (raw[a] || '') : undefined;
+    }
+  };
+
+  recalc();
+  render();
+})();
+</script>
+</body>
+</html>

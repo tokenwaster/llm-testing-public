@@ -124,3 +124,42 @@ def test_live_report_release_version_is_separate_from_recorded_run_version(monke
     assert experience.dataset(runs, {})['version'] == '0.7.17'
     monkeypatch.setattr(report, '_DATASET_KEY', '0.7')
     assert experience.dataset(runs, {})['version'] == '0.7.16'
+
+
+def test_fable_story_needs_both_receipts_and_escapes_delivered_text(tmp_path, monkeypatch):
+    ids = ['2026-09-07_135100', '2026-09-07_230750']
+    runs = [{'run_id': rid} for rid in ids]
+    monkeypatch.setattr(report, '_RUNS_BASE', tmp_path)
+    monkeypatch.setattr(report, '_PUBLIC_NAV', False)
+    payload = '<script>alert("not executable")</script>'
+    monkeypatch.setattr(report, 'last_response_text', lambda *args: payload)
+    for rid in ids:
+        cell = tmp_path / rid / 'claude-cli-fable-5-1' / 'rs-015-graph-rewrite-trace'
+        cell.mkdir(parents=True)
+        (cell / 'metrics.json').write_text(json.dumps({'wall_ms': 509000, 'tokens_out': 64092}))
+        (cell / 'score.json').write_text(json.dumps({'score': 0}))
+    assert experience.fable_story(runs) is None
+    (cell / 'cli-delivery.audit.json').write_text(json.dumps({
+        'final_response': payload, 'actual_tool_use_events': 0,
+        'text_blocks': ['<invoke name="Bash"><parameter name="command">echo</parameter></invoke>', payload]}))
+    assert experience.fable_story(runs[:1]) is None
+    story = experience.fable_story(runs)
+    assert story['invocations'] == story['echoes'] == 1
+    assert story['attempts'][-1]['duration'] == '8m 29s'
+    page = report._compiled(report._asset('fable-story.html')).render(story=story)
+    assert payload not in page and '&lt;script&gt;' in page
+    assert 'cli-delivery.audit.json' in page and '64092' not in page and '64,092' in page
+    monkeypatch.setattr(report, 'last_response_text', lambda *args: 'different final response')
+    assert experience.fable_story(runs) is None
+
+
+def test_story_cases_accept_audited_grading_hash_without_changing_generation_hash(tmp_path, monkeypatch):
+    entry = {'run_id': 'r', 'model': 'm', 'task_hash': 'generated-under-old-checker',
+             'score': {'status': 'scored', 'score': 1, 'graded_task_hash': 'corrected-checker'}}
+    task = SimpleNamespace(id='t', content_hash='corrected-checker')
+    monkeypatch.setattr(report, 'last_response_text', lambda *args: 'saved answer')
+    cases = experience.story_cases({'history': [entry]}, task, tmp_path)
+    assert len(cases) == 1 and cases[0]['hash'] == 'corrected-checker'
+    assert entry['task_hash'] == 'generated-under-old-checker'
+    entry['score'].pop('graded_task_hash')
+    assert experience.story_cases({'history': [entry]}, task, tmp_path) == []

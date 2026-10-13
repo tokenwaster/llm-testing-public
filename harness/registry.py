@@ -19,6 +19,8 @@ class Model:
     stream: bool = True
     supports_tools: bool = True
     max_tokens: int = config.DEFAULT_MAX_TOKENS
+    max_tokens_cap_source: str = ""
+    sampling_equivalent: list = field(default_factory=list)
     temperature: float = config.DEFAULT_TEMPERATURE
     context_length: int = 0
     pricing: dict = field(default_factory=lambda: {"input_per_mtok": 0.0, "output_per_mtok": 0.0})
@@ -35,6 +37,7 @@ class Model:
     enabled: bool = True
     color: str = ""
     show_in_reports: bool = True
+    frontier: bool = False
     family: str = ""
     compare_key: str = ""
     source_file: str = ""
@@ -122,10 +125,32 @@ class Model:
         merged = {**(self.sampling or {}), **over}
         return merged, (prof if over else "")
 
+    @property
+    def uses_house_sampling(self) -> bool:
+        return (self.sampling_settable and self.provider == "openai"
+                and self.temperature is not None
+                and not self.sampling and not self.sampling_profiles
+                and not (self.sampling_source or "").strip())
+
+    def house_sampling(self) -> dict:
+        if not self.uses_house_sampling:
+            return {}
+        from .catalog import common_params, is_openrouter
+        if self.local:
+            return dict(config.HOUSE_SAMPLING)
+        if not is_openrouter(self):
+            return {}
+        allowed = common_params(self, fetch=False)
+        if allowed is None:
+            return {}
+        return {k: v for k, v in config.HOUSE_SAMPLING.items() if k in allowed}
+
     def sampling_payload(self, category: str = "") -> dict:
         if not self.sampling_settable:
             return {}
         merged, _ = self.resolved_sampling(category)
+        if not merged:
+            merged = self.house_sampling()
         out = {}
         temp = merged.get("temperature", self.temperature)
         if temp is not None:

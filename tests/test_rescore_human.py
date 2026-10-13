@@ -17,7 +17,7 @@ def _result(tmp_path, task_id, score_json):
     return tdir
 
 
-def _run(tmp_path, monkeypatch, task_id="web-012-coin"):
+def _run(tmp_path, monkeypatch, task_id="web-012-coin", checker=None):
     from harness.tasks import Task
     task = Task(id=task_id, category="one-shot-apps", tier=1, title="t",
                 path=tmp_path, prompt="p", scoring={"type": "webapp"},
@@ -26,8 +26,8 @@ def _run(tmp_path, monkeypatch, task_id="web-012-coin"):
     monkeypatch.setattr(rescore.config, "RUNS_DIR", tmp_path / "runs")
     monkeypatch.setattr(rescore, "load_tasks", lambda **kw: [task])
     monkeypatch.setattr(rescore.scoring, "run_pytest_checker",
-                        lambda t, ws: {"status": "scored", "score": 0.123,
-                                       "scored_by": "checker", "summary": "x"})
+                        checker or (lambda t, ws: {"status": "scored", "score": 0.123,
+                                       "scored_by": "checker", "summary": "x"}))
     monkeypatch.setattr(rescore.report, "generate_all", lambda *a, **k: None)
     return rescore._rescore(task_id, progress=lambda *a: None)
 
@@ -51,6 +51,38 @@ def test_a_machine_score_is_still_rescored(tmp_path, monkeypatch):
     after = json.loads((tdir / "score.json").read_text(encoding="utf-8"))
     assert after["score"] == 0.123, "checker-scored results must still refresh"
     assert n == 1
+    history = tdir / after['grading_audit']
+    before = json.loads((history / 'before-score.json').read_text(encoding='utf-8'))
+    assert before['score'] == 0.5
+    assert (history / 'audit.json').is_file()
+    assert after['graded_task_hash'] == 'h'
+
+
+def test_rescore_runs_in_copy_and_preserves_original_checker(tmp_path, monkeypatch):
+    tdir = _result(tmp_path, 'web-012-coin', {
+        'status': 'scored', 'score': 0.5, 'scored_by': 'checker', 'summary': 'x'})
+    original = tdir / 'workspace' / 'test_checker.py'
+    original.write_text('# original grader', encoding='utf-8')
+    app = (tdir / 'workspace' / 'app.html').read_bytes()
+    def mutating_checker(task, workspace):
+        (workspace / 'test_checker.py').write_text('# replacement', encoding='utf-8')
+        (workspace / 'app.html').write_text('changed during grading', encoding='utf-8')
+        return {'status': 'scored', 'score': 0.123, 'scored_by': 'checker', 'summary': 'x'}
+    _run(tmp_path, monkeypatch, checker=mutating_checker)
+    assert original.read_text(encoding='utf-8') == '# original grader'
+    assert (tdir / 'workspace' / 'app.html').read_bytes() == app
+    after = json.loads((tdir / 'score.json').read_text(encoding='utf-8'))
+    assert (tdir / after['grading_audit'] / 'before-checker.py').read_bytes() == original.read_bytes()
+
+
+def test_first_grade_can_record_that_no_previous_score_existed(tmp_path):
+    from types import SimpleNamespace
+    task = SimpleNamespace(checker=None, content_hash='h')
+    rescore.save_rescore(tmp_path, {'status': 'scored', 'score': 1.0}, task)
+    score = json.loads((tmp_path / 'score.json').read_text(encoding='utf-8'))
+    history = tmp_path / score['grading_audit']
+    assert json.loads((history / 'before-score.json').read_text(encoding='utf-8')) is None
+    assert json.loads((history / 'audit.json').read_text(encoding='utf-8'))['before_score_sha256'] is None
 
 
 def test_over_budget_overrides_even_a_human_grade(tmp_path, monkeypatch):

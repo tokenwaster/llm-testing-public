@@ -1,0 +1,404 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Mini Spreadsheet</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    background: #e8ebf0;
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+  }
+  #app {
+    background: #ffffff;
+    border-radius: 10px;
+    box-shadow: 0 8px 30px rgba(20, 30, 60, 0.18);
+    padding: 18px;
+    min-width: 640px;
+    min-height: 420px;
+  }
+  h1 {
+    font-size: 18px;
+    margin: 0 0 12px 0;
+    color: #1e2a3a;
+    letter-spacing: 0.3px;
+  }
+  h1 span { color: #7a8899; font-weight: 400; font-size: 13px; }
+  #grid {
+    display: grid;
+    grid-template-columns: 44px repeat(10, 58px);
+    border: 1px solid #c8d0da;
+    border-radius: 6px;
+    overflow: hidden;
+    width: max-content;
+  }
+  .hcell {
+    background: #f2f5f9;
+    color: #5a6b80;
+    font-size: 12px;
+    font-weight: 600;
+    text-align: center;
+    line-height: 28px;
+    height: 28px;
+    border-right: 1px solid #dde3ea;
+    border-bottom: 1px solid #dde3ea;
+    user-select: none;
+  }
+  .hcell.rowh {
+    background: #f2f5f9;
+  }
+  .cellwrap {
+    border-right: 1px solid #dde3ea;
+    border-bottom: 1px solid #dde3ea;
+    padding: 0;
+  }
+  .cellwrap:last-child { border-right: none; }
+  #grid input {
+    width: 100%;
+    height: 30px;
+    border: none;
+    outline: none;
+    padding: 0 6px;
+    font-size: 13px;
+    font-family: "SF Mono", Consolas, Menlo, monospace;
+    color: #1e2a3a;
+    background: #ffffff;
+    text-align: right;
+  }
+  #grid input:focus {
+    background: #fffbe8;
+    box-shadow: inset 0 0 0 2px #3b7ddd;
+  }
+  #toolbar {
+    margin-top: 14px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  #export {
+    background: #3b7ddd;
+    color: #fff;
+    border: none;
+    border-radius: 6px;
+    padding: 8px 16px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  #export:hover { background: #2f6cc7; }
+  #export:active { transform: translateY(1px); }
+  #csv {
+    margin-top: 10px;
+    width: 100%;
+    height: 90px;
+    font-family: "SF Mono", Consolas, Menlo, monospace;
+    font-size: 11px;
+    border: 1px solid #c8d0da;
+    border-radius: 6px;
+    padding: 6px 8px;
+    resize: vertical;
+    color: #33414f;
+    background: #fafbfd;
+  }
+</style>
+</head>
+<body>
+<div id="app">
+  <h1>Mini Spreadsheet <span>10 × 10 · formulas: =A1*2+B2, + - * / ( )</span></h1>
+  <div id="grid"></div>
+  <div id="toolbar">
+    <button id="export" type="button">Export CSV</button>
+  </div>
+  <textarea id="csv" placeholder="Click “Export CSV” to write the computed grid here…" spellcheck="false"></textarea>
+</div>
+<script>
+(function () {
+  "use strict";
+
+  var COLS = ["A","B","C","D","E","F","G","H","I","J"];
+  var ROWS = [1,2,3,4,5,6,7,8,9,10];
+  var ids = [];
+  ROWS.forEach(function (r) {
+    COLS.forEach(function (c) { ids.push(c + r); });
+  });
+
+  var raws = {};    // cell id -> raw text (as typed)
+  var display = {}; // cell id -> computed display string
+  var inputs = {};  // cell id -> <input> element
+
+  /* ---------------- tokenizer / parser / evaluator ---------------- */
+
+  function tokenize(s) {
+    var toks = [], i = 0;
+    while (i < s.length) {
+      var c = s[i];
+      if (/\s/.test(c)) { i++; continue; }
+      if (c === "+" || c === "-" || c === "*" || c === "/") { toks.push({ t: "op", v: c }); i++; continue; }
+      if (c === "(") { toks.push({ t: "lp" }); i++; continue; }
+      if (c === ")") { toks.push({ t: "rp" }); i++; continue; }
+      if (/[0-9.]/.test(c)) {
+        var m = /^(\d+(\.\d*)?|\.\d+)/.exec(s.slice(i));
+        if (!m) return null;
+        toks.push({ t: "num", v: parseFloat(m[0]) });
+        i += m[0].length;
+        continue;
+      }
+      if (/[A-Za-z]/.test(c)) {
+        var rm = /^[A-Za-z]+[0-9]*/.exec(s.slice(i));
+        var ref = rm[0];
+        if (!/^[A-J](10|[1-9])$/i.test(ref)) return null; // non-cell reference -> ERR
+        toks.push({ t: "ref", v: ref.toUpperCase() });
+        i += ref.length;
+        continue;
+      }
+      return null;
+    }
+    return toks;
+  }
+
+  // Evaluates token list to a number; resolve(ref) returns a number or throws.
+  function evalTokens(toks, resolve) {
+    var p = 0;
+    function peek() { return toks[p]; }
+    function expr() {
+      var v = term();
+      while (peek() && peek().t === "op" && (peek().v === "+" || peek().v === "-")) {
+        var op = toks[p++].v, r = term();
+        v = (op === "+") ? v + r : v - r;
+      }
+      return v;
+    }
+    function term() {
+      var v = factor();
+      while (peek() && peek().t === "op" && (peek().v === "*" || peek().v === "/")) {
+        var op = toks[p++].v, r = factor();
+        v = (op === "*") ? v * r : v / r;
+      }
+      return v;
+    }
+    function factor() {
+      var tk = peek();
+      if (!tk) throw 0;
+      if (tk.t === "op" && (tk.v === "-" || tk.v === "+")) { p++; var v = factor(); return tk.v === "-" ? -v : v; }
+      if (tk.t === "num") { p++; return tk.v; }
+      if (tk.t === "ref") { p++; return resolve(tk.v); }
+      if (tk.t === "lp") {
+        p++;
+        var v2 = expr();
+        if (!peek() || peek().t !== "rp") throw 0;
+        p++;
+        return v2;
+      }
+      throw 0;
+    }
+    var result = expr();
+    if (p !== toks.length) throw 0;
+    return result;
+  }
+
+  function fmt(v) {
+    if (typeof v !== "number" || !isFinite(v)) return "#ERR";
+    if (Number.isInteger(v)) return String(v);
+    var r = parseFloat(v.toPrecision(12));
+    return String(r);
+  }
+
+  /* ---------------- model computation ---------------- */
+
+  function getNum(id, memo, cycleSet) {
+    if (memo.has(id)) return memo.get(id);
+    if (cycleSet && cycleSet.has(id)) { memo.set(id, null); return null; }
+    var r = raws[id] || "";
+    var v;
+    if (r.charAt(0) === "=") {
+      var toks = tokenize(r.slice(1));
+      if (!toks) { v = null; }
+      else {
+        try {
+          v = evalTokens(toks, function (ref) {
+            var n = getNum(ref, memo, cycleSet);
+            if (n === null) throw 0;
+            return n;
+          });
+          if (!isFinite(v)) v = null;
+        } catch (e) { v = null; }
+      }
+    } else {
+      var t = r.trim();
+      if (t === "") v = 0;
+      else if (/^[+-]?(\d+(\.\d*)?|\.\d+)$/.test(t)) v = Number(t);
+      else v = null; // non-numeric text: unusable inside formulas
+    }
+    memo.set(id, v);
+    return v;
+  }
+
+  function recompute() {
+    // 1. dependencies
+    var deps = {};
+    ids.forEach(function (id) {
+      var r = raws[id] || "";
+      if (r.charAt(0) === "=") {
+        var toks = tokenize(r.slice(1));
+        deps[id] = toks ? toks.filter(function (t) { return t.t === "ref"; })
+                              .map(function (t) { return t.v; }) : [];
+      } else {
+        deps[id] = [];
+      }
+    });
+
+    // 2. find cycle members (DFS with visiting stack)
+    var state = {}, stack = [], cycleSet = {};
+    function dfs(u) {
+      state[u] = 1;
+      stack.push(u);
+      (deps[u] || []).forEach(function (v) {
+        if (state[v] === 1) {
+          var idx = stack.indexOf(v);
+          for (var i = idx; i < stack.length; i++) cycleSet[stack[i]] = true;
+        } else if (!state[v]) {
+          dfs(v);
+        }
+      });
+      stack.pop();
+      state[u] = 2;
+    }
+    ids.forEach(function (id) { if (!state[id]) dfs(id); });
+
+    // 3. propagate #CYCLE to all transitive dependents of cycle members
+    var rdeps = {};
+    ids.forEach(function (id) {
+      (deps[id] || []).forEach(function (d) {
+        (rdeps[d] = rdeps[d] || []).push(id);
+      });
+    });
+    var queue = Object.keys(cycleSet);
+    while (queue.length) {
+      var u = queue.pop();
+      (rdeps[u] || []).forEach(function (w) {
+        if (!cycleSet[w]) { cycleSet[w] = true; queue.push(w); }
+      });
+    }
+
+    // 4. compute displays
+    var memo = new Map();
+    display = {};
+    ids.forEach(function (id) {
+      var r = raws[id] || "";
+      if (cycleSet[id]) {
+        display[id] = "#CYCLE";
+      } else if (r.charAt(0) === "=") {
+        var v = getNum(id, memo, cycleSet);
+        display[id] = (v === null) ? "#ERR" : fmt(v);
+      } else {
+        display[id] = r;
+      }
+    });
+  }
+
+  /* ---------------- rendering / DOM ---------------- */
+
+  var grid = document.getElementById("grid");
+
+  function makeHeader(text, cls) {
+    var d = document.createElement("div");
+    d.className = "hcell" + (cls ? " " + cls : "");
+    d.textContent = text;
+    return d;
+  }
+
+  grid.appendChild(makeHeader("", ""));
+  COLS.forEach(function (c) { grid.appendChild(makeHeader(c)); });
+
+  ROWS.forEach(function (r) {
+    grid.appendChild(makeHeader(String(r), "rowh"));
+    COLS.forEach(function (c) {
+      var id = c + r;
+      var wrap = document.createElement("div");
+      wrap.className = "cellwrap";
+      var inp = document.createElement("input");
+      inp.type = "text";
+      inp.id = "cell-" + id;
+      inp.autocomplete = "off";
+      inp.spellcheck = false;
+      inp.addEventListener("focus", function () {
+        inp.value = raws[id] || "";
+      });
+      inp.addEventListener("keydown", function (e) {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          commit(id);
+          var row = parseInt(id.slice(1), 10);
+          if (row < 10) {
+            var next = inputs[id.charAt(0) + (row + 1)];
+            if (next) next.focus();
+          } else {
+            inp.blur();
+          }
+        }
+      });
+      inp.addEventListener("blur", function () { commit(id); });
+      wrap.appendChild(inp);
+      grid.appendChild(wrap);
+      inputs[id] = inp;
+    });
+  });
+
+  function commit(id) {
+    var val = inputs[id].value;
+    if ((raws[id] || "") !== val) {
+      raws[id] = val;
+      recompute();
+    }
+    renderAll();
+  }
+
+  function renderAll() {
+    var active = document.activeElement;
+    ids.forEach(function (id) {
+      var el = inputs[id];
+      if (el === active) el.value = raws[id] || "";
+      else el.value = display[id] || "";
+    });
+  }
+
+  /* ---------------- export ---------------- */
+
+  document.getElementById("export").addEventListener("click", function () {
+    var lines = [];
+    ROWS.forEach(function (r) {
+      var row = COLS.map(function (c) { return display[c + r] || ""; });
+      lines.push(row.join(","));
+    });
+    document.getElementById("csv").value = lines.join("\n");
+  });
+
+  /* ---------------- scripting API ---------------- */
+
+  window.sheet = {
+    set: function (id, text) {
+      raws[id] = String(text);
+      recompute();
+      renderAll();
+    },
+    get: function (id) {
+      return display[id] !== undefined ? display[id] : "";
+    },
+    raw: function (id) {
+      return raws[id] !== undefined ? raws[id] : "";
+    }
+  };
+
+  // initial paint
+  recompute();
+  renderAll();
+})();
+</script>
+</body>
+</html>

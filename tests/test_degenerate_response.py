@@ -65,3 +65,11 @@ def test_local_empty_still_attributes_to_known_limit():
     c = assess.classify(result, tdef, assess.load_cfg())
     assert c["category"] == "context-overflow"
     assert c["attribution"] == "known-limit"
+
+def test_a_provider_error_finish_is_retried_not_graded():
+    res = ChatResult(text="partial thinking", total_ms=100.0, tokens_out=24393,
+                     stop_reason="error", tool_calls=[])
+    with pytest.raises(AdapterError) as ei:
+        _reject_degenerate(res, local=False)
+    assert ei.value.retryable is True and ei.value.kind == "api"
+    assert "finish_reason=error" in str(ei.value)

@@ -41,13 +41,15 @@ class ChatResult:
 class AdapterError(Exception):
     def __init__(self, message: str, kind: str = "api", retryable: bool = True,
                  reset_at: float | None = None, reset_hint: str = "",
-                 retry_after: float | None = None):
+                 retry_after: float | None = None,
+                 stream: dict | None = None):
         super().__init__(message)
         self.kind = kind
         self.retryable = retryable
         self.reset_at = reset_at
         self.reset_hint = reset_hint
         self.retry_after = retry_after
+        self.stream = stream
 
 
 _USAGE_LIMIT_PHRASES = (
@@ -218,6 +220,8 @@ class OpenAICompatAdapter(BaseAdapter):
             **self.model.sampling_payload(self.task_category),
             **self.model.extra,
         }
+        _require_sampling_delivery(payload, self.model)
+        _lmstudio_param_names(payload, self.model)
         if self.model.thinking_off:
             payload["reasoning"] = {"enabled": False}
         if tools:
@@ -309,6 +313,7 @@ class OpenAICompatAdapter(BaseAdapter):
         stop_reason = None
         cost_usd = served_by = None
         guard = _LoopGuard()
+        progress = _StreamProgress(t0)
         try:
             with httpx.stream("POST", self._url(), headers=self._headers(), json=payload,
                               timeout=httpx.Timeout(timeout_s, connect=15)) as resp:
@@ -319,13 +324,8 @@ class OpenAICompatAdapter(BaseAdapter):
                     if (now_ms() - t0) / 1000 > timeout_s:
                         vis = len("".join(text_parts))
                         if reasoning_chars or vis:
-                            raise AdapterError(
-                                f"still generating at the {timeout_s}s "
-                                f"deadline — {reasoning_chars:,} chars of reasoning "
-                                f"and {vis:,} of answer; the model was working "
-                                f"and did not finish inside the budget every "
-                                f"other model was given",
-                                kind="think_timeout", retryable=False)
+                            raise progress.deadline_error(
+                                timeout_s, reasoning_chars, vis)
                         raise AdapterError(
                             f"exceeded the {timeout_s}s budget — nothing "
                             f"arrived at all (no answer, no reasoning)",
@@ -366,6 +366,7 @@ class OpenAICompatAdapter(BaseAdapter):
                         reasoning = delta.get("reasoning_content") or delta.get("reasoning")
                         if reasoning:
                             reasoning_chars += len(reasoning)
+                        progress.feed(len(piece or "") + len(reasoning or ""))
                         if (piece or reasoning) and ttft is None:
                             ttft = now_ms() - t0
                         if piece:
@@ -374,7 +375,8 @@ class OpenAICompatAdapter(BaseAdapter):
                             raise AdapterError(
                                 "repetition loop — the model is repeating one "
                                 "short cycle without terminating (going nowhere); "
-                                "aborted before the token ceiling",
+                                "aborted before the token ceiling"
+                                + guard.evidence,
                                 kind="repetition_loop", retryable=False)
                         if choice.get("finish_reason"):
                             stop_reason = choice["finish_reason"]
@@ -403,6 +405,76 @@ class OpenAICompatAdapter(BaseAdapter):
         return result
 
 
+class _StreamProgress:
+    """When token-bearing chunks arrived. A deadline alone cannot tell a model
+    still generating from a stream that stopped delivering: an open connection
+    keeps sending keep-alive lines either way."""
+    STALL_S = 60.0
+
+    def __init__(self, t0: float):
+        self.t0 = t0
+        self.first: float | None = None
+        self.last: float | None = None
+        self.max_gap = 0.0
+        self.per_min: list[int] = []
+
+    def feed(self, n_chars: int) -> None:
+        if not n_chars:
+            return
+        now = now_ms()
+        if self.last is None:
+            self.first = now
+        else:
+            self.max_gap = max(self.max_gap, now - self.last)
+        self.last = now
+        m = int((now - self.t0) // 60000)
+        while len(self.per_min) <= m:
+            self.per_min.append(0)
+        self.per_min[m] += n_chars
+
+    def record(self) -> dict:
+        now = now_ms()
+        minutes = int((now - self.t0) // 60000) + 1
+        per_min = self.per_min + [0] * max(0, minutes - len(self.per_min))
+        silent = None if self.last is None else (now - self.last) / 1000
+        gap = max(self.max_gap / 1000, silent or 0.0)
+        return {
+            "first_token_s": None if self.first is None
+            else round((self.first - self.t0) / 1000, 1),
+            "last_token_s": None if self.last is None
+            else round((self.last - self.t0) / 1000, 1),
+            "silent_tail_s": None if silent is None else round(silent, 1),
+            "max_gap_s": round(gap, 1),
+            "chars_per_min": per_min,
+            "stalled": silent is not None and silent >= self.STALL_S,
+        }
+
+    def deadline_error(self, timeout_s: int, think_chars: int,
+                       answer_chars: int) -> "AdapterError":
+        rec = self.record()
+        sizes = (f"{think_chars:,} chars of reasoning and {answer_chars:,} "
+                 f"of answer")
+        if rec["stalled"]:
+            msg = (f"stream stalled — open at the {timeout_s}s deadline but no "
+                   f"tokens for the last {rec['silent_tail_s']:.0f}s (last "
+                   f"token at {rec['last_token_s']:.0f}s); {sizes}. The "
+                   f"provider stopped delivering; this is not a model still "
+                   f"generating")
+        else:
+            full = rec["chars_per_min"][:-1] or rec["chars_per_min"]
+            peak = max(full) if full else 0
+            recent = full[-max(1, min(5, len(full) // 3)):]
+            pace = sum(recent) / len(recent) if recent else 0
+            slow = (f"; throughput fell to {pace / peak:.0%} of its peak minute"
+                    if peak and pace < peak * 0.25 else "")
+            msg = (f"still generating at the {timeout_s}s deadline — {sizes}; "
+                   f"tokens were still arriving (longest gap "
+                   f"{rec['max_gap_s']:.0f}s{slow}), so the model did not "
+                   f"finish inside the budget every other model was given")
+        return AdapterError(msg, kind="think_timeout", retryable=False,
+                            stream=rec)
+
+
 class _LoopGuard:
     WINDOW = 4096
     CHECK_EVERY = 512
@@ -413,6 +485,7 @@ class _LoopGuard:
     def __init__(self) -> None:
         self._buf = ""
         self._since = 0
+        self.evidence = ""
 
     def feed(self, piece: str) -> bool:
         if not piece:
@@ -422,10 +495,14 @@ class _LoopGuard:
         if self._since < self.CHECK_EVERY:
             return False
         self._since = 0
-        return self._looping(self._buf)
+        hit = self._looping(self._buf)
+        if hit:
+            cycle, reps = hit
+            self.evidence = f"; cycle {cycle[:80]!r} x{reps}"
+        return bool(hit)
 
     @classmethod
-    def _looping(cls, tail: str) -> bool:
+    def _looping(cls, tail: str) -> tuple[str, int] | None:
         n = len(tail)
         for p in range(1, cls.MAX_PERIOD + 1):
             if n < p * cls.MIN_REPS:
@@ -436,11 +513,32 @@ class _LoopGuard:
                 reps += 1
                 i -= p
             if reps >= cls.MIN_REPS and p * reps >= cls.MIN_SPAN:
-                return True
-        return False
+                return cycle, reps
+        return None
+
+
+def _lmstudio_param_names(payload: dict, model) -> None:
+    if getattr(model, "local", False) and "repetition_penalty" in payload:
+        payload["repeat_penalty"] = payload.pop("repetition_penalty")
+
+
+def _require_sampling_delivery(payload: dict, model) -> None:
+    from .catalog import is_openrouter
+    if not is_openrouter(model):
+        return
+    if not any(k in payload for k in ("temperature", *model.SAMPLING_KEYS)):
+        return
+    prov = dict(payload.get("provider") or {})
+    prov.setdefault("require_parameters", True)
+    payload["provider"] = prov
 
 
 def _reject_degenerate(res: "ChatResult", local: bool) -> None:
+    if res.stop_reason == "error":
+        raise AdapterError(
+            f"provider ended the response with finish_reason=error after "
+            f"{res.tokens_out or 0:,} tokens - an upstream failure, not the "
+            f"model's answer", kind="api", retryable=True)
     if res.text or res.tool_calls or res.tokens_out is not None \
             or res.stop_reason is not None:
         return
@@ -564,6 +662,7 @@ class AnthropicAdapter(BaseAdapter):
         stop_reason = None
         think_chars = 0
         guard = _LoopGuard()
+        progress = _StreamProgress(t0)
         try:
             with httpx.stream("POST", self._url(), headers=self._headers(), json=payload,
                               timeout=httpx.Timeout(timeout_s, connect=15)) as resp:
@@ -574,13 +673,8 @@ class AnthropicAdapter(BaseAdapter):
                     if (now_ms() - t0) / 1000 > timeout_s:
                         vis = len("".join(text_parts))
                         if think_chars or vis:
-                            raise AdapterError(
-                                f"still generating at the {timeout_s}s "
-                                f"deadline — {think_chars:,} chars of reasoning "
-                                f"and {vis:,} of answer; the model was working "
-                                f"and did not finish inside the budget every "
-                                f"other model was given",
-                                kind="think_timeout", retryable=False)
+                            raise progress.deadline_error(
+                                timeout_s, think_chars, vis)
                         raise AdapterError(
                             f"exceeded the {timeout_s}s budget — nothing "
                             f"arrived at all (no answer, no reasoning)",
@@ -609,6 +703,7 @@ class AnthropicAdapter(BaseAdapter):
                         thinking = d.get("thinking")
                         if thinking:
                             think_chars += len(thinking)
+                        progress.feed(len(piece or "") + len(thinking or ""))
                         if piece:
                             if ttft is None:
                                 ttft = now_ms() - t0
@@ -617,7 +712,8 @@ class AnthropicAdapter(BaseAdapter):
                             raise AdapterError(
                                 "repetition loop — the model is repeating one "
                                 "short cycle without terminating (going nowhere); "
-                                "aborted before the token ceiling",
+                                "aborted before the token ceiling"
+                                + guard.evidence,
                                 kind="repetition_loop", retryable=False)
                     elif etype == "message_delta":
                         usage = data.get("usage") or {}
@@ -669,6 +765,7 @@ class ClaudeCLIAdapter(BaseAdapter):
             raise AdapterError("claude CLI not found on PATH", kind="connect", retryable=False)
         prompt = "\n\n".join(m["content"] for m in messages if m["role"] == "user")
         cmd = [exe, "-p", "--output-format", "json", "--max-turns", "1",
+               "--strict-mcp-config",
                "--model", self.model.model, "--tools", "",
                "--disallowedTools", ",".join(self.DISALLOWED)]
         if self.model.effort:
@@ -691,7 +788,7 @@ class ClaudeCLIAdapter(BaseAdapter):
         if not exe:
             raise AdapterError("claude CLI not found on PATH", kind="connect",
                                retryable=False)
-        cmd = [exe, "-p", "--output-format", "json",
+        cmd = [exe, "-p", "--output-format", "json", "--strict-mcp-config",
                "--model", self.model.model,
                "--max-turns", str(max_turns),
                "--permission-mode", "acceptEdits",
@@ -1096,19 +1193,15 @@ def _stream_claude_cli(cmd: list[str], prompt: str, cwd: str,
     tools_used: list[str] = []
     think_chars = 0
     text_chars = 0
+    progress = _StreamProgress(t0)
 
     try:
         while True:
             elapsed = (now_ms() - t0) / 1000
             if elapsed > timeout_s:
                 if think_chars or text_chars:
-                    raise AdapterError(
-                        f"still generating at the {timeout_s}s deadline — "
-                        f"{think_chars:,} chars of reasoning and "
-                        f"{text_chars:,} of answer; the model was working and "
-                        f"did not finish inside the budget every other model "
-                        f"was given",
-                        kind="think_timeout", retryable=False)
+                    raise progress.deadline_error(
+                        timeout_s, think_chars, text_chars)
                 raise AdapterError(
                     f"claude CLI exceeded the {timeout_s}s budget — nothing "
                     f"arrived at all (no answer, no reasoning)",
@@ -1143,8 +1236,10 @@ def _stream_claude_cli(cmd: list[str], prompt: str, cwd: str,
                         tools_used.append(str(b.get("name") or "?"))
                     elif btype == "thinking":
                         think_chars += len(b.get("thinking") or "")
+                        progress.feed(len(b.get("thinking") or ""))
                     elif btype == "text":
                         text_chars += len(b.get("text") or "")
+                        progress.feed(len(b.get("text") or ""))
             elif kind == "result":
                 final = ev
     finally:

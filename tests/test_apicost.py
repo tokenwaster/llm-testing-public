@@ -14,6 +14,7 @@ OPERATOR_ONLY = pytest.mark.skipif(
 def _m(name, provider, key=None, base=None, compare_key="k", **kw):
     if provider == "claude-cli":
         kw.setdefault("temperature", None)
+    kw.setdefault("max_tokens", 65536)
     return Model(name=name, provider=provider, model="claude-opus-5",
                  base_url=base or "https://api.anthropic.com",
                  key_env=key or "", compare_key=compare_key, **kw)

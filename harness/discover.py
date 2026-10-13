@@ -19,25 +19,21 @@ key_env: {key_env}
 local: true
 stream: true
 supports_tools: true
-max_tokens: 32768
+max_tokens: {max_tokens}
 temperature: 0.2
 pricing: {{ input_per_mtok: 0, output_per_mtok: 0 }}
 enabled: true
 """
 
 CLAUDE_TEMPLATE = """\
-# Auto-registered by `harness add claude` — runs on your subscription, no API key.
-# Isolation: fresh `claude -p` subprocess per request, empty sandbox cwd, file/
-# shell/web tools disallowed. The model cannot see tasks/, checkers, or history.
 name: claude-cli-{alias}
 provider: claude-cli
 model: {model_id}
 local: false
 stream: false
 supports_tools: false
-max_tokens: 16384
-temperature: 0.2
-# API-equivalent pricing (actual billing is your subscription):
+max_tokens: {max_tokens}
+temperature: null
 pricing: {{ input_per_mtok: {in_price}, output_per_mtok: {out_price} }}
 enabled: {enabled}
 """
@@ -81,7 +77,8 @@ def add_lmstudio(base_url: str = LMSTUDIO_DEFAULT_URL, progress=print) -> list[P
             continue
         path.write_text(LMSTUDIO_TEMPLATE.format(
             name=name, base_url=base_url, model_id=model_id,
-            key_env=LMSTUDIO_KEY_ENV if key else "null"), encoding="utf-8")
+            key_env=LMSTUDIO_KEY_ENV if key else "null",
+            max_tokens=config.LOCAL_MAX_TOKENS), encoding="utf-8")
         progress(f"  + {name}  ({model_id})")
         created.append(path)
     if not created:
@@ -220,6 +217,7 @@ def add_claude(alias: str = "sonnet", progress=print,
         return None
     path.write_text(CLAUDE_TEMPLATE.format(
         alias=label, model_id=concrete, enabled=str(enabled).lower(),
-        in_price=in_price, out_price=out_price), encoding="utf-8")
+        in_price=in_price, out_price=out_price,
+        max_tokens=config.CLOUD_MAX_TOKENS), encoding="utf-8")
     progress(f"  + {name}  ({concrete})  [pinned]")
     return path

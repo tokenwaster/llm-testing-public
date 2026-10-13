@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mini Spreadsheet</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 24px;
+    background: #f3f6fb;
+    color: #17243b;
+    font: 14px system-ui, sans-serif;
+  }
+  main {
+    min-width: 600px;
+    min-height: 400px;
+    max-width: 1200px;
+    margin: auto;
+    padding: 24px;
+    background: white;
+    border: 1px solid #dbe3ef;
+    border-radius: 12px;
+    box-shadow: 0 8px 30px #18314b0d;
+  }
+  h1 { margin: 0 0 8px; font-size: 24px; }
+  p { margin: 0 0 20px; color: #566780; }
+  .grid {
+    display: grid;
+    grid-template-columns: 42px repeat(10, minmax(48px, 1fr));
+    gap: 1px;
+    padding: 1px;
+    background: #cbd6e5;
+    border-radius: 5px;
+    overflow: hidden;
+  }
+  .header {
+    height: 36px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #eaf0f8;
+    font-weight: 600;
+    color: #435674;
+  }
+  .cell {
+    width: 100%;
+    min-width: 0;
+    height: 36px;
+    border: 0;
+    border-radius: 0;
+    padding: 6px 8px;
+    background: white;
+    color: #17243b;
+    text-align: right;
+    font: 14px ui-monospace, monospace;
+  }
+  .cell:focus {
+    outline: 2px solid #3779ed;
+    outline-offset: -2px;
+    background: #f0f6ff;
+    text-align: left;
+  }
+  .cell.error { color: #b42335; }
+  .toolbar { margin: 20px 0 10px; }
+  button {
+    border: 0;
+    border-radius: 6px;
+    padding: 10px 16px;
+    background: #2867d8;
+    color: white;
+    font: inherit;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  button:hover { background: #1c50ae; }
+  button:focus-visible { outline: 3px solid #9dbfff; outline-offset: 3px; }
+  label { display: block; margin-bottom: 6px; font-weight: 600; }
+  textarea {
+    display: block;
+    width: 100%;
+    min-height: 140px;
+    padding: 10px;
+    border: 1px solid #cbd6e5;
+    border-radius: 6px;
+    font: 13px ui-monospace, monospace;
+    white-space: pre;
+    resize: vertical;
+  }
+</style>
+</head>
+<body>
+<main>
+  <h1>Mini Spreadsheet</h1>
+  <p>Click a cell to edit. Use formulas such as =A1*2+B2. Press Enter to commit.</p>
+  <div id="grid" class="grid" aria-label="Spreadsheet"></div>
+  <div class="toolbar">
+    <button id="export" type="button">Export CSV</button>
+  </div>
+  <label for="csv">Computed values CSV</label>
+  <textarea id="csv" spellcheck="false" aria-label="Exported CSV"></textarea>
+</main>
+<script>
+(() => {
+  "use strict";
+
+  const columns = "ABCDEFGHIJ";
+  const ids = [];
+  const raw = Object.create(null);
+  const inputs = Object.create(null);
+  let values = Object.create(null);
+  let editing = null;
+
+  const grid = document.getElementById("grid");
+
+  function header(text) {
+    const element = document.createElement("div");
+    element.className = "header";
+    element.textContent = text;
+    grid.appendChild(element);
+  }
+
+  header("");
+  for (const column of columns) header(column);
+
+  for (let row = 1; row <= 10; row++) {
+    header(String(row));
+    for (const column of columns) {
+      const id = column + row;
+      ids.push(id);
+      raw[id] = "";
+      const input = document.createElement("input");
+      input.id = "cell-" + id;
+      input.className = "cell";
+      input.type = "text";
+      input.autocomplete = "off";
+      input.spellcheck = false;
+      input.setAttribute("aria-label", id);
+      inputs[id] = input;
+      grid.appendChild(input);
+
+      input.addEventListener("focus", () => {
+        editing = id;
+        input.value = raw[id];
+      });
+
+      input.addEventListener("input", () => {
+        raw[id] = input.value;
+        recalculate();
+      });
+
+      input.addEventListener("blur", () => {
+        raw[id] = input.value;
+        if (editing === id) editing = null;
+        recalculate();
+      });
+
+      input.addEventListener("keydown", event => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          input.blur();
+        }
+      });
+    }
+  }
+
+  function validId(id) {
+    return /^[A-J](?:[1-9]|10)$/.test(id);
+  }
+
+  function parse(source) {
+    let position = 0;
+
+    function whitespace() {
+      while (/\s/.test(source[position] || "") && position < source.length) {
+        position++;
+      }
+    }
+
+    function consume(character) {
+      whitespace();
+      if (source[position] === character) {
+        position++;
+        return true;
+      }
+      return false;
+    }
+
+    function primary() {
+      whitespace();
+      if (consume("(")) {
+        const node = expression();
+        if (!consume(")")) throw new Error("Missing parenthesis");
+        return node;
+      }
+
+      const remainder = source.slice(position);
+      const number = remainder.match(/^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/);
+      if (number) {
+        position += number[0].length;
+        const value = Number(number[0]);
+        if (!Number.isFinite(value)) throw new Error("Invalid number");
+        return { type: "number", value };
+      }
+
+      const reference = remainder.match(/^[A-Za-z]+[0-9]+/);
+      if (reference) {
+        position += reference[0].length;
+        const id = reference[0].toUpperCase();
+        if (!validId(id)) throw new Error("Invalid reference");
+        return { type: "reference", id };
+      }
+
+      throw new Error("Invalid syntax");
+    }
+
+    function unary() {
+      if (consume("+")) return { type: "unary", operator: "+", node: unary() };
+      if (consume("-")) return { type: "unary", operator: "-", node: unary() };
+      return primary();
+    }
+
+    function product() {
+      let node = unary();
+      while (true) {
+        let operator;
+        if (consume("*")) operator = "*";
+        else if (consume("/")) operator = "/";
+        else break;
+        node = { type: "binary", operator, left: node, right: unary() };
+      }
+      return node;
+    }
+
+    function expression() {
+      let node = product();
+      while (true) {
+        let operator;
+        if (consume("+")) operator = "+";
+        else if (consume("-")) operator = "-";
+        else break;
+        node = { type: "binary", operator, left: node, right: product() };
+      }
+      return node;
+    }
+
+    const tree = expression();
+    whitespace();
+    if (position !== source.length) throw new Error("Unexpected token");
+    return tree;
+  }
+
+  function recalculate() {
+    const trees = Object.create(null);
+    const state = Object.create(null);
+    const results = Object.create(null);
+    const stack = [];
+    const cycles = new Set();
+
+    for (const id of ids) {
+      if (raw[id].startsWith("=")) {
+        try {
+          trees[id] = parse(raw[id].slice(1));
+        } catch (_) {
+          trees[id] = null;
+        }
+      }
+    }
+
+    function error(code) {
+      return { error: code };
+    }
+
+    function numeric(result) {
+      if (result.error) return result;
+      if (typeof result.value === "number") return result;
+      const text = result.value.trim();
+      if (text === "") return { value: 0 };
+      const number = Number(text);
+      return Number.isFinite(number) ? { value: number } : error("#ERR");
+    }
+
+    function evaluateNode(node) {
+      if (node.type === "number") return { value: node.value };
+      if (node.type === "reference") return numeric(evaluateCell(node.id));
+
+      if (node.type === "unary") {
+        const result = evaluateNode(node.node);
+        if (result.error) return result;
+        return { value: node.operator === "-" ? -result.value : result.value };
+      }
+
+      // Evaluate both branches so cycles are discovered in either operand.
+      const left = evaluateNode(node.left);
+      const right = evaluateNode(node.right);
+      if (left.error === "#CYCLE" || right.error === "#CYCLE") return error("#CYCLE");
+      if (left.error || right.error) return error("#ERR");
+
+      let value;
+      switch (node.operator) {
+        case "+": value = left.value + right.value; break;
+        case "-": value = left.value - right.value; break;
+        case "*": value = left.value * right.value; break;
+        case "/": value = left.value / right.value; break;
+      }
+      return Number.isFinite(value) ? { value } : error("#ERR");
+    }
+
+    function evaluateCell(id) {
+      if (state[id] === 2) return results[id];
+
+      if (state[id] === 1) {
+        const start = stack.indexOf(id);
+        for (let index = start; index < stack.length; index++) {
+          cycles.add(stack[index]);
+        }
+        return error("#CYCLE");
+      }
+
+      state[id] = 1;
+      stack.push(id);
+
+      let result;
+      if (raw[id].startsWith("=")) {
+        result = trees[id] ? evaluateNode(trees[id]) : error("#ERR");
+      } else {
+        result = { value: raw[id] };
+      }
+
+      stack.pop();
+      if (cycles.has(id)) result = error("#CYCLE");
+      state[id] = 2;
+      results[id] = result;
+      return result;
+    }
+
+    values = Object.create(null);
+    for (const id of ids) {
+      const result = evaluateCell(id);
+      values[id] = result.error || String(result.value);
+    }
+
+    for (const id of ids) {
+      if (editing !== id) inputs[id].value = values[id];
+      inputs[id].classList.toggle("error", Boolean(results[id].error));
+    }
+  }
+
+  function normalizeId(id) {
+    const normalized = String(id).toUpperCase();
+    if (!validId(normalized)) throw new Error("Unknown cell: " + id);
+    return normalized;
+  }
+
+  window.sheet = {
+    set(id, text) {
+      id = normalizeId(id);
+      raw[id] = String(text);
+      if (editing === id) inputs[id].value = raw[id];
+      recalculate();
+    },
+    get(id) {
+      return values[normalizeId(id)];
+    },
+    raw(id) {
+      return raw[normalizeId(id)];
+    }
+  };
+
+  function csvField(value) {
+    return /[",\r\n]/.test(value)
+      ? '"' + value.replace(/"/g, '""') + '"'
+      : value;
+  }
+
+  document.getElementById("export").addEventListener("click", () => {
+    recalculate();
+    const rows = [];
+    for (let row = 1; row <= 10; row++) {
+      rows.push(Array.from(columns, column => csvField(values[column + row])).join(","));
+    }
+    document.getElementById("csv").value = rows.join("\n");
+  });
+
+  recalculate();
+})();
+</script>
+</body>
+</html>

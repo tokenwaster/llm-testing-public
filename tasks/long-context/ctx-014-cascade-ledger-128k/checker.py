@@ -15,7 +15,8 @@ EXPECT = {
 
 
 def _last(label):
-    m = re.findall(rf"(?im)^\s*\**\s*{label}\s*\**\s*[:=]\s*(.+?)\s*$", TEXT)
+    m = (re.findall(rf"(?m)^\s*\**\s*{label}\s*\**\s*[:=]\s*(.+?)\s*$", TEXT)
+         or re.findall(rf"(?im)^\s*\**\s*{label}\s*\**\s*[:=]\s*(.+?)\s*$", TEXT))
     return m[-1].strip() if m else None
 
 

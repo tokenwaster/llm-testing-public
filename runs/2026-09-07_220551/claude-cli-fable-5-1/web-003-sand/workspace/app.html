@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Falling Sand</title>
+<style>
+:root{--bg:#0f1014;--panel:#171922;--fg:#e6e6ea;--muted:#8b8f9c;--accent:#f2c14e}
+*{box-sizing:border-box}
+html,body{margin:0;min-height:100%}
+body{background:var(--bg);color:var(--fg);font:14px/1.4 system-ui,"Segoe UI",Roboto,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;gap:14px;padding:16px;user-select:none;-webkit-user-select:none}
+h1{margin:0;font-size:16px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+.toolbar{display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
+button{background:var(--panel);color:var(--fg);border:1px solid #2a2d3a;border-radius:8px;padding:8px 14px;font:inherit;cursor:pointer;display:inline-flex;align-items:center;gap:8px;transition:transform .08s,border-color .15s,background .15s}
+button:hover{border-color:#3d4154;background:#1e2130}
+button:active{transform:scale(.96)}
+button.active{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent) inset;background:#22242f}
+.sw{width:14px;height:14px;border-radius:3px;display:inline-block}
+#sand{width:480px;height:480px;display:block;background:#0d0e13;border-radius:6px;box-shadow:0 0 0 1px #262938,0 12px 40px rgba(0,0,0,.6);cursor:crosshair;touch-action:none;image-rendering:pixelated}
+.row{display:flex;gap:16px;align-items:center;color:var(--muted);flex-wrap:wrap;justify-content:center}
+.row label{display:flex;align-items:center;gap:8px}
+input[type=range]{accent-color:var(--accent);width:110px}
+#stats{font-variant-numeric:tabular-nums;min-width:130px;text-align:right}
+kbd{font:11px ui-monospace,monospace;color:var(--muted);border:1px solid #2a2d3a;border-radius:4px;padding:0 4px}
+</style>
+</head>
+<body>
+<h1>Falling Sand</h1>
+<div class="toolbar">
+  <button id="mat-sand" class="active" data-m="1"><span class="sw" style="background:#debe6e"></span>Sand <kbd>1</kbd></button>
+  <button id="mat-water" data-m="2"><span class="sw" style="background:#3478eb"></span>Water <kbd>2</kbd></button>
+  <button id="mat-wall" data-m="3"><span class="sw" style="background:#6e707c"></span>Wall <kbd>3</kbd></button>
+  <button id="mat-acid" data-m="4"><span class="sw" style="background:#96ff50"></span>Acid <kbd>4</kbd></button>
+  <button id="mat-empty" data-m="0"><span class="sw" style="background:#0d0e13;border:1px solid #444"></span>Erase <kbd>5</kbd></button>
+</div>
+<canvas id="sand" width="480" height="480"></canvas>
+<div class="row">
+  <label>Brush <input id="brush" type="range" min="0" max="6" value="2"></label>
+  <label>Speed <input id="speed" type="range" min="0" max="4" value="2"></label>
+  <button id="pause">Pause</button>
+  <button id="clear">Clear</button>
+  <span id="stats"></span>
+</div>
+<script>
+(function(){
+'use strict';
+const W=120,H=120,S=4;
+const EMPTY=0,SAND=1,WATER=2,WALL=3,ACID=4;
+const NAMES=['empty','sand','water','wall','acid'];
+const LIQ=[false,false,true,false,true];
+const g=new Uint8Array(W*H);   // material
+const sh=new Uint8Array(W*H);  // per-particle shade (travels with particle)
+const dr=new Int8Array(W*H);   // liquid flow preference (travels with particle)
+const mv=new Uint8Array(W*H);  // moved-this-step flag
+// BFS scratch
+const q=new Int32Array(W*H), vis=new Int32Array(W*H), par=new Int32Array(W*H);
+let stamp=0;
+
+// deterministic PRNG (xorshift32)
+let seed=0x9e3779b9;
+function rnd(){seed^=seed<<13;seed^=seed>>>17;seed^=seed<<5;return (seed>>>0)/4294967296;}
+
+function move(a,b){
+  const m=g[a],s=sh[a],d=dr[a];
+  g[a]=g[b];sh[a]=sh[b];dr[a]=dr[b];
+  g[b]=m;sh[b]=s;dr[b]=d;
+  mv[a]=1;mv[b]=1;
+}
+
+// Sand at `from` wants to enter liquid cell `b`. Find nearest empty cell reachable
+// through connected liquid and shift the liquid one cell each along that path,
+// so displaced liquid escapes around the sand instead of riding up through it.
+function displace(from,b){
+  stamp++;
+  let head=0,tail=0;q[tail++]=b;vis[b]=stamp;par[b]=-1;
+  const d0=rnd()<0.5?-1:1;
+  const dirs=[d0,-d0,W,-W];
+  let found=-1;const limit=4000;
+  outer: while(head<tail&&head<limit){
+    const c=q[head++];const cx=c%W,cy=(c-cx)/W;
+    for(let k=0;k<4;k++){
+      const d=dirs[k];
+      if(d===-1&&cx===0)continue;
+      if(d===1&&cx===W-1)continue;
+      if(d===W&&cy===H-1)continue;
+      if(d===-W&&cy===0)continue;
+      const n=c+d;
+      if(n===from||vis[n]===stamp)continue;
+      const m=g[n];
+      if(m===EMPTY){par[n]=c;found=n;break outer;}
+      if(LIQ[m]&&!mv[n]){vis[n]=stamp;par[n]=c;q[tail++]=n;}
+    }
+  }
+  if(found<0)return false;
+  let n=found;
+  while(n!==b){const p=par[n];g[n]=g[p];sh[n]=sh[p];dr[n]=dr[p];mv[n]=1;n=p;}
+  g[b]=g[from];sh[b]=sh[from];dr[b]=dr[from];mv[b]=1;
+  g[from]=EMPTY;
+  return true;
+}
+
+function doSand(x,y,i){
+  if(y>=H-1)return;
+  const b=i+W;
+  if(g[b]===EMPTY){move(i,b);return;}
+  if(LIQ[g[b]]&&!mv[b]){if(!displace(i,b))move(i,b);return;}
+  const d=rnd()<0.5?-1:1;
+  for(let k=0;k<2;k++){
+    const dx=k===0?d:-d,nx=x+dx;
+    if(nx<0||nx>=W)continue;
+    const t=b+dx;
+    if(g[t]===EMPTY){move(i,t);return;}
+    if(LIQ[g[t]]&&!mv[t]&&displace(i,t))return;
+  }
+}
+
+function doLiquid(x,y,i){
+  if(y<H-1){
+    const b=i+W;
+    if(g[b]===EMPTY){move(i,b);return;}
+    const d=rnd()<0.5?-1:1;
+    for(let k=0;k<2;k++){
+      const dx=k===0?d:-d,nx=x+dx;
+      if(nx<0||nx>=W)continue;
+      if(g[b+dx]===EMPTY){move(i,b+dx);return;}
+    }
+  }
+  let dx=dr[i]||(rnd()<0.5?-1:1);
+  for(let k=0;k<2;k++){
+    const nx=x+dx;
+    if(nx>=0&&nx<W&&g[i+dx]===EMPTY){dr[i]=dx;move(i,i+dx);return;}
+    dx=-dx;
+  }
+  dr[i]=0;
+}
+
+function doAcid(x,y,i){
+  const d=rnd()<0.5?-1:1;
+  const c=[y<H-1?i+W:-1,x+d>=0&&x+d<W?i+d:-1,x-d>=0&&x-d<W?i-d:-1];
+  for(let k=0;k<3;k++){
+    const t=c[k];if(t<0)continue;
+    const m=g[t];
+    if(m===SAND||m===WALL){
+      g[t]=EMPTY;
+      if(rnd()<0.1)g[i]=EMPTY;
+      mv[i]=1;
+      return;
+    }
+  }
+  doLiquid(x,y,i);
+}
+
+function step(){
+  mv.fill(0);
+  for(let y=H-1;y>=0;y--){
+    const ltr=rnd()<0.5;
+    for(let k=0;k<W;k++){
+      const x=ltr?k:W-1-k,i=y*W+x;
+      if(mv[i])continue;
+      const m=g[i];
+      if(m===SAND)doSand(x,y,i);
+      else if(m===WATER)doLiquid(x,y,i);
+      else if(m===ACID)doAcid(x,y,i);
+    }
+  }
+}
+
+// ---------- API ----------
+function nameToId(m){
+  if(typeof m==='number')return m>=0&&m<=4?m|0:-1;
+  return NAMES.indexOf(String(m).toLowerCase());
+}
+function setCell(x,y,id){
+  x|=0;y|=0;
+  if(x<0||y<0||x>=W||y>=H)return;
+  const i=y*W+x;
+  g[i]=id;sh[i]=(Math.random()*256)|0;dr[i]=0;
+}
+function clearGrid(){g.fill(EMPTY);dr.fill(0);}
+
+let running=true;
+function setRunning(v){running=v;pauseBtn.textContent=running?'Pause':'Resume';pauseBtn.classList.toggle('active',!running);}
+function apiTouch(){if(running)setRunning(false);} // keep tick() deterministic for tests
+
+window.sim={
+  w:W,h:H,
+  tick(n){apiTouch();n=n===undefined?1:(n|0);for(let k=0;k<n;k++)step();render();},
+  get(x,y){x|=0;y|=0;if(x<0||y<0||x>=W||y>=H)return'wall';return NAMES[g[y*W+x]];},
+  set(x,y,m){apiTouch();const id=nameToId(m);if(id<0)return;setCell(x,y,id);render();},
+  clear(){apiTouch();clearGrid();render();},
+  pause(){setRunning(false);},
+  resume(){setRunning(true);},
+  get running(){return running;}
+};
+
+// ---------- rendering ----------
+const cv=document.getElementById('sand');
+const ctx=cv.getContext('2d');
+const off=document.createElement('canvas');off.width=W;off.height=H;
+const octx=off.getContext('2d');
+const img=octx.createImageData(W,H);
+const px=img.data;
+const BASE=[[13,14,19],[222,190,110],[52,120,235],[110,112,124],[150,255,80]];
+const VAR=[0,0.36,0.22,0.3,0.3];
+function render(){
+  for(let i=0,p=0;i<W*H;i++,p+=4){
+    const m=g[i],c=BASE[m];
+    const f=m===EMPTY?1:(1-VAR[m]/2)+VAR[m]*sh[i]/255;
+    px[p]=c[0]*f;px[p+1]=c[1]*f;px[p+2]=c[2]*f;px[p+3]=255;
+  }
+  octx.putImageData(img,0,0);
+  ctx.imageSmoothingEnabled=false;
+  ctx.drawImage(off,0,0,W*S,H*S);
+}
+
+// ---------- UI ----------
+let material=SAND;
+const matBtns=Array.from(document.querySelectorAll('[data-m]'));
+function selectMat(id){
+  material=id;
+  matBtns.forEach(b=>b.classList.toggle('active',+b.dataset.m===id));
+}
+matBtns.forEach(b=>b.addEventListener('click',()=>selectMat(+b.dataset.m)));
+const brush=document.getElementById('brush');
+const speed=document.getElementById('speed');
+const pauseBtn=document.getElementById('pause');
+const stats=document.getElementById('stats');
+pauseBtn.addEventListener('click',()=>setRunning(!running));
+document.getElementById('clear').addEventListener('click',()=>{clearGrid();render();setRunning(true);});
+document.addEventListener('keydown',e=>{
+  if(e.key>='1'&&e.key<='5')selectMat([SAND,WATER,WALL,ACID,EMPTY][+e.key-1]);
+  else if(e.key===' '){e.preventDefault();setRunning(!running);}
+  else if(e.key==='c'||e.key==='C'){clearGrid();render();}
+});
+
+function stampAt(cx,cy){
+  const r=+brush.value;
+  for(let dy=-r;dy<=r;dy++)for(let dx=-r;dx<=r;dx++){
+    if(dx*dx+dy*dy>r*r+r)continue;
+    const x=cx+dx,y=cy+dy;
+    if(x<0||y<0||x>=W||y>=H)continue;
+    const i=y*W+x;
+    if(material===EMPTY||material===WALL||g[i]!==WALL){
+      if(g[i]!==material){g[i]=material;sh[i]=(Math.random()*256)|0;dr[i]=0;}
+    }
+  }
+}
+function paintLine(x0,y0,x1,y1){
+  const dx=x1-x0,dy=y1-y0,n=Math.max(Math.abs(dx),Math.abs(dy),1);
+  for(let k=0;k<=n;k++)stampAt(Math.round(x0+dx*k/n),Math.round(y0+dy*k/n));
+}
+function toCell(cx,cy){
+  const r=cv.getBoundingClientRect();
+  return [Math.floor((cx-r.left)/r.width*W),Math.floor((cy-r.top)/r.height*H)];
+}
+let painting=false,last=null;
+function down(cx,cy){painting=true;last=toCell(cx,cy);stampAt(last[0],last[1]);if(!running)render();setRunning(true);}
+function moveTo(cx,cy){if(!painting)return;const c=toCell(cx,cy);paintLine(last[0],last[1],c[0],c[1]);last=c;if(!running)render();}
+function up(){painting=false;last=null;}
+cv.addEventListener('mousedown',e=>{if(e.button!==0)return;e.preventDefault();down(e.clientX,e.clientY);});
+window.addEventListener('mousemove',e=>moveTo(e.clientX,e.clientY));
+window.addEventListener('mouseup',up);
+cv.addEventListener('touchstart',e=>{e.preventDefault();const t=e.touches[0];down(t.clientX,t.clientY);},{passive:false});
+cv.addEventListener('touchmove',e=>{e.preventDefault();const t=e.touches[0];moveTo(t.clientX,t.clientY);},{passive:false});
+window.addEventListener('touchend',up);
+cv.addEventListener('contextmenu',e=>e.preventDefault());
+
+function frame(){
+  if(running){
+    if(painting&&last)stampAt(last[0],last[1]); // hold to pour
+    const n=+speed.value;
+    for(let k=0;k<n;k++)step();
+  }
+  render();
+  let cnt=0;for(let i=0;i<W*H;i++)if(g[i])cnt++;
+  stats.textContent=cnt+' particles'+(running?'':' · paused');
+  requestAnimationFrame(frame);
+}
+render();
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

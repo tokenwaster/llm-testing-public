@@ -175,7 +175,8 @@ def test_collision_conserves_momentum(page):
     s = _run(page, [{"x": 150, "y": 150, "vx": 240, "vy": 0},
                     {"x": 200, "y": 166, "vx": 0, "vy": 0}], 1 / 960, 200)
     assert s[1]["vx"] > 5, "no collision occurred"
-    assert abs((s[0]["vx"] + s[1]["vx"]) - 240) < 40
+    control = _run(page, [{"x": 150, "y": 150, "vx": 240, "vy": 0}], 1 / 960, 200)
+    assert abs((s[0]["vx"] + s[1]["vx"]) - control[0]["vx"]) < 40
 
 
 def test_collision_does_not_create_energy(page):
@@ -212,21 +213,28 @@ def test_deterministic(page):
 
 
 def _cue_viewport(page):
-    return _ev(page, """() => {
-        // put the cue ball at a known REST position first, so the only thing
-        // that can move it is the drag under test (not leftover velocity)
-        if (window.sim.rack) window.sim.rack();
-        else window.sim.reset([{x: window.sim.W*0.3, y: window.sim.H/2,
-                                vx:0, vy:0, cue:true}]);
-        window.sim.shoot && window.sim.shoot(0, 0);
-        const st = window.sim.state();
-        const c = st.find(b => b.cue) || st[0];
+    import io
+    from PIL import Image, ImageChops
+    _ev(page, "() => {sim.pause(); sim.reset([]); sim.step(0);}")
+    canvas = page.locator('canvas').first
+    empty = Image.open(io.BytesIO(canvas.screenshot())).convert('RGB')
+    info = _ev(page, """() => {
+        sim.reset([{x:sim.W*0.3,y:sim.H/2,vx:0,vy:0,cue:true}]); sim.step(0);
+        const c = sim.state().find(b => b.cue);
         const cv = document.querySelector('canvas');
         const r = cv.getBoundingClientRect();
         const sx = r.width / cv.width, sy = r.height / cv.height;
-        return { vx: r.left + c.x * sx, vy: r.top + c.y * sy,
+        return { left:r.left, top:r.top, width:r.width, height:r.height,
                  cx: c.x, cy: c.y, sx, sy };
     }""")
+    drawn = Image.open(io.BytesIO(canvas.screenshot())).convert('RGB')
+    difference = ImageChops.difference(empty, drawn).convert('L').point(lambda v: 255 if v > 12 else 0)
+    box = difference.getbbox()
+    assert box, 'placing the cue ball made no visible change to the table'
+    info['vx'] = info['left'] + (box[0] + box[2]) / 2 * info['width'] / drawn.width
+    info['vy'] = info['top'] + (box[1] + box[3]) / 2 * info['height'] / drawn.height
+    _ev(page, '() => sim.resume()')
+    return info
 
 
 def test_playable_can_shoot(page):

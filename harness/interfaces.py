@@ -49,8 +49,8 @@ key_env: {key_env}
 local: false
 stream: {stream}
 supports_tools: true
-max_tokens: 32768
-temperature: 0.2
+max_tokens: {max_tokens}
+{cap_source}temperature: 0.2
 pricing: {{ input_per_mtok: {in_price}, output_per_mtok: {out_price} }}
 pricing_asof: {asof}
 enabled: {enabled}
@@ -170,6 +170,20 @@ def endpoint_quants(model_id: str) -> dict[str, str]:
         return {}
 
 
+def endpoint_completion_cap(model_id: str) -> int | None:
+    try:
+        r = httpx.get(f"https://openrouter.ai/api/v1/models/{model_id}/endpoints",
+                      timeout=15)
+        if r.status_code != 200:
+            return None
+        caps = [e.get("max_completion_tokens")
+                for e in (r.json().get("data") or {}).get("endpoints", [])]
+        caps = [int(c) for c in caps if c]
+        return min(caps) if caps else None
+    except (httpx.HTTPError, ValueError, TypeError):
+        return None
+
+
 def add_api_model(iface: dict, model_id: str,
                   in_price: float = 0.0, out_price: float = 0.0,
                   progress=print, enabled: bool = True,
@@ -191,7 +205,16 @@ def add_api_model(iface: dict, model_id: str,
         except (RuntimeError, Exception):
             pass
     kind = iface.get("kind") or "openai"
+    max_tokens, cap_source = config.CLOUD_MAX_TOKENS, ""
+    if "openrouter.ai" in (iface.get("base_url") or ""):
+        cap = endpoint_completion_cap(model_id)
+        if cap and cap < max_tokens:
+            max_tokens = cap
+            cap_source = (f"max_tokens_cap_source: https://openrouter.ai/api/v1/"
+                          f"models/{model_id}/endpoints\n")
+            progress(f"    completion cap {cap:,} (lowest provider endpoint)")
     path.write_text(API_MODEL_TEMPLATE.format(
+        max_tokens=max_tokens, cap_source=cap_source,
         interface=iface.get("name", "?"), name=name,
         provider="anthropic" if kind == "anthropic" else "openai",
         base_url=iface.get("base_url", ""), model_id=model_id,

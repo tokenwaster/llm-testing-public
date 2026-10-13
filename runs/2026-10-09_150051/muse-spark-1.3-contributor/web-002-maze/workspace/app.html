@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Maze Discovery Bots</title>
+<style>
+  body { font-family: Arial, Helvetica, sans-serif; background:#f2f2f2; margin:0; padding:16px; color:#222; }
+  h1 { font-size:20px; margin:0 0 10px 0; }
+  #hud { display:flex; align-items:center; gap:16px; margin-bottom:10px; flex-wrap:wrap; }
+  #hud .pill { background:#fff; border:1px solid #ccc; border-radius:6px; padding:6px 10px; font-size:14px; }
+  #timer, #completed { font-weight:bold; font-variant-numeric:tabular-nums; }
+  #reset { padding:7px 14px; font-size:14px; cursor:pointer; border-radius:6px; border:1px solid #888; background:#fff; }
+  #reset:hover { background:#e8e8e8; }
+  #maze { position:relative; width:480px; height:480px; background:#fff; border:2px solid #333; }
+  #mc { display:block; width:480px; height:480px; }
+  #botlayer { position:absolute; left:0; top:0; width:480px; height:480px; pointer-events:none; }
+  .bot { position:absolute; width:12px; height:12px; border-radius:50%; border:1px solid rgba(0,0,0,0.6); box-sizing:border-box; transition:left 0.13s linear, top 0.13s linear; }
+  #hint { font-size:12px; color:#555; margin-top:8px; max-width:480px; }
+</style>
+</head>
+<body>
+<h1>Maze Discovery — 24 Exploring Bots</h1>
+<div id="hud">
+  <div class="pill">Time: <span id="timer">0</span></div>
+  <div class="pill">Completed: <span id="completed">0 / 24</span></div>
+  <button id="reset">Reset</button>
+</div>
+<div id="maze">
+  <canvas id="mc" width="480" height="480"></canvas>
+  <div id="botlayer"></div>
+</div>
+<div id="hint">Each bot explores with its own memory using depth-first search with backtracking. Dots glide smoothly through corridors.</div>
+<script>
+(function(){
+  var ROWS = 15, COLS = 15;
+  var CANVAS = 480;
+  var mazeWalls = null;
+  var spawn = {r:0,c:0};
+  var exit = {r:ROWS-1,c:COLS-1};
+  var bots = [];
+  var elapsed = 0;
+  var currentSeed = 0;
+
+  var canvas = document.getElementById('mc');
+  var ctx = canvas.getContext('2d');
+  var botlayer = document.getElementById('botlayer');
+  var timerEl = document.getElementById('timer');
+  var completedEl = document.getElementById('completed');
+  var resetBtn = document.getElementById('reset');
+
+  var DIRS = [{dr:-1,dc:0},{dr:0,dc:1},{dr:1,dc:0},{dr:0,dc:-1}];
+
+  function mulberry32(a){
+    return function(){
+      a |= 0; a = a + 0x6D2B79F5 | 0;
+      var t = Math.imul(a ^ a >>> 15, 1 | a);
+      t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+      return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
+  }
+  function shuffle(arr, rng){
+    for(var i=arr.length-1;i>0;i--){
+      var j = Math.floor(rng()*(i+1));
+      var tmp = arr[i]; arr[i]=arr[j]; arr[j]=tmp;
+    }
+    return arr;
+  }
+  function key(r,c){ return r+','+c; }
+
+  function allPerms(base){
+    var res=[];
+    function gen(path, used){
+      if(path.length===base.length){ res.push(path.slice()); return; }
+      for(var i=0;i<base.length;i++){
+        if(used[i]) continue;
+        used[i]=true; path.push(base[i]);
+        gen(path, used);
+        path.pop(); used[i]=false;
+      }
+    }
+    gen([], [false,false,false,false]);
+    return res;
+  }
+
+  function generateMaze(rows, cols, rng){
+    var w=[];
+    var vis=[];
+    for(var r=0;r<rows;r++){ w.push([]); vis.push([]); for(var c=0;c<cols;c++){ w[r].push({n:true,e:true,s:true,w:true}); vis[r].push(false); } }
+    function removeWall(r1,c1,r2,c2){
+      if(r2===r1-1 && c2===c1){ w[r1][c1].n=false; w[r2][c2].s=false; }
+      else if(r2===r1+1 && c2===c1){ w[r1][c1].s=false; w[r2][c2].n=false; }
+      else if(c2===c1+1 && r2===r1){ w[r1][c1].e=false; w[r2][c2].w=false; }
+      else if(c2===c1-1 && r2===r1){ w[r1][c1].w=false; w[r2][c2].e=false; }
+    }
+    var stack=[{r:0,c:0}];
+    vis[0][0]=true;
+    while(stack.length>0){
+      var cur=stack[stack.length-1];
+      var r0=cur.r, c0=cur.c;
+      var cands=[];
+      if(r0>0 && !vis[r0-1][c0]) cands.push({r:r0-1,c:c0});
+      if(c0+1<cols && !vis[r0][c0+1]) cands.push({r:r0,c:c0+1});
+      if(r0+1<rows && !vis[r0+1][c0]) cands.push({r:r0+1,c:c0});
+      if(c0>0 && !vis[r0][c0-1]) cands.push({r:r0,c:c0-1});
+      if(cands.length===0){ stack.pop(); }
+      else{
+        var idx=Math.floor(rng()*cands.length);
+        var nxt=cands[idx];
+        removeWall(r0,c0,nxt.r,nxt.c);
+        vis[nxt.r][nxt.c]=true;
+        stack.push(nxt);
+      }
+    }
+    return w;
+  }
+
+  function cellSize(){ return CANVAS / COLS; }
+
+  function drawMaze(){
+    var cs = cellSize();
+    ctx.fillStyle='#ffffff';
+    ctx.fillRect(0,0,CANVAS,CANVAS);
+    // highlight spawn and exit
+    ctx.fillStyle='#e6f4ff';
+    ctx.fillRect(spawn.c*cs+1, spawn.r*cs+1, cs-2, cs-2);
+    ctx.fillStyle='#d9f5d9';
+    ctx.fillRect(exit.c*cs+1, exit.r*cs+1, cs-2, cs-2);
+    ctx.fillStyle='#1a8a1a';
+    ctx.font = Math.floor(cs*0.5)+'px sans-serif';
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillText('E', exit.c*cs+cs/2, exit.r*cs+cs/2+1);
+    ctx.strokeStyle='#111';
+    ctx.lineWidth=3;
+    ctx.lineCap='square';
+    ctx.beginPath();
+    for(var r=0;r<ROWS;r++){
+      for(var c=0;c<COLS;c++){
+        var x=c*cs, y=r*cs;
+        var wl=mazeWalls[r][c];
+        if(wl.n){ ctx.moveTo(x,y); ctx.lineTo(x+cs,y); }
+        if(wl.w){ ctx.moveTo(x,y); ctx.lineTo(x,y+cs); }
+        if(r===ROWS-1 && wl.s){ ctx.moveTo(x,y+cs); ctx.lineTo(x+cs,y+cs); }
+        if(c===COLS-1 && wl.e){ ctx.moveTo(x+cs,y); ctx.lineTo(x+cs,y+cs); }
+      }
+    }
+    ctx.stroke();
+  }
+
+  function botColor(i){
+    return 'hsl(' + Math.floor(i*360/24) + ',85%,48%)';
+  }
+
+  function initBotDots(){
+    botlayer.innerHTML='';
+    for(var i=0;i<bots.length;i++){
+      var d=document.createElement('div');
+      d.className='bot';
+      d.style.background=bots[i].color;
+      d.title='bot '+i;
+      botlayer.appendChild(d);
+      bots[i].el=d;
+    }
+    positionDots(false);
+  }
+
+  function dotPos(r,c){
+    var cs=cellSize();
+    var cx=c*cs+cs/2, cy=r*cs+cs/2;
+    return {left: cx-6, top: cy-6};
+  }
+
+  function positionDots(animate){
+    for(var i=0;i<bots.length;i++){
+      var b=bots[i];
+      var p=dotPos(b.r,b.c);
+      if(!animate){ b.el.style.transition='none'; }
+      b.el.style.left=p.left+'px';
+      b.el.style.top=p.top+'px';
+      if(!animate){
+        // force reflow then restore transition
+        void b.el.offsetWidth;
+        b.el.style.transition='left 0.13s linear, top 0.13s linear';
+      }
+    }
+  }
+
+  function isAllFinished(){
+    for(var i=0;i<bots.length;i++) if(bots[i].finishTick===null) return false;
+    return true;
+  }
+
+  function finishedCount(){
+    var n=0;
+    for(var i=0;i<bots.length;i++) if(bots[i].finishTick!==null) n++;
+    return n;
+  }
+
+  function syncUI(){
+    timerEl.textContent = String(elapsed);
+    completedEl.textContent = String(finishedCount()) + ' / 24';
+    positionDots(true);
+  }
+
+  function openNeighbors(r,c){
+    var wl=mazeWalls[r][c];
+    var out=[];
+    if(!wl.n && r>0) out.push({r:r-1,c:c,dir:0});
+    if(!wl.e && c+1<COLS) out.push({r:r,c:c+1,dir:1});
+    if(!wl.s && r+1<ROWS) out.push({r:r+1,c:c,dir:2});
+    if(!wl.w && c>0) out.push({r:r,c:c-1,dir:3});
+    return out;
+  }
+
+  function stepBot(b){
+    if(b.finishTick!==null) return;
+    if(b.r===exit.r && b.c===exit.c){ b.finishTick=elapsed; return; }
+    var neigh=openNeighbors(b.r,b.c);
+    var unvis=[];
+    for(var i=0;i<neigh.length;i++){
+      if(!b.visited.has(key(neigh[i].r,neigh[i].c))) unvis.push(neigh[i]);
+    }
+    if(unvis.length>0){
+      var order=b.dirOrder;
+      var rank={};
+      for(var k=0;k<order.length;k++) rank[order[k]]=k;
+      unvis.sort(function(a,bb){ return rank[a.dir]-rank[bb.dir]; });
+      var nxt=unvis[0];
+      b.stack.push({r:b.r,c:b.c});
+      b.r=nxt.r; b.c=nxt.c;
+      b.visited.add(key(b.r,b.c));
+      b.path.push({r:b.r,c:b.c});
+    } else {
+      var kk=key(b.r,b.c);
+      if(!b.dead.has(kk)){
+        b.dead.add(kk);
+        b.deadEnds.push({r:b.r,c:b.c});
+      }
+      if(b.stack.length===0){ return; }
+      var parent=b.stack.pop();
+      b.r=parent.r; b.c=parent.c;
+      b.path.push({r:b.r,c:b.c});
+    }
+    if(b.r===exit.r && b.c===exit.c){
+      if(b.finishTick===null) b.finishTick=elapsed;
+    }
+  }
+
+  function tick(n){
+    if(n===undefined) n=1;
+    n=Math.floor(n);
+    if(!(n>0)) return;
+    for(var k=0;k<n;k++){
+      if(isAllFinished()) break;
+      elapsed++;
+      for(var i=0;i<bots.length;i++) stepBot(bots[i]);
+    }
+    syncUI();
+  }
+
+  function reset(seed){
+    var s;
+    if(typeof seed==='number' && isFinite(seed)){
+      s = Math.floor(seed) >>> 0;
+    } else {
+      s = (Math.floor(Math.random()*4294967296) ^ (Date.now() & 0xffffffff)) >>> 0;
+    }
+    currentSeed = s >>> 0;
+    var rng = mulberry32(currentSeed);
+    ROWS=15; COLS=15;
+    mazeWalls = generateMaze(ROWS,COLS,rng);
+    spawn={r:0,c:0};
+    exit={r:ROWS-1,c:COLS-1};
+    elapsed=0;
+    var perms=allPerms([0,1,2,3]);
+    shuffle(perms,rng);
+    bots=[];
+    for(var i=0;i<24;i++){
+      var b={
+        r:spawn.r, c:spawn.c,
+        stack:[],
+        visited:null,
+        dead:null,
+        path:[{r:spawn.r,c:spawn.c}],
+        deadEnds:[],
+        finishTick:null,
+        dirOrder:perms[i].slice(),
+        color:botColor(i),
+        el:null
+      };
+      b.visited=new Set([key(spawn.r,spawn.c)]);
+      b.dead=new Set();
+      if(spawn.r===exit.r && spawn.c===exit.c) b.finishTick=0;
+      bots.push(b);
+    }
+    drawMaze();
+    initBotDots();
+    timerEl.textContent='0';
+    completedEl.textContent='0 / 24';
+  }
+
+  function wallsFn(r,c){
+    var wl=mazeWalls[r][c];
+    return {n:!!wl.n, e:!!wl.e, s:!!wl.s, w:!!wl.w};
+  }
+
+  window.game={
+    tick:tick,
+    reset:reset,
+    walls:wallsFn
+  };
+  Object.defineProperty(window.game,'elapsed',{get:function(){return elapsed;},enumerable:true});
+  Object.defineProperty(window.game,'size',{get:function(){return {rows:ROWS,cols:COLS};},enumerable:true});
+  Object.defineProperty(window.game,'spawn',{get:function(){return {r:spawn.r,c:spawn.c};},enumerable:true});
+  Object.defineProperty(window.game,'exit',{get:function(){return {r:exit.r,c:exit.c};},enumerable:true});
+  Object.defineProperty(window.game,'bots',{get:function(){return bots;},enumerable:true});
+
+  resetBtn.addEventListener('click', function(){ reset(); });
+
+  reset();
+
+  setInterval(function(){
+    if(!isAllFinished()){ tick(1); }
+  }, 140);
+})();
+</script>
+</body>
+</html>

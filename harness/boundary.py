@@ -46,7 +46,7 @@ def guard_tree(root: Path) -> None:
 PUBLIC_HARNESS = [
     "__init__.py", "__main__.py", "config.py", "util.py", "registry.py",
     "tasks.py", "adapters.py", "scoring.py", "runner.py", "telemetry.py",
-    "tools.py", "lmstudio.py", "gguf.py", "report.py", "fit.py", "archive.py",
+    "tools.py", "lmstudio.py", "gguf.py", "ctxfit.py", "catalog.py", "report.py", "fit.py", "archive.py",
     "assess.py", "rescore.py", "discover.py", "interfaces.py", "viewer.py",
     "prices.py",
     "validate.py",
@@ -72,7 +72,7 @@ PUBLIC_FILES = ["CHANGELOG.md", "LICENSE", "requirements.txt",
                 "families.yaml", ".gitignore"]
 
 
-PUBLIC_DOCS = ["docs/PUBLIC-RELEASE.md"]
+PUBLIC_DOCS = ["docs/PUBLIC-RELEASE.md", "docs/SCORER-CORRECTIONS-0.7.18.md"]
 
 
 NEVER = {".git", ".env", "interfaces.yaml", "CONTENT-PLAN.md", "watch", "scouts",
@@ -80,7 +80,8 @@ NEVER = {".git", ".env", "interfaces.yaml", "CONTENT-PLAN.md", "watch", "scouts"
          "settings.local.json", "secrets.local.json", "mirror.json",
          "test_watch.py", "test_studio.py", "test_jobs.py", "test_hardening.py",
          "test_staging.py",
-         "test_review_score.py", "test_review_configs.py",
+         "test_review_score.py", "test_review_configs.py", "test_regen_banner.py",
+         "test_page_scripts_parse.py",
          "test_mirror_leg.py", "test_mirror.py",
          "test_export_complete.py",
          "test_thinking_probe.py", "test_probe_topup.py",

@@ -26,8 +26,10 @@ self-references and gives citations an immutable evidence target. No private
 commit ID or history is used. A local publish does not push; `--push` still
 requires explicit operator authorization.
 
-The model finder, three evidence stories and comparison downloads all use the
-same scored-run aggregate. Featured comparisons have individual social images;
+The model finder and comparison downloads use the same scored-run aggregate.
+Evidence stories explain individual attempts with linked receipts; dated field
+reports also preserve supplemental observations when available.
+Featured comparisons have individual social images;
 arbitrary selected comparisons can download a share image in the browser.
 
 ## What's public — the instrument + the receipts

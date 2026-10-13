@@ -37,6 +37,27 @@ def _check_values(where: str, vals: dict, out: list) -> None:
             out.append(f"{where}: {k}={v} is outside the accepted range {lo}–{hi}")
 
 
+def _check_route(where: str, m, out: list) -> None:
+    from .catalog import common_params, route_params
+    if not m.sampling_settable or not m.enabled:
+        return
+    common_params(m)
+    allowed = route_params(m)
+    if allowed is None:
+        return
+    sent = set()
+    for cat in set(config.CATEGORY_SAMPLING_PROFILE) | {""}:
+        sent |= set(m.sampling_payload(cat))
+    dropped = sorted(sent - allowed)
+    if dropped:
+        out.append(f"{where}: the OpenRouter route for {m.model} does not accept "
+                   f"{', '.join(dropped)} (supported_parameters: "
+                   f"{', '.join(sorted(allowed)) or 'none'}) - it would be dropped "
+                   f"silently. Remove it; for a route that takes no sampling at all "
+                   f"set temperature: null and sampling_settable: false with a "
+                   f"sampling_unsettable_reason")
+
+
 def validate_models(models=None) -> list[str]:
     from .registry import load_models
     models = models or load_models(include_disabled=True)
@@ -96,8 +117,21 @@ def validate_models(models=None) -> list[str]:
             out.append(f"{w}: sampling is set but sampling_source is empty — record "
                        f"the creator page the values came from, or the numbers have "
                        f"no provenance")
+        _check_route(w, m, out)
+        for i, eq in enumerate(m.sampling_equivalent or []):
+            if not isinstance(eq, dict):
+                out.append(f"{w}: sampling_equivalent[{i}] must be a mapping of "
+                           f"recorded sampling, got {eq!r}")
+            else:
+                _check_values(f"{w} sampling_equivalent[{i}]", eq, out)
         if not m.max_tokens or m.max_tokens < 1:
             out.append(f"{w}: max_tokens must be a positive integer")
+        elif (not m.local and m.max_tokens < config.CLOUD_MAX_TOKENS
+              and not (m.max_tokens_cap_source or "").strip()):
+            out.append(f"{w}: max_tokens={m.max_tokens:,} is below the cloud "
+                       f"budget of {config.CLOUD_MAX_TOKENS:,}. Raise it, or record "
+                       f"the provider's real completion cap in "
+                       f"max_tokens_cap_source")
         if m.provider == "openai" and not m.base_url:
             out.append(f"{w}: provider openai needs a base_url")
         if m.key_env and not m.local and m.enabled:

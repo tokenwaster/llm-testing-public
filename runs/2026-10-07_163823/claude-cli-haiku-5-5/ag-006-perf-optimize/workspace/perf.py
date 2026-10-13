@@ -1,0 +1,26 @@
+
+
+def common_elements(a, b):
+    return sorted(set(a) & set(b))
+
+
+def fib(n):
+    if n < 2:
+        return n
+    x, y = 0, 1
+    for _ in range(n):
+        x, y = y, x + y
+    return x
+
+
+def count_pairs(nums, target):
+    seen = {}
+    count = 0
+    for x in nums:
+        count += seen.get(target - x, 0)
+        seen[x] = seen.get(x, 0) + 1
+    return count
+
+
+def dedupe_keep_order(items):
+    return list(dict.fromkeys(items))

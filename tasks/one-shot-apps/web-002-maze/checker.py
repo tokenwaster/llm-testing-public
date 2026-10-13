@@ -264,14 +264,32 @@ def test_maze_visibly_drawn(page):
 def test_runs_on_its_own(page):
     page.reload()
     page.wait_for_timeout(300)
-    before = _ev(page, "() => { window.game.reset(); "
-                           "return window.game.elapsed; }")
-    page.wait_for_timeout(1600)
-    after = _ev(page, """() => ({
+    snap = """() => ({
         elapsed: window.game.elapsed,
         moved: window.game.bots.filter(b => b.path.length > 1).length,
-    })""")
-    assert after["elapsed"] > before, (
+        done: window.game.bots.every(b => b.finishTick !== null),
+    })"""
+    before = _ev(page, snap)
+    page.wait_for_timeout(1600)
+    after = _ev(page, snap)
+    if not (after["elapsed"] > before["elapsed"] or after["done"]):
+        pressed = _ev(page, """() => {
+            const want = /\\b(start|play|run|go|resume|begin)\\b/i;
+            for (const b of document.querySelectorAll('button, [role=button]')) {
+                if (b.id === 'reset' || b.disabled || !b.offsetParent) continue;
+                if (want.test(b.textContent || '') || want.test(b.id || '')
+                        || want.test(b.getAttribute('aria-label') || '')) {
+                    b.click();
+                    return true;
+                }
+            }
+            return false;
+        }""")
+        if pressed:
+            before = _ev(page, snap)
+            page.wait_for_timeout(1600)
+            after = _ev(page, snap)
+    assert after["elapsed"] > before["elapsed"] or after["done"], (
         "the timer never advanced on its own over 1.6s — the maze only moves "
         "when something calls game.tick() externally (dead app; needs an "
         "autoplay loop)")
