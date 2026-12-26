@@ -1,0 +1,249 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Mini Spreadsheet</title>
+<style>
+  body { margin: 0; padding: 16px; font: 14px system-ui, sans-serif; background: #f5f6f8; color: #222; }
+  #app { width: 860px; min-width: 600px; min-height: 420px; }
+  table { border-collapse: collapse; table-layout: fixed; width: 100%; background: #fff; }
+  th, td { border: 1px solid #c8ccd2; padding: 0; height: 32px; }
+  th { background: #e9ebef; font-weight: 600; }
+  th:first-child { width: 40px; }
+  td input { box-sizing: border-box; width: 100%; height: 32px; border: 0; padding: 0 6px; font: inherit; background: transparent; }
+  td input:focus { outline: 2px solid #2563eb; outline-offset: -2px; background: #fff; }
+  td input.error { color: #b91c1c; }
+  button { margin: 12px 0 8px; padding: 6px 16px; font: inherit; cursor: pointer; }
+  textarea { display: block; box-sizing: border-box; width: 100%; height: 170px; font: 13px monospace; }
+</style>
+</head>
+<body>
+<div id="app">
+  <table id="grid"></table>
+  <button id="export" type="button">Export CSV</button>
+  <textarea id="csv" readonly aria-label="CSV output"></textarea>
+</div>
+<script>
+(function () {
+  "use strict";
+  const COLS = "ABCDEFGHIJ".split("");
+  const ROWS = 10;
+  const ids = [];
+  const raw = {};
+  const shown = {};
+  const inputs = {};
+
+  const table = document.getElementById("grid");
+  const head = table.insertRow();
+  head.appendChild(document.createElement("th"));
+  COLS.forEach(c => {
+    const th = document.createElement("th");
+    th.textContent = c;
+    head.appendChild(th);
+  });
+  for (let r = 1; r <= ROWS; r++) {
+    const tr = table.insertRow();
+    const th = document.createElement("th");
+    th.textContent = r;
+    tr.appendChild(th);
+    COLS.forEach(c => {
+      const id = c + r;
+      const input = document.createElement("input");
+      input.id = "cell-" + id;
+      input.type = "text";
+      input.autocomplete = "off";
+      input.spellcheck = false;
+      tr.insertCell().appendChild(input);
+      ids.push(id);
+      raw[id] = shown[id] = "";
+      inputs[id] = input;
+
+      let cancelled = false;
+      input.addEventListener("focus", () => {
+        cancelled = false;
+        input.value = raw[id];
+      });
+      input.addEventListener("blur", () => {
+        if (!cancelled) raw[id] = input.value;
+        recalc();
+      });
+      input.addEventListener("keydown", e => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          input.blur();
+        } else if (e.key === "Escape") {
+          cancelled = true;
+          input.blur();
+        }
+      });
+    });
+  }
+
+  // Recursive descent parser: returns { ast, refs } or throws on invalid input.
+  function parse(src) {
+    const tokens = [];
+    const re = /\s*(?:((?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)|([A-Za-z]+\d+)|([-+*\/()]))/y;
+    const text = src.trimEnd();
+    while (re.lastIndex < text.length) {
+      const m = re.exec(text);
+      if (!m) throw new Error("syntax");
+      if (m[1] !== undefined) tokens.push({ num: Number(m[1]) });
+      else if (m[2] !== undefined) tokens.push({ ref: m[2].toUpperCase() });
+      else tokens.push({ op: m[3] });
+    }
+    let pos = 0;
+    const refs = [];
+    const peek = () => tokens[pos] && tokens[pos].op;
+
+    function expr() {
+      let node = term();
+      while (peek() === "+" || peek() === "-") {
+        const op = tokens[pos++].op;
+        node = { op, a: node, b: term() };
+      }
+      return node;
+    }
+    function term() {
+      let node = factor();
+      while (peek() === "*" || peek() === "/") {
+        const op = tokens[pos++].op;
+        node = { op, a: node, b: factor() };
+      }
+      return node;
+    }
+    function factor() {
+      const t = tokens[pos++];
+      if (!t) throw new Error("syntax");
+      if (t.num !== undefined) return t;
+      if (t.ref !== undefined) {
+        if (!Object.prototype.hasOwnProperty.call(raw, t.ref)) throw new Error("ref");
+        refs.push(t.ref);
+        return t;
+      }
+      if (t.op === "-") return { neg: factor() };
+      if (t.op === "+") return factor();
+      if (t.op === "(") {
+        const node = expr();
+        if (peek() !== ")") throw new Error("syntax");
+        pos++;
+        return node;
+      }
+      throw new Error("syntax");
+    }
+
+    const ast = expr();
+    if (pos !== tokens.length) throw new Error("syntax");
+    return { ast, refs };
+  }
+
+  function evaluate(node, values) {
+    if (node.num !== undefined) return node.num;
+    if (node.ref !== undefined) {
+      const v = values[node.ref];
+      if (typeof v === "string") throw new Error(v === "#CYCLE" ? v : "#ERR");
+      return v;
+    }
+    if (node.neg) return -evaluate(node.neg, values);
+    const a = evaluate(node.a, values);
+    const b = evaluate(node.b, values);
+    switch (node.op) {
+      case "+": return a + b;
+      case "-": return a - b;
+      case "*": return a * b;
+      default: return a / b;
+    }
+  }
+
+  const format = n => String(Number(n.toPrecision(12)) || 0);
+
+  function recalc() {
+    const values = {};
+    const formulas = {};
+    ids.forEach(id => {
+      const text = raw[id];
+      if (text.startsWith("=")) {
+        try {
+          formulas[id] = parse(text.slice(1));
+        } catch (e) {
+          values[id] = shown[id] = "#ERR";
+        }
+        return;
+      }
+      shown[id] = text;
+      const t = text.trim();
+      if (t === "") values[id] = 0;
+      else values[id] = Number.isFinite(Number(t)) ? Number(t) : text;
+    });
+
+    // Tarjan's algorithm: components are emitted dependencies-first.
+    const index = {}, low = {}, onStack = {}, stack = [];
+    let counter = 0;
+    function visit(id) {
+      index[id] = low[id] = counter++;
+      stack.push(id);
+      onStack[id] = true;
+      for (const dep of formulas[id].refs) {
+        if (!formulas[dep]) continue;
+        if (index[dep] === undefined) {
+          visit(dep);
+          low[id] = Math.min(low[id], low[dep]);
+        } else if (onStack[dep]) {
+          low[id] = Math.min(low[id], index[dep]);
+        }
+      }
+      if (low[id] !== index[id]) return;
+      const component = stack.splice(stack.indexOf(id));
+      component.forEach(c => { onStack[c] = false; });
+      if (component.length > 1 || formulas[id].refs.includes(id)) {
+        component.forEach(c => { values[c] = shown[c] = "#CYCLE"; });
+        return;
+      }
+      try {
+        const result = evaluate(formulas[id].ast, values);
+        if (!Number.isFinite(result)) throw new Error("#ERR");
+        values[id] = result;
+        shown[id] = format(result);
+      } catch (e) {
+        values[id] = shown[id] = e.message === "#CYCLE" ? "#CYCLE" : "#ERR";
+      }
+    }
+    Object.keys(formulas).forEach(id => {
+      if (index[id] === undefined) visit(id);
+    });
+
+    ids.forEach(id => {
+      const input = inputs[id];
+      input.classList.toggle("error", raw[id].startsWith("=") && shown[id].startsWith("#"));
+      if (document.activeElement !== input) input.value = shown[id];
+    });
+  }
+
+  function check(id) {
+    const key = String(id).toUpperCase();
+    if (!inputs[key]) throw new Error("Unknown cell: " + id);
+    return key;
+  }
+
+  window.sheet = {
+    set(id, text) {
+      const key = check(id);
+      raw[key] = String(text);
+      if (document.activeElement === inputs[key]) inputs[key].value = raw[key];
+      recalc();
+    },
+    get(id) { return shown[check(id)]; },
+    raw(id) { return raw[check(id)]; }
+  };
+
+  document.getElementById("export").addEventListener("click", () => {
+    const quote = v => /[",\r\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
+    const lines = [];
+    for (let r = 1; r <= ROWS; r++) {
+      lines.push(COLS.map(c => quote(shown[c + r])).join(","));
+    }
+    document.getElementById("csv").value = lines.join("\n");
+  });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Billiards</title>
+<style>
+  body{margin:0;background:#161a1f;color:#e8e8e8;font-family:system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;padding:12px}
+  h1{margin:4px 0 8px;font-size:22px}
+  #bar{display:flex;gap:18px;align-items:center;margin-bottom:8px;flex-wrap:wrap;justify-content:center}
+  button{background:#c9902f;border:0;border-radius:6px;padding:8px 16px;font-weight:bold;cursor:pointer;color:#1b1206}
+  button:hover{background:#e0a640}
+  canvas{width:min(96vw,880px);height:auto;touch-action:none;user-select:none;cursor:crosshair}
+  p{max-width:700px;text-align:center;line-height:1.5;margin:10px}
+</style>
+</head>
+<body>
+<h1>Billiards</h1>
+<div id="bar">
+  <button id="reset">Reset / Rack</button>
+  <span>Shots: <b id="shots">0</b></span>
+  <span>Potted: <b id="potted">0</b></span>
+  <span id="status"></span>
+</div>
+<canvas id="table" width="880" height="480"></canvas>
+<p><b>How to shoot:</b> press on the white cue ball, drag <b>back</b> (away from where you want it to go), and release to strike. A longer drag gives a harder shot. Press Esc or right-click to cancel. If the cue ball is potted, it returns once the balls stop.</p>
+<script>
+(function(){
+"use strict";
+const W=800,H=400,R=10,M=40;
+const DECEL=18,DRAG=0.5,STOP=3,E_BALL=0.98,E_WALL=0.92;
+const MAX_DRAG=160,MAX_SPEED=1700;
+const POCKETS=[
+  {x:0,y:0,r:22},{x:W/2,y:0,r:18},{x:W,y:0,r:22},
+  {x:0,y:H,r:22},{x:W/2,y:H,r:18},{x:W,y:H,r:22}
+];
+const COLORS=['#f2c318','#1e58c8','#d22f27','#6b2c91','#ee7a12','#178a45','#8c1f2d','#151515'];
+const canvas=document.getElementById('table'),ctx=canvas.getContext('2d');
+let balls=[],paused=false,shots=0,drag=null,last=null;
+
+function num(v,d){v=Number(v);return Number.isFinite(v)?v:d;}
+function clamp(v,a,b){return v<a?a:v>b?b:v;}
+
+function rack(){
+  const list=[{x:W*0.25,y:H/2,cue:true,num:0}];
+  const order=[1,9,2,10,8,3,11,7,14,4,5,13,15,6,12];
+  const d=2*R+0.2;let k=0;
+  for(let row=0;row<5;row++)
+    for(let i=0;i<=row;i++)
+      list.push({x:W*0.7+row*d*Math.sqrt(3)/2,y:H/2+(i-row/2)*d,num:order[k++]});
+  return list;
+}
+
+function reset(list){
+  if(!Array.isArray(list))list=rack();
+  let n=0;
+  balls=list.map(b=>{
+    const cue=!!b.cue;
+    if(!cue)n++;
+    return {x:num(b.x,W/2),y:num(b.y,H/2),vx:num(b.vx,0),vy:num(b.vy,0),
+      cue:cue,potted:false,num:cue?0:(b.num||((n-1)%15)+1)};
+  });
+  drag=null;shots=0;
+  draw();
+}
+
+function checkPocket(b){
+  for(const p of POCKETS){
+    const dx=b.x-p.x,dy=b.y-p.y;
+    if(dx*dx+dy*dy<=p.r*p.r){
+      b.potted=true;b.vx=0;b.vy=0;
+      b.x=clamp(b.x,R,W-R);b.y=clamp(b.y,R,H-R);
+      return true;
+    }
+  }
+  return false;
+}
+
+function walls(b){
+  if(b.x<R){b.x=R;if(b.vx<0)b.vx=-b.vx*E_WALL;}
+  else if(b.x>W-R){b.x=W-R;if(b.vx>0)b.vx=-b.vx*E_WALL;}
+  if(b.y<R){b.y=R;if(b.vy<0)b.vy=-b.vy*E_WALL;}
+  else if(b.y>H-R){b.y=H-R;if(b.vy>0)b.vy=-b.vy*E_WALL;}
+}
+
+function collide(a,b){
+  let dx=b.x-a.x,dy=b.y-a.y;
+  const d2=dx*dx+dy*dy,min=2*R;
+  if(d2>=min*min)return;
+  let d=Math.sqrt(d2);
+  if(d<1e-9){dx=1;dy=0;d=0;}
+  const nx=d?dx/d:1,ny=d?dy/d:0;
+  const push=(min-d)/2;
+  a.x-=nx*push;a.y-=ny*push;b.x+=nx*push;b.y+=ny*push;
+  const rel=(a.vx-b.vx)*nx+(a.vy-b.vy)*ny;
+  if(rel>0){
+    const j=(1+E_BALL)/2*rel;
+    a.vx-=j*nx;a.vy-=j*ny;
+    b.vx+=j*nx;b.vy+=j*ny;
+  }
+}
+
+function substep(h){
+  for(const b of balls){
+    if(b.potted)continue;
+    b.x+=b.vx*h;b.y+=b.vy*h;
+    if(checkPocket(b))continue;
+    walls(b);
+  }
+  for(let i=0;i<balls.length;i++){
+    const a=balls[i];if(a.potted)continue;
+    for(let j=i+1;j<balls.length;j++){
+      if(!balls[j].potted)collide(a,balls[j]);
+    }
+  }
+  for(const b of balls){
+    if(b.potted)continue;
+    walls(b);
+    const s=Math.hypot(b.vx,b.vy);
+    if(s===0)continue;
+    const ns=s-(DECEL+DRAG*s)*h;
+    if(ns<STOP){b.vx=0;b.vy=0;}
+    else{b.vx*=ns/s;b.vy*=ns/s;}
+  }
+}
+
+function step(dt){
+  dt=num(dt,0);
+  let remaining=Math.max(0,dt);
+  while(remaining>1e-12){
+    let max=0;
+    for(const b of balls)if(!b.potted)max=Math.max(max,Math.hypot(b.vx,b.vy));
+    let h=1/480;
+    if(max*h>R*0.1)h=R*0.1/max;
+    h=Math.min(h,remaining);
+    substep(h);
+    remaining-=h;
+  }
+  draw();
+}
+
+function cueBall(){return balls.find(b=>b.cue);}
+function moving(){return balls.some(b=>!b.potted&&(b.vx!==0||b.vy!==0));}
+
+function shoot(vx,vy){
+  const c=cueBall();
+  if(!c||c.potted)return;
+  c.vx=num(vx,0);c.vy=num(vy,0);
+  shots++;
+  draw();
+}
+
+function respot(){
+  const c=cueBall();
+  if(!c||!c.potted||moving())return;
+  let x=W*0.25,y=H/2;
+  const free=(px,py)=>balls.every(b=>b===c||b.potted||Math.hypot(b.x-px,b.y-py)>2*R+1);
+  search:for(let ox=0;ox<W*0.7;ox+=2*R+2)
+    for(let oy=0;oy<H/2-R;oy+=2*R+2){
+      for(const s of [1,-1]){
+        const px=W*0.25+ox,py=H/2+s*oy;
+        if(free(px,py)){x=px;y=py;break search;}
+      }
+    }
+  c.x=x;c.y=y;c.vx=c.vy=0;c.potted=false;
+}
+
+/* ---------- drawing ---------- */
+function circle(x,y,r,fill){ctx.beginPath();ctx.arc(x,y,r,0,Math.PI*2);ctx.fillStyle=fill;ctx.fill();}
+
+function drawTable(){
+  ctx.fillStyle='#5a3217';ctx.fillRect(0,0,W+2*M,H+2*M);
+  ctx.fillStyle='#0d5a31';ctx.fillRect(M-12,M-12,W+24,H+24);
+  ctx.fillStyle='#14804a';ctx.fillRect(M,M,W,H);
+  ctx.strokeStyle='rgba(255,255,255,.18)';ctx.lineWidth=1;
+  ctx.beginPath();ctx.moveTo(M+W*0.25,M);ctx.lineTo(M+W*0.25,M+H);ctx.stroke();
+  for(let i=1;i<8;i++)if(i!==4){circle(M+W*i/8,16,3,'#e9ddb5');circle(M+W*i/8,H+2*M-16,3,'#e9ddb5');}
+  for(let i=1;i<4;i++){circle(16,M+H*i/4,3,'#e9ddb5');circle(W+2*M-16,M+H*i/4,3,'#e9ddb5');}
+  for(const p of POCKETS){circle(M+p.x,M+p.y,p.r+3,'#2b1a0d');circle(M+p.x,M+p.y,p.r,'#050505');}
+}
+
+function drawBall(b){
+  const x=M+b.x,y=M+b.y;
+  circle(x+2,y+3,R,'rgba(0,0,0,.3)');
+  if(b.cue)circle(x,y,R,'#fbfbf5');
+  else{
+    const col=COLORS[(b.num-1)%8];
+    if(b.num>8){
+      circle(x,y,R,'#f4f0e4');
+      ctx.save();ctx.beginPath();ctx.arc(x,y,R,0,Math.PI*2);ctx.clip();
+      ctx.fillStyle=col;ctx.fillRect(x-R,y-R*0.6,2*R,R*1.2);ctx.restore();
+    }else circle(x,y,R,col);
+    circle(x,y,R*0.52,'#fff');
+    ctx.fillStyle='#000';ctx.font='bold 8px sans-serif';ctx.textAlign='center';ctx.textBaseline='middle';
+    ctx.fillText(b.num,x,y+0.5);
+  }
+  circle(x-R*0.35,y-R*0.4,R*0.22,'rgba(255,255,255,.6)');
+}
+
+function aimInfo(){
+  const c=cueBall();
+  const dx=c.x-drag.x,dy=c.y-drag.y,len=Math.hypot(dx,dy);
+  return {c,len,ux:len?dx/len:0,uy:len?dy/len:0,power:Math.min(len,MAX_DRAG)/MAX_DRAG};
+}
+
+function drawAim(){
+  const a=aimInfo();if(a.len<5)return;
+  const {c,ux,uy,power}=a;
+  let t=2000;
+  if(ux>0)t=Math.min(t,(W-R-c.x)/ux);if(ux<0)t=Math.min(t,(R-c.x)/ux);
+  if(uy>0)t=Math.min(t,(H-R-c.y)/uy);if(uy<0)t=Math.min(t,(R-c.y)/uy);
+  let hit=null;
+  for(const b of balls){
+    if(b===c||b.potted)continue;
+    const rx=b.x-c.x,ry=b.y-c.y,p=rx*ux+ry*uy,q=rx*rx+ry*ry-p*p;
+    if(p>0&&q<4*R*R){const s=p-Math.sqrt(4*R*R-q);if(s<t){t=s;hit=b;}}
+  }
+  t=Math.max(0,t);
+  const gx=c.x+ux*t,gy=c.y+uy*t;
+  ctx.strokeStyle='rgba(255,255,255,.8)';ctx.lineWidth=1.5;ctx.setLineDash([6,6]);
+  ctx.beginPath();ctx.moveTo(M+c.x,M+c.y);ctx.lineTo(M+gx,M+gy);ctx.stroke();ctx.setLineDash([]);
+  ctx.beginPath();ctx.arc(M+gx,M+gy,R,0,Math.PI*2);ctx.stroke();
+  if(hit){
+    const nx=(hit.x-gx)/(2*R),ny=(hit.y-gy)/(2*R);
+    ctx.beginPath();ctx.moveTo(M+hit.x,M+hit.y);ctx.lineTo(M+hit.x+nx*45,M+hit.y+ny*45);ctx.stroke();
+  }
+  const off=R+4+power*60;
+  ctx.lineCap='round';ctx.strokeStyle='#d9b073';ctx.lineWidth=6;
+  ctx.beginPath();ctx.moveTo(M+c.x-ux*off,M+c.y-uy*off);ctx.lineTo(M+c.x-ux*(off+230),M+c.y-uy*(off+230));ctx.stroke();
+  ctx.strokeStyle='#4aa3df';ctx.beginPath();ctx.moveTo(M+c.x-ux*off,M+c.y-uy*off);ctx.lineTo(M+c.x-ux*(off+3),M+c.y-uy*(off+3));ctx.stroke();
+  ctx.lineCap='butt';
+  ctx.fillStyle='rgba(0,0,0,.6)';ctx.fillRect(M+10,M+H-22,154,12);
+  ctx.fillStyle='hsl('+(120-120*power)+',85%,50%)';ctx.fillRect(M+12,M+H-20,150*power,8);
+}
+
+function draw(){
+  drawTable();
+  for(const b of balls)if(!b.potted)drawBall(b);
+  const c=cueBall();
+  if(drag&&c&&!c.potted)drawAim();
+  document.getElementById('shots').textContent=shots;
+  const n=balls.filter(b=>!b.cue&&b.potted).length;
+  document.getElementById('potted').textContent=n;
+  const total=balls.filter(b=>!b.cue).length;
+  document.getElementById('status').textContent=
+    total&&n===total?'Table cleared! Press Reset.':moving()?'Balls rolling…':'Your shot';
+}
+
+/* ---------- input ---------- */
+function pos(e){
+  const r=canvas.getBoundingClientRect();
+  return {x:(e.clientX-r.left)*canvas.width/r.width-M,y:(e.clientY-r.top)*canvas.height/r.height-M};
+}
+canvas.addEventListener('pointerdown',e=>{
+  if(e.button!==0){drag=null;draw();return;}
+  const c=cueBall(),p=pos(e);
+  if(!c||c.potted||moving())return;
+  if(Math.hypot(p.x-c.x,p.y-c.y)<=R*2.5){drag=p;e.preventDefault();draw();}
+});
+window.addEventListener('pointermove',e=>{if(drag){drag=pos(e);draw();}});
+window.addEventListener('pointerup',e=>{
+  if(!drag)return;
+  drag=pos(e);
+  const c=cueBall();
+  if(c&&!c.potted){
+    const a=aimInfo();
+    if(a.len>=5){const s=a.power*MAX_SPEED;shoot(a.ux*s,a.uy*s);}
+  }
+  drag=null;draw();
+});
+window.addEventListener('pointercancel',()=>{drag=null;draw();});
+window.addEventListener('keydown',e=>{if(e.key==='Escape'){drag=null;draw();}});
+canvas.addEventListener('contextmenu',e=>{e.preventDefault();drag=null;draw();});
+document.getElementById('reset').addEventListener('click',()=>reset(rack()));
+
+window.sim={
+  W:W,H:H,R:R,
+  reset:reset,
+  step:step,
+  state:()=>balls.map(b=>({x:b.x,y:b.y,vx:b.vx,vy:b.vy,potted:b.potted,cue:b.cue})),
+  shoot:shoot,
+  pause:()=>{paused=true;},
+  resume:()=>{paused=false;last=null;}
+};
+
+function loop(t){
+  if(!paused){
+    if(last!==null){
+      step(Math.min(0.05,Math.max(0,(t-last)/1000)));
+      const c=cueBall();
+      if(c&&c.potted&&!moving()){respot();draw();}
+    }
+    last=t;
+  }else last=null;
+  requestAnimationFrame(loop);
+}
+reset(rack());
+requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>

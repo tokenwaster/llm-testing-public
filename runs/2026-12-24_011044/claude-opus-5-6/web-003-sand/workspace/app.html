@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Falling Sand</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;background:radial-gradient(circle at 50% 20%,#1d2230,#0b0d13 70%);color:#d5d9e4;
+ font:14px/1.4 system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:12px}
+h1{margin:0;font-size:17px;font-weight:600;letter-spacing:.12em;text-transform:uppercase;color:#e9c46a}
+.bar{display:flex;flex-wrap:wrap;gap:8px;justify-content:center;align-items:center}
+button{font:inherit;color:inherit;background:#1b202c;border:1px solid #323a4c;border-radius:8px;padding:7px 13px;cursor:pointer;
+ display:inline-flex;align-items:center;gap:8px;transition:background .12s,border-color .12s,transform .08s}
+button:hover{background:#262d3d}
+button:active{transform:scale(.95)}
+button:focus-visible,input:focus-visible{outline:2px solid #8fb4ff;outline-offset:2px}
+button[aria-pressed=true]{border-color:var(--c,#8fb4ff);background:#2a3245;box-shadow:0 0 12px -3px var(--c,#8fb4ff)}
+i{width:12px;height:12px;border-radius:3px;background:var(--c)}
+#mat-empty i{background:none;border:2px dashed var(--c)}
+#sand{display:block;flex:none;width:clamp(400px,min(94vw,calc(100vh - 180px)),720px);aspect-ratio:1;
+ image-rendering:pixelated;touch-action:none;cursor:crosshair;border-radius:6px;background:#0d1018;
+ box-shadow:0 0 0 1px #323a4c,0 18px 60px #000a}
+label{display:inline-flex;align-items:center;gap:8px}
+input{accent-color:#e9c46a;width:110px}
+output{min-width:1.6em}
+.hint{color:#8d95a8;font-size:12px}
+</style>
+</head>
+<body>
+<h1>Falling Sand</h1>
+<div class="bar" id="materials">
+ <button id="mat-sand" data-mat="sand" style="--c:#e9c46a" aria-pressed="true"><i></i>Sand</button>
+ <button id="mat-water" data-mat="water" style="--c:#3d8bea" aria-pressed="false"><i></i>Water</button>
+ <button id="mat-wall" data-mat="wall" style="--c:#8a91a3" aria-pressed="false"><i></i>Wall</button>
+ <button id="mat-acid" data-mat="acid" style="--c:#8df03c" aria-pressed="false"><i></i>Acid</button>
+ <button id="mat-empty" data-mat="empty" style="--c:#d98a9a" aria-pressed="false"><i></i>Eraser</button>
+</div>
+<canvas id="sand" width="160" height="160" aria-label="Sand simulation canvas"></canvas>
+<div class="bar">
+ <label>Brush <input id="brush" type="range" min="0" max="10" value="3"><output id="brush-out">7</output></label>
+ <button id="pause" aria-pressed="false">Pause</button>
+ <button id="clear">Clear</button>
+</div>
+<div class="hint">Drag to paint, hold to pour. Keys 1–5 pick a material, P pauses.</div>
+<script>
+(() => {
+"use strict";
+const W = 160, H = 160, N = W * H;
+const EMPTY = 0, SAND = 1, WATER = 2, WALL = 3, ACID = 4;
+const NAMES = ["empty", "sand", "water", "wall", "acid"];
+const g = new Uint8Array(N), shade = new Uint8Array(N);
+const stamp = new Int32Array(N);   // tick in which the cell's content last moved
+const sealed = new Int32Array(N);  // tick in which the liquid was found to have no exit
+const seen = new Int32Array(N), parent = new Int32Array(N), queue = new Int32Array(N);
+let t = 0, search = 0;
+
+// Seeded generator so runs are repeatable
+const SEED = 0x2f6e2b1;
+let seed = SEED;
+function rnd() {
+  seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5;
+  return (seed >>> 0) / 4294967296;
+}
+const liquid = m => m === WATER || m === ACID;
+
+function move(a, b) {
+  g[b] = g[a]; shade[b] = shade[a]; stamp[b] = t; g[a] = EMPTY;
+}
+function swap(a, b) {
+  const m = g[a], s = shade[a];
+  g[a] = g[b]; shade[a] = shade[b];
+  g[b] = m; shade[b] = s;
+  stamp[a] = stamp[b] = t;
+}
+function sandAbove(i) {
+  let n = 0;
+  for (let c = i - W; c >= 0 && g[c] !== WALL; c -= W) if (g[c] === SAND) n++;
+  return n;
+}
+
+// Search through connected liquid for a place where displaced liquid can emerge.
+// Prefers a supported surface cell that is not underneath falling sand.
+function findExit(start) {
+  if (sealed[start] === t) return -1;
+  search++;
+  let head = 0, tail = 0, best = -1;
+  queue[tail++] = start; seen[start] = search;
+  while (head < tail) {
+    const c = queue[head++], x = c % W, side = rnd() < 0.5 ? 1 : -1;
+    for (let k = 0; k < 4; k++) {
+      let n;
+      if (k < 2) {
+        const d = k ? -side : side;
+        if (x + d < 0 || x + d >= W) continue;
+        n = c + d;
+      } else n = k === 2 ? c + W : c - W;
+      if (n < 0 || n >= N || seen[n] === search) continue;
+      if (liquid(g[n])) {
+        seen[n] = search; parent[n] = c; queue[tail++] = n;
+      } else if (g[n] === EMPTY) {
+        seen[n] = search; parent[n] = c;
+        if ((n + W >= N || g[n + W] !== EMPTY) && sandAbove(n) === 0) return n;
+        if (best < 0 || ((n / W) | 0) > ((best / W) | 0)) best = n;
+      }
+    }
+  }
+  if (best < 0) for (let k = 0; k < tail; k++) sealed[queue[k]] = t;
+  return best;
+}
+
+// Sand at a enters liquid at b.
+function sink(a, b) {
+  // Fully submerged grain: liquid simply closes in behind it.
+  if (a >= W && liquid(g[a - W])) {
+    if (stamp[b] === t) return false;
+    swap(a, b);
+    return true;
+  }
+  // Otherwise push liquid outward: each cell on the route shifts by one.
+  const exit = findExit(b);
+  if (exit >= 0) {
+    for (let c = exit; c !== b; c = parent[c]) {
+      const p = parent[c];
+      g[c] = g[p]; shade[c] = shade[p]; stamp[c] = t;
+    }
+    move(a, b);
+    return true;
+  }
+  // Sealed container: only a thin covering of sand lets liquid seep past.
+  if (stamp[b] !== t && sandAbove(a) <= 3) { swap(a, b); return true; }
+  return false;
+}
+function sandInto(a, b) {
+  if (g[b] === EMPTY) { move(a, b); return true; }
+  return liquid(g[b]) && sink(a, b);
+}
+
+function stepSand(i, x, y) {
+  if (y === H - 1) return;
+  if (sandInto(i, i + W)) return;
+  const d = rnd() < 0.5 ? 1 : -1;
+  for (let k = 0; k < 2; k++) {
+    const e = k ? -d : d;
+    if (x + e < 0 || x + e >= W || g[i + e] === WALL) continue;
+    if (sandInto(i, i + W + e)) return;
+  }
+}
+
+// Distance to a nearby drop along a clear run, or 99 when there is none.
+function dropDistance(i, x, y, d) {
+  if (y === H - 1) return 99;
+  for (let k = 1; k <= 24; k++) {
+    const nx = x + d * k;
+    if (nx < 0 || nx >= W || g[i + d * k] !== EMPTY) return 99;
+    if (g[i + d * k + W] === EMPTY) return k;
+  }
+  return 99;
+}
+
+function stepLiquid(i, x, y) {
+  let d = rnd() < 0.5 ? 1 : -1;
+  if (g[i] === ACID) {
+    for (let k = 0; k < 3; k++) {
+      let n;
+      if (k === 0) { if (y === H - 1) continue; n = i + W; }
+      else {
+        const e = k === 1 ? d : -d;
+        if (x + e < 0 || x + e >= W) continue;
+        n = i + e;
+      }
+      if (g[n] === SAND || g[n] === WALL) {
+        g[n] = EMPTY;
+        if (rnd() < 0.5) g[i] = EMPTY;
+        return;
+      }
+    }
+  }
+  if (y < H - 1) {
+    if (g[i + W] === EMPTY) { move(i, i + W); return; }
+    for (let k = 0; k < 2; k++) {
+      const e = k ? -d : d;
+      if (x + e < 0 || x + e >= W || g[i + e] === WALL) continue;
+      if (g[i + W + e] === EMPTY) { move(i, i + W + e); return; }
+    }
+  }
+  if (dropDistance(i, x, y, -d) < dropDistance(i, x, y, d)) d = -d;
+  for (let k = 0; k < 2; k++) {
+    const e = k ? -d : d;
+    if (x + e >= 0 && x + e < W && g[i + e] === EMPTY) { move(i, i + e); return; }
+  }
+}
+
+function step() {
+  t++;
+  for (let y = H - 1; y >= 0; y--) {
+    const flip = rnd() < 0.5;
+    for (let k = 0; k < W; k++) {
+      const x = flip ? W - 1 - k : k, i = y * W + x, m = g[i];
+      if (m === EMPTY || m === WALL || stamp[i] === t) continue;
+      if (m === SAND) stepSand(i, x, y); else stepLiquid(i, x, y);
+    }
+  }
+}
+
+function put(x, y, m) {
+  if (!(x >= 0 && x < W && y >= 0 && y < H)) return;
+  const i = y * W + x;
+  g[i] = m; shade[i] = Math.random() * 256; stamp[i] = 0;
+}
+function clear() {
+  g.fill(EMPTY); stamp.fill(0); sealed.fill(0);
+  t = 0; seed = SEED;
+}
+
+window.sim = {
+  w: W, h: H,
+  tick(n = 1) {
+    n = Math.max(0, Math.floor(Number(n) || 0));
+    for (let k = 0; k < n; k++) step();
+  },
+  get(x, y) {
+    x = Math.floor(x); y = Math.floor(y);
+    return x >= 0 && x < W && y >= 0 && y < H ? NAMES[g[y * W + x]] : "wall";
+  },
+  set(x, y, material) {
+    const m = NAMES.indexOf(material);
+    if (m >= 0) put(Math.floor(x), Math.floor(y), m);
+  },
+  clear
+};
+
+// ---------- Rendering ----------
+const canvas = document.getElementById("sand");
+canvas.width = W; canvas.height = H;
+const ctx = canvas.getContext("2d");
+const img = ctx.createImageData(W, H), px = img.data;
+let pointer = null, down = false;
+
+function render(time) {
+  const radius = +brush.value;
+  for (let i = 0, p = 0; i < N; i++, p += 4) {
+    const m = g[i], s = shade[i] / 255, x = i % W, y = (i / W) | 0;
+    let r, gr, b;
+    if (m === EMPTY) { r = 13; gr = 16 + y * 0.03; b = 24 + y * 0.06; }
+    else if (m === SAND) { const v = 0.8 + s * 0.25; r = 236 * v; gr = 196 * v; b = 106 * v; }
+    else if (m === WALL) {
+      const v = 0.82 + s * 0.22 + (y > 0 && g[i - W] !== WALL ? 0.22 : 0);
+      r = 112 * v; gr = 119 * v; b = 137 * v;
+    } else {
+      const top = y > 0 && g[i - W] === EMPTY ? 0.3 : 0;
+      const v = 0.92 + top + 0.07 * Math.sin(time * 0.003 + x * 0.22 + y * 0.35);
+      if (m === WATER) { r = 42 * v + top * 90; gr = 118 * v; b = 222 * v; }
+      else { r = 118 * v; gr = 222 * v; b = 44 * v + s * 24; }
+    }
+    if (pointer) {
+      const q = (x - pointer.x) ** 2 + (y - pointer.y) ** 2;
+      if (q <= radius * radius + radius && (radius === 0 || q > (radius - 1) * (radius - 1) + radius - 1)) {
+        r += 45; gr += 45; b += 45;
+      }
+    }
+    px[p] = r; px[p + 1] = gr; px[p + 2] = b; px[p + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
+// ---------- Input ----------
+const brush = document.getElementById("brush"), brushOut = document.getElementById("brush-out");
+const pauseBtn = document.getElementById("pause");
+const matButtons = [...document.querySelectorAll("[data-mat]")];
+let selected = SAND, paused = false;
+
+function dab(cx, cy, pour) {
+  const r = +brush.value;
+  for (let dy = -r; dy <= r; dy++) for (let dx = -r; dx <= r; dx++) {
+    if (dx * dx + dy * dy > r * r + r) continue;
+    const x = cx + dx, y = cy + dy;
+    if (x < 0 || x >= W || y < 0 || y >= H) continue;
+    // Holding still adds a loose pour into free space only
+    if (pour && (g[y * W + x] !== EMPTY || Math.random() > 0.3)) continue;
+    put(x, y, selected);
+  }
+}
+function cellAt(e) {
+  const b = canvas.getBoundingClientRect();
+  return { x: Math.floor((e.clientX - b.left) / b.width * W), y: Math.floor((e.clientY - b.top) / b.height * H) };
+}
+function stroke(a, b) {
+  const n = Math.max(Math.abs(b.x - a.x), Math.abs(b.y - a.y), 1);
+  for (let k = 1; k <= n; k++)
+    dab(Math.round(a.x + (b.x - a.x) * k / n), Math.round(a.y + (b.y - a.y) * k / n), false);
+}
+canvas.addEventListener("pointerdown", e => {
+  if (e.button !== 0) return;
+  e.preventDefault();
+  try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+  down = true; pointer = cellAt(e);
+  dab(pointer.x, pointer.y, false);
+});
+canvas.addEventListener("pointermove", e => {
+  const c = cellAt(e);
+  if (down && pointer && (c.x !== pointer.x || c.y !== pointer.y)) stroke(pointer, c);
+  pointer = c;
+});
+const stop = () => { down = false; };
+window.addEventListener("pointerup", stop);
+window.addEventListener("pointercancel", stop);
+window.addEventListener("blur", stop);
+canvas.addEventListener("pointerleave", () => { if (!down) pointer = null; });
+
+function select(name) {
+  selected = NAMES.indexOf(name);
+  for (const b of matButtons) b.setAttribute("aria-pressed", String(b.dataset.mat === name));
+}
+for (const b of matButtons) b.addEventListener("click", () => select(b.dataset.mat));
+function togglePause() {
+  paused = !paused;
+  pauseBtn.textContent = paused ? "Resume" : "Pause";
+  pauseBtn.setAttribute("aria-pressed", String(paused));
+}
+pauseBtn.addEventListener("click", togglePause);
+document.getElementById("clear").addEventListener("click", clear);
+brush.addEventListener("input", () => { brushOut.textContent = brush.value * 2 + 1; });
+window.addEventListener("keydown", e => {
+  if (e.ctrlKey || e.metaKey || e.altKey || e.repeat) return;
+  if (e.key >= "1" && e.key <= "5") select(matButtons[e.key - 1].dataset.mat);
+  else if (e.key === "p" || e.key === "P") togglePause();
+});
+
+// ---------- Animation: 120 steps per second ----------
+let last = performance.now(), debt = 0;
+function frame(now) {
+  debt = Math.min(4, debt + Math.max(0, now - last) * 0.12);
+  last = now;
+  if (down && pointer) dab(pointer.x, pointer.y, true);
+  while (debt >= 1) { debt--; if (!paused) step(); }
+  render(now);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

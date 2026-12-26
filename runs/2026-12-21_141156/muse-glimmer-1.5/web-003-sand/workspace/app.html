@@ -1,0 +1,391 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Falling Sand Sandbox</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; min-height: 100%;
+    background: #0d0f14; color: #e8eaf0;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  body {
+    display: flex; flex-direction: column; align-items: center;
+    padding: 28px 16px 40px;
+  }
+  h1 { font-size: 26px; margin: 0 0 6px; letter-spacing: .5px; }
+  p.sub { margin: 0 0 18px; color: #9aa3b5; font-size: 14px; text-align: center; }
+  .toolbar {
+    display: flex; flex-wrap: wrap; gap: 10px; justify-content: center;
+    margin-bottom: 16px; align-items: center;
+  }
+  button {
+    border: 1px solid #2c3242; background: #171b24; color: #e8eaf0;
+    padding: 10px 18px; border-radius: 10px; font-size: 15px; cursor: pointer;
+    display: inline-flex; align-items: center; gap: 8px;
+    transition: transform .06s ease, background .15s ease, border-color .15s ease, box-shadow .15s ease;
+  }
+  button:hover { background: #222836; border-color: #4a5468; }
+  button:active { transform: scale(.97); }
+  button.active {
+    background: #2a3247; border-color: #7ea0ff; color: #fff;
+    box-shadow: 0 0 0 2px rgba(126,160,255,.25), 0 4px 14px rgba(0,0,0,.4);
+  }
+  .swatch {
+    width: 14px; height: 14px; border-radius: 4px; display: inline-block;
+    border: 1px solid rgba(255,255,255,.35); flex: 0 0 auto;
+  }
+  #clear { border-color: #5a2e35; }
+  #clear:hover { background: #2b1a20; border-color: #c05a6a; }
+  .canvas-wrap {
+    padding: 12px; background: #12151d; border: 1px solid #262c3a;
+    border-radius: 16px; box-shadow: 0 18px 50px rgba(0,0,0,.55);
+    display: flex; flex-direction: column; align-items: center; gap: 10px;
+  }
+  #sand {
+    width: 600px; height: 600px;
+    max-width: 92vw; max-height: 92vw;
+    display: block; background: #05070a; border-radius: 10px;
+    cursor: crosshair; touch-action: none;
+    border: 1px solid #000;
+  }
+  .hint { color: #8b93a6; font-size: 13px; text-align: center; }
+  .hint b { color: #cdd4e2; }
+</style>
+</head>
+<body>
+  <h1>Falling Sand Sandbox</h1>
+  <p class="sub">Pick a material, then drag on the canvas. Sand sinks, water spreads, acid eats.</p>
+
+  <div class="toolbar" id="toolbar">
+    <button id="mat-sand" class="active" data-mat="sand"><span class="swatch" style="background:#e8c66a"></span>Sand</button>
+    <button id="mat-water" data-mat="water"><span class="swatch" style="background:#3aa0ff"></span>Water</button>
+    <button id="mat-wall" data-mat="wall"><span class="swatch" style="background:#8b93a3"></span>Wall</button>
+    <button id="mat-acid" data-mat="acid"><span class="swatch" style="background:#58ff6a"></span>Acid</button>
+    <button id="mat-empty" data-mat="empty"><span class="swatch" style="background:#0a0c10"></span>Eraser</button>
+    <button id="clear">Clear</button>
+  </div>
+
+  <div class="canvas-wrap">
+    <canvas id="sand" width="600" height="600"></canvas>
+    <div class="hint"><b>Drag</b> to paint &nbsp;·&nbsp; Select a material above, then paint. Use the eraser to remove particles.</div>
+  </div>
+
+<script>
+(function () {
+  "use strict";
+
+  var W = 100;
+  var H = 100;
+  var CELL = 6; // 100 * 6 = 600 px
+
+  var EMPTY = 0, SAND = 1, WATER = 2, WALL = 3, ACID = 4;
+  var NAMES = ["empty", "sand", "water", "wall", "acid"];
+  var CODES = { empty: EMPTY, sand: SAND, water: WATER, wall: WALL, acid: ACID };
+
+  var grid = new Uint8Array(W * H);
+  var moved = new Uint8Array(W * H);
+
+  function idx(x, y) { return y * W + x; }
+  function inBounds(x, y) { return x >= 0 && x < W && y >= 0 && y < H; }
+  function randInt(n) { return Math.floor(Math.random() * n); }
+  function randomOrder() { return Math.random() < 0.5 ? [-1, 1] : [1, -1]; }
+
+  function getCell(x, y) {
+    if (!inBounds(x, y)) return WALL; // boundaries act solid
+    return grid[idx(x, y)];
+  }
+
+  function clearGrid() {
+    grid.fill(EMPTY);
+    moved.fill(0);
+  }
+
+  // Move single particle from (x,y) to (nx,ny) (both must be empty target).
+  function moveParticle(x, y, nx, ny) {
+    grid[idx(nx, ny)] = grid[idx(x, y)];
+    grid[idx(x, y)] = EMPTY;
+    moved[idx(x, y)] = 1;
+    moved[idx(nx, ny)] = 1;
+  }
+
+  // Swap particle at (x,y) with liquid at (nx,ny).
+  // Marking both as moved prevents the displaced liquid from being
+  // processed again this tick and bubbling upward through a column.
+  // On the next tick, bottom-up order lets the displaced liquid try to
+  // escape sideways before any sand above it can push it up again.
+  function swapParticles(x, y, nx, ny) {
+    var a = grid[idx(x, y)];
+    var b = grid[idx(nx, ny)];
+    grid[idx(x, y)] = b;
+    grid[idx(nx, ny)] = a;
+    moved[idx(x, y)] = 1;
+    moved[idx(nx, ny)] = 1;
+  }
+
+  function isLiquid(c) { return c === WATER || c === ACID; }
+
+  function stepSand(x, y) {
+    if (y + 1 >= H) return; // bottom row: solid boundary below
+    var below = grid[idx(x, y + 1)];
+    if (below === EMPTY) {
+      moveParticle(x, y, x, y + 1);
+      return;
+    }
+    if (isLiquid(below)) {
+      swapParticles(x, y, x, y + 1);
+      return;
+    }
+    // Blocked below: slide diagonally
+    var dirs = randomOrder();
+    for (var i = 0; i < 2; i++) {
+      var nx = x + dirs[i];
+      if (nx < 0 || nx >= W) continue;
+      var diag = grid[idx(nx, y + 1)];
+      if (diag === EMPTY) {
+        moveParticle(x, y, nx, y + 1);
+        return;
+      }
+      if (isLiquid(diag)) {
+        swapParticles(x, y, nx, y + 1);
+        return;
+      }
+    }
+  }
+
+  function stepWater(x, y) {
+    if (y + 1 < H && grid[idx(x, y + 1)] === EMPTY) {
+      moveParticle(x, y, x, y + 1);
+      return;
+    }
+    // Spread horizontally into empty cells
+    var dirs = randomOrder();
+    for (var i = 0; i < 2; i++) {
+      var nx = x + dirs[i];
+      if (nx < 0 || nx >= W) continue;
+      if (grid[idx(nx, y)] === EMPTY) {
+        moveParticle(x, y, nx, y);
+        return;
+      }
+    }
+  }
+
+  function stepAcid(x, y) {
+    // Dissolve sand / wall below or beside. Acid itself persists so
+    // repeated ticks continue to erode (satisfies "walls must erode").
+    var targets = [];
+    if (y + 1 < H) targets.push([x, y + 1]);
+    targets.push([x - 1, y]);
+    targets.push([x + 1, y]);
+    // Shuffle order so side vs below does not get systematic bias
+    for (var s = targets.length - 1; s > 0; s--) {
+      var j = randInt(s + 1);
+      var tmp = targets[s]; targets[s] = targets[j]; targets[j] = tmp;
+    }
+    var dissolvedAny = false;
+    for (var i = 0; i < targets.length; i++) {
+      var tx = targets[i][0], ty = targets[i][1];
+      if (!inBounds(tx, ty)) continue;
+      var c = grid[idx(tx, ty)];
+      if (c === SAND || c === WALL) {
+        grid[idx(tx, ty)] = EMPTY;
+        dissolvedAny = true;
+      }
+    }
+    if (dissolvedAny) {
+      // If below was just dissolved, acid can fall into it this step.
+      // Fall through to movement below.
+    }
+    if (y + 1 < H && grid[idx(x, y + 1)] === EMPTY) {
+      moveParticle(x, y, x, y + 1);
+      return;
+    }
+    var dirs = randomOrder();
+    for (var k = 0; k < 2; k++) {
+      var nx = x + dirs[k];
+      if (nx < 0 || nx >= W) continue;
+      if (grid[idx(nx, y)] === EMPTY) {
+        moveParticle(x, y, nx, y);
+        return;
+      }
+    }
+  }
+
+  function step() {
+    moved.fill(0);
+    // Bottom-row-up: a particle can only move into a row already processed,
+    // and moved flags prevent double-processing of newly moved particles.
+    for (var y = H - 1; y >= 0; y--) {
+      // Randomize horizontal scan order per row
+      var leftToRight = Math.random() < 0.5;
+      for (var xi = 0; xi < W; xi++) {
+        var x = leftToRight ? xi : (W - 1 - xi);
+        if (moved[idx(x, y)]) continue;
+        var c = grid[idx(x, y)];
+        if (c === SAND) stepSand(x, y);
+        else if (c === WATER) stepWater(x, y);
+        else if (c === ACID) stepAcid(x, y);
+        // WALL and EMPTY never move
+      }
+    }
+  }
+
+  function tick(n) {
+    if (typeof n !== "number" || !isFinite(n)) n = 1;
+    n = Math.floor(n);
+    for (var i = 0; i < n; i++) step();
+    draw();
+  }
+
+  function get(x, y) {
+    if (!inBounds(x, y)) return "empty";
+    return NAMES[grid[idx(x, y)]];
+  }
+
+  function set(x, y, material) {
+    if (!inBounds(x, y)) return;
+    var code = CODES[material];
+    if (code === undefined) return;
+    grid[idx(x, y)] = code;
+  }
+
+  // ---- Rendering ----
+  var canvas = document.getElementById("sand");
+  canvas.width = W * CELL;
+  canvas.height = H * CELL;
+  var ctx = canvas.getContext("2d");
+
+  // Pre-rendered colours per cell (with slight variation for sand)
+  var COLORS = {
+    empty: [5, 7, 10, 255],
+    sand: [232, 198, 106, 255],
+    water: [58, 160, 255, 255],
+    wall: [139, 147, 163, 255],
+    acid: [88, 255, 106, 255]
+  };
+
+  var imgData = ctx.createImageData(W * CELL, H * CELL);
+
+  function draw() {
+    var data = imgData.data;
+    for (var y = 0; y < H; y++) {
+      for (var x = 0; x < W; x++) {
+        var c = grid[idx(x, y)];
+        var col = COLORS[NAMES[c]];
+        // Slight per-cell variation for sand / water to feel alive
+        var jitter = 0;
+        if (c === SAND) {
+          var v = ((x * 31 + y * 17) % 13) - 6;
+          jitter = v;
+        } else if (c === WATER) {
+          var v2 = ((x * 13 + y * 29) % 11) - 5;
+          jitter = v2;
+        }
+        for (var py = 0; py < CELL; py++) {
+          var rowStart = ((y * CELL + py) * W * CELL + x * CELL) * 4;
+          for (var px = 0; px < CELL; px++) {
+            var o = rowStart + px * 4;
+            data[o] = Math.max(0, Math.min(255, col[0] + jitter));
+            data[o + 1] = Math.max(0, Math.min(255, col[1] + jitter));
+            data[o + 2] = Math.max(0, Math.min(255, col[2] + jitter));
+            data[o + 3] = 255;
+          }
+        }
+      }
+    }
+    ctx.putImageData(imgData, 0, 0);
+  }
+
+  // ---- Public API ----
+  window.sim = {
+    w: W,
+    h: H,
+    tick: tick,
+    get: get,
+    set: set,
+    clear: function () { clearGrid(); draw(); }
+  };
+
+  // ---- UI ----
+  var selected = "sand";
+  var buttons = Array.prototype.slice.call(document.querySelectorAll("[data-mat]"));
+
+  function selectMaterial(mat) {
+    selected = mat;
+    buttons.forEach(function (btn) {
+      btn.classList.toggle("active", btn.getAttribute("data-mat") === mat);
+    });
+  }
+
+  buttons.forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      selectMaterial(btn.getAttribute("data-mat"));
+    });
+  });
+
+  var clearBtn = document.getElementById("clear");
+  clearBtn.addEventListener("click", function () {
+    window.sim.clear();
+  });
+
+  function paintAt(clientX, clientY) {
+    var rect = canvas.getBoundingClientRect();
+    var scaleX = W / rect.width;
+    var scaleY = H / rect.height;
+    var gx = Math.floor((clientX - rect.left) * scaleX);
+    var gy = Math.floor((clientY - rect.top) * scaleY);
+    var radius = (selected === "wall" || selected === "empty") ? 3 : 2;
+    for (var dy = -radius; dy <= radius; dy++) {
+      for (var dx = -radius; dx <= radius; dx++) {
+        if (dx * dx + dy * dy > radius * radius) continue;
+        window.sim.set(gx + dx, gy + dy, selected);
+      }
+    }
+    draw();
+  }
+
+  var painting = false;
+  function onDown(e) {
+    painting = true;
+    if (e.cancelable) e.preventDefault();
+    paintAt(e.clientX, e.clientY);
+  }
+  function onMove(e) {
+    if (!painting) return;
+    if (e.cancelable) e.preventDefault();
+    paintAt(e.clientX, e.clientY);
+  }
+  function onUp() { painting = false; }
+
+  canvas.addEventListener("mousedown", onDown);
+  window.addEventListener("mousemove", onMove);
+  window.addEventListener("mouseup", onUp);
+  canvas.addEventListener("touchstart", function (e) {
+    painting = true;
+    var t = e.touches[0];
+    if (t) paintAt(t.clientX, t.clientY);
+    e.preventDefault();
+  }, { passive: false });
+  canvas.addEventListener("touchmove", function (e) {
+    if (!painting) return;
+    var t = e.touches[0];
+    if (t) paintAt(t.clientX, t.clientY);
+    e.preventDefault();
+  }, { passive: false });
+  canvas.addEventListener("touchend", onUp);
+  canvas.addEventListener("touchcancel", onUp);
+  canvas.addEventListener("contextmenu", function (e) { e.preventDefault(); });
+
+  // Animation loop
+  draw();
+  (function loop() {
+    step();
+    draw();
+    requestAnimationFrame(loop);
+  })();
+})();
+</script>
+</body>
+</html>

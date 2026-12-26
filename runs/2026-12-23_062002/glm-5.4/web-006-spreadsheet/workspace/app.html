@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mini Spreadsheet</title>
+<style>
+  :root { --border:#cbd5e1; --head:#eef2f6; --accent:#2563eb; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; background:#f1f5f9; color:#1e293b; }
+  #app { min-width: 600px; min-height: 400px; padding: 16px 18px 24px; }
+  .toolbar { display:flex; align-items:center; gap:14px; flex-wrap:wrap; margin:0 0 12px; }
+  .toolbar h1 { font-size:17px; margin:0; letter-spacing:.2px; }
+  .hint { font-size:12px; color:#64748b; }
+  .hint code { background:#e2e8f0; border-radius:3px; padding:0 4px; font-size:11px; }
+  #export { margin-left:auto; font:inherit; font-size:13px; font-weight:600; padding:7px 16px; border:1px solid var(--accent); border-radius:6px; background:var(--accent); color:#fff; cursor:pointer; }
+  #export:hover { background:#1d4ed8; }
+  #export:active { transform:translateY(1px); }
+  .sheet { display:grid; grid-template-columns:38px repeat(10, minmax(52px, 1fr)); gap:1px; min-width:620px; background:var(--border); border:1px solid var(--border); border-radius:6px; overflow:hidden; }
+  .corner, .colhead, .rowhead { background:var(--head); color:#475569; font-size:12px; font-weight:600; display:flex; align-items:center; justify-content:center; user-select:none; }
+  .corner { background:#e2e8f0; }
+  .colhead, .rowhead { height:28px; }
+  input.cell { border:0; border-radius:0; width:100%; min-width:0; height:30px; padding:4px 7px; font:inherit; font-size:13px; background:#fff; color:inherit; text-align:left; }
+  input.cell.num { text-align:right; font-variant-numeric:tabular-nums; }
+  input.cell.err { color:#dc2626; font-weight:600; }
+  input.cell:focus { outline:2px solid var(--accent); outline-offset:-2px; position:relative; z-index:1; background:#fff; }
+  .csvwrap { margin-top:14px; max-width:760px; }
+  .csvwrap label { display:block; font-size:12px; font-weight:600; color:#475569; margin-bottom:5px; }
+  #csv { display:block; width:100%; height:112px; padding:8px 10px; font:12px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; color:#0f172a; background:#fff; border:1px solid var(--border); border-radius:6px; resize:vertical; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div class="toolbar">
+    <h1>Mini Spreadsheet</h1>
+    <span class="hint">Formulas start with <code>=</code> &mdash; e.g. <code>=2+3*4</code>, <code>=(2+3)*4</code>, <code>=A1*2+B2</code></span>
+    <button id="export" type="button">Export CSV</button>
+  </div>
+  <div class="sheet" id="grid"></div>
+  <div class="csvwrap">
+    <label for="csv">CSV export (computed values, one line per row)</label>
+    <textarea id="csv" spellcheck="false"></textarea>
+  </div>
+</div>
+<script>
+(function () {
+  "use strict";
+
+  var COLS = ["A","B","C","D","E","F","G","H","I","J"];
+  var ROWS = 10;
+  var allKeys = [];
+  for (var r = 1; r <= ROWS; r++) {
+    for (var c = 0; c < COLS.length; c++) allKeys.push(COLS[c] + r);
+  }
+
+  var state = Object.create(null);   // key -> raw text
+  var cache = Object.create(null);   // key -> computed value
+  var inputs = Object.create(null);  // key -> <input> element
+  var visiting = new Set();           // cells currently being evaluated (cycle detection)
+  var ERR = { code: "#ERR" };
+  var CYCLE = { code: "#CYCLE" };
+
+  function isCell(k) { return /^[A-J](10|[1-9])$/.test(k); }
+  function norm(k) { return String(k).trim().toUpperCase(); }
+
+  /* ---------- formula parser / evaluator ---------- */
+  var src = "", pos = 0;
+
+  function skipWs() { while (pos < src.length && /\s/.test(src[pos])) pos++; }
+
+  function parseExpr() {
+    var v = parseTerm();
+    for (;;) {
+      skipWs();
+      if (src[pos] === "+") { pos++; v += parseTerm(); }
+      else if (src[pos] === "-") { pos++; v -= parseTerm(); }
+      else return v;
+    }
+  }
+
+  function parseTerm() {
+    var v = parseFactor();
+    for (;;) {
+      skipWs();
+      if (src[pos] === "*") { pos++; v *= parseFactor(); }
+      else if (src[pos] === "/") { pos++; var d = parseFactor(); if (d === 0) throw ERR; v /= d; }
+      else return v;
+    }
+  }
+
+  function parseFactor() {
+    skipWs();
+    var ch = src[pos];
+    if (ch === "+") { pos++; return parseFactor(); }
+    if (ch === "-") { pos++; return -parseFactor(); }
+    if (ch === "(") {
+      pos++;
+      var v = parseExpr();
+      skipWs();
+      if (src[pos] !== ")") throw ERR;
+      pos++;
+      return v;
+    }
+    if ((ch >= "0" && ch <= "9") || ch === ".") {
+      var m = /^(?:\d+(?:\.\d*)?|\.\d+)/.exec(src.slice(pos));
+      pos += m[0].length;
+      return parseFloat(m[0]);
+    }
+    var rm = /^[A-Za-z]+[0-9]+/.exec(src.slice(pos));
+    if (rm) {
+      pos += rm[0].length;
+      var ref = rm[0].toUpperCase();
+      if (!isCell(ref)) throw ERR;   // reference to a non-cell
+      return refVal(ref);
+    }
+    throw ERR;                        // bad token / syntax
+  }
+
+  function refVal(key) {
+    if (visiting.has(key)) throw CYCLE;
+    var v = val(key);
+    if (v.t === "err") throw (v.code === "#CYCLE" ? CYCLE : ERR);
+    if (v.t === "empty") return 0;    // empty cells count as 0 inside formulas
+    if (v.t === "num") return v.n;
+    throw ERR;                        // non-numeric text used inside a formula
+  }
+
+  /* ---------- cell evaluation ---------- */
+  function val(key) {
+    if (key in cache) return cache[key];
+    var raw = state[key] === undefined ? "" : state[key];
+    var trimmed = raw.trim();
+    if (trimmed === "") return (cache[key] = { t: "empty" });
+
+    if (raw.charAt(0) === "=") {
+      visiting.add(key);
+      var out;
+      try {
+        src = raw.slice(1);
+        pos = 0;
+        var n = parseExpr();
+        skipWs();
+        if (pos !== src.length) throw ERR;              // trailing garbage
+        if (typeof n !== "number" || !isFinite(n)) throw ERR;
+        out = { t: "num", n: n };
+      } catch (e) {
+        out = { t: "err", code: (e === CYCLE) ? "#CYCLE" : "#ERR" };
+      } finally {
+        visiting.delete(key);
+      }
+      return (cache[key] = out);
+    }
+
+    var num = Number(trimmed);
+    if (!Number.isNaN(num) && Number.isFinite(num)) return (cache[key] = { t: "num", n: num });
+    return (cache[key] = { t: "text", s: raw });         // plain text displays as itself
+  }
+
+  function displayStr(v) {
+    if (v.t === "num") return String(v.n);
+    if (v.t === "text") return v.s;
+    if (v.t === "err") return v.code;
+    return "";
+  }
+
+  /* ---------- recalculation + DOM sync ---------- */
+  function recalc() {
+    cache = Object.create(null);
+    for (var i = 0; i < allKeys.length; i++) val(allKeys[i]);
+    for (var j = 0; j < allKeys.length; j++) {
+      var k = allKeys[j], el = inputs[k], v = cache[k];
+      if (el && document.activeElement !== el) {
+        el.value = displayStr(v);
+        el.classList.toggle("num", v.t === "num");
+        el.classList.toggle("err", v.t === "err");
+      }
+    }
+  }
+
+  /* ---------- build the grid ---------- */
+  var grid = document.getElementById("grid");
+  var corner = document.createElement("div");
+  corner.className = "corner";
+  corner.setAttribute("aria-hidden", "true");
+  grid.appendChild(corner);
+
+  for (var ci = 0; ci < COLS.length; ci++) {
+    var ch = document.createElement("div");
+    ch.className = "colhead";
+    ch.textContent = COLS[ci];
+    grid.appendChild(ch);
+  }
+
+  for (var rw = 1; rw <= ROWS; rw++) {
+    var rh = document.createElement("div");
+    rh.className = "rowhead";
+    rh.textContent = String(rw);
+    grid.appendChild(rh);
+    for (var cj = 0; cj < COLS.length; cj++) {
+      (function (key) {
+        var inp = document.createElement("input");
+        inp.type = "text";
+        inp.id = "cell-" + key;
+        inp.className = "cell";
+        inp.setAttribute("aria-label", "Cell " + key);
+        inp.spellcheck = false;
+        inp.autocomplete = "off";
+
+        inp.addEventListener("focus", function () {
+          // show raw text for editing
+          inp.value = state[key] === undefined ? "" : state[key];
+          inp.classList.remove("err");
+          inp.classList.remove("num");
+        });
+        inp.addEventListener("blur", function () {
+          // clicking away commits
+          state[key] = inp.value;
+          recalc();
+        });
+        inp.addEventListener("keydown", function (e) {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            state[key] = inp.value;  // Enter commits
+            inp.blur();
+          }
+        });
+
+        grid.appendChild(inp);
+        inputs[key] = inp;
+      })(COLS[cj] + rw);
+    }
+  }
+
+  /* ---------- CSV export ---------- */
+  function csvField(s) {
+    return /[",\r\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+  }
+
+  document.getElementById("export").addEventListener("click", function () {
+    recalc();
+    var lines = [];
+    for (var r2 = 1; r2 <= ROWS; r2++) {
+      var row = [];
+      for (var c2 = 0; c2 < COLS.length; c2++) {
+        row.push(csvField(displayStr(cache[COLS[c2] + r2])));
+      }
+      lines.push(row.join(","));
+    }
+    document.getElementById("csv").value = lines.join("\n");
+  });
+
+  /* ---------- scripting API ---------- */
+  window.sheet = {
+    set: function (key, text) {
+      key = norm(key);
+      if (!isCell(key)) throw new RangeError("Invalid cell reference: " + key);
+      state[key] = String(text);
+      recalc();
+    },
+    get: function (key) {
+      key = norm(key);
+      if (!isCell(key)) throw new RangeError("Invalid cell reference: " + key);
+      return displayStr(val(key));
+    },
+    raw: function (key) {
+      key = norm(key);
+      if (!isCell(key)) throw new RangeError("Invalid cell reference: " + key);
+      return state[key] === undefined ? "" : state[key];
+    }
+  };
+
+  recalc();
+})();
+</script>
+</body>
+</html>

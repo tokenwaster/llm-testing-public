@@ -12,6 +12,43 @@ def test_429_is_its_own_kind_and_retryable():
     assert e.retryable is True
 
 
+def test_credit_hold_recovers_without_dropping_the_model(tmp_path, monkeypatch):
+    from harness.adapters import ChatResult, _classify_stream_error
+    error = _classify_http(402, '{"error":{"metadata":{"reason":"in_flight_budget_exhausted"}}}',
+                           {"Retry-After": "7"})
+    assert error.retryable and error.kind == "rate_limit"
+    truncated = '{"error":{"message":"This request would exceed your available credits given your current in-flight requests.'
+    assert _classify_http(402, truncated).kind == "rate_limit"
+    assert _classify_stream_error({"code": 402, "metadata": {
+        "reason": "in_flight_budget_exhausted"}}).kind == "rate_limit"
+    assert not _classify_http(402, '{"error":{"message":"insufficient credits"}}').retryable
+    attempts, waits = [], []
+
+    class Hold:
+        def chat(self, *args, **kwargs):
+            if not attempts:
+                raise error
+            return ChatResult(text="ok", total_ms=1)
+
+    actor = _runner(tmp_path, Hold(), monkeypatch)
+    monkeypatch.setattr(runner.time, "sleep", waits.append)
+    assert actor._chat_with_retries(tmp_path, _task(), [], "", None, attempts).text == "ok"
+    assert waits == [7] and len(attempts) == 2
+
+
+def test_persistent_credit_hold_is_bounded_and_unscored(tmp_path, monkeypatch):
+    class Hold:
+        def chat(self, *args, **kwargs):
+            raise _classify_http(402, '{"error":{"message":"This request would exceed your '
+                                 'available credits given your current in-flight requests."}}')
+
+    attempts = []
+    actor = _runner(tmp_path, Hold(), monkeypatch)
+    with pytest.raises(runner.RateLimited):
+        actor._chat_with_retries(tmp_path, _task(), [], "", None, attempts)
+    assert len(attempts) == 2 and not (tmp_path / "score.json").exists()
+
+
 def test_5xx_and_auth_are_unchanged():
     assert _classify_http(503, "boom", {}).kind == "api"
     assert _classify_http(500, "boom", {}).retryable is True
@@ -161,3 +198,57 @@ def test_timeout_always_retries(tmp_path, monkeypatch):
     task = SimpleNamespace(id="never-probed", max_retries=1, timeout_s=10)
     assert r._chat_with_retries(tmp_path, task, [], "", None, []) is None
     assert r.adapter.calls == 2, "an unprobed timeout must still get its retry"
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_reservation_retry_is_local_to_the_rejected_turn(tmp_path, monkeypatch, stream):
+    import httpx
+    from harness.adapters import OpenAICompatAdapter
+    from harness.registry import Model
+
+    model = Model(name="gpt-oss-120b", provider="openai", model="openai/gpt-oss-120b",
+                  base_url="https://openrouter.ai/api/v1", stream=stream,
+                  temperature=None, max_tokens=65536)
+    actor = runner.TaskRunner(tmp_path, model, OpenAICompatAdapter(model))
+    sent = []
+
+    def reply(method, url, **kwargs):
+        import json
+        sent.append(kwargs["json"])
+        request = httpx.Request(method, url)
+        if len(sent) == 1:
+            return httpx.Response(400, request=request, json={"error": {"message":
+                "This endpoint's maximum context length is 131072 tokens. However, "
+                "you requested about 195349 tokens (129813 of text input, 65536 in the output)."}})
+        data = {"choices": [{"delta" if stream else "message": {"content": "ANSWER: 1"},
+                             "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 129813, "completion_tokens": 4}}
+        return httpx.Response(200, request=request, text="data: " + json.dumps(data)
+                              if stream else json.dumps(data))
+
+    from contextlib import nullcontext
+    monkeypatch.setattr(httpx, "post", lambda url, **kw: reply("POST", url, **kw))
+    monkeypatch.setattr(httpx, "stream", lambda *a, **kw: nullcontext(reply(*a, **kw)))
+    attempts = []
+    for _ in range(2):
+        result = actor._chat_with_retries(tmp_path, _task(), [{"role": "user", "content": "x"}],
+                                          "sys", None, attempts)
+        assert result and result.text == "ANSWER: 1"
+    assert [p["max_tokens"] for p in sent] == [65536, 1259, 65536]
+    assert sent[0]["messages"] == sent[1]["messages"]
+    assert len(attempts) == 3 and attempts[1]["max_tokens_used"] == 1259
+    assert model.max_tokens == 65536
+
+
+def test_no_reservation_retry_without_a_proven_smaller_positive_budget():
+    from harness.adapters import OpenAICompatAdapter
+    from harness.registry import Model
+
+    model = Model(name="m", provider="openai", model="x", max_tokens=65536)
+    adapter = OpenAICompatAdapter(model)
+    for prompt, output, total in [(131072, 65536, 196608), (150000, 65536, 215536),
+                                  (1000, 65536, 66536), (129813, 65536, 200000),
+                                  (129813, 32768, 162581)]:
+        msg = ("HTTP 400: maximum context length is 131072 tokens. However, "
+               f"you requested about {total} tokens ({prompt} of text input, {output} in the output)")
+        assert adapter.reservation_retry(msg) is None
+    assert adapter.reservation_retry("HTTP 400: too many tokens") is None

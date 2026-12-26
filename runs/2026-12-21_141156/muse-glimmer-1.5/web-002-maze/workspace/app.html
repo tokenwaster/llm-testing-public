@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Maze Discovery Bots</title>
+<style>
+  body{font-family:system-ui,Arial,sans-serif;background:#111827;color:#f9fafb;margin:0;padding:20px;text-align:center}
+  h1{margin:6px 0 12px}
+  .hud{display:flex;gap:16px;justify-content:center;align-items:center;flex-wrap:wrap;margin:10px 0 14px;font-size:18px}
+  .hud b{color:#fbbf24}
+  button{padding:8px 18px;font-size:16px;border-radius:8px;border:0;cursor:pointer;background:#38bdf8;color:#082f49;font-weight:700}
+  button:hover{background:#7dd3fc}
+  #playBtn{background:#34d399;color:#052e16}
+  #maze{display:flex;justify-content:center}
+  canvas{background:#f8fafc;border:3px solid #e5e7eb;border-radius:8px;width:460px;height:460px;max-width:95vw;max-height:95vw}
+  p{color:#d1d5db}
+</style>
+</head>
+<body>
+<h1>Maze Discovery — 24 Exploring Bots</h1>
+<div class="hud">
+  <span>Completed: <b id="completed">0</b> / 24</span>
+  <span>Timer: <b id="timer">0</b> ticks</span>
+  <button id="reset" type="button">Reset</button>
+  <button id="playBtn" type="button">Play</button>
+</div>
+<div id="maze"><canvas id="board" width="460" height="460"></canvas></div>
+<p>Each bot knows only its current cell, explores by DFS/Tremaux backtracking, and never re-explores a dead branch.</p>
+<script>
+(function(){
+  "use strict";
+  const ROWS = 21, COLS = 21, NBOTS = 24, SIZE = 460;
+  const canvas = document.getElementById('board');
+  const ctx = canvas.getContext('2d');
+  const completedEl = document.getElementById('completed');
+  const timerEl = document.getElementById('timer');
+  const resetBtn = document.getElementById('reset');
+  const playBtn = document.getElementById('playBtn');
+
+  const DIRS = [
+    {k:'n', dr:-1, dc:0},
+    {k:'e', dr: 0, dc: 1},
+    {k:'s', dr: 1, dc: 0},
+    {k:'w', dr: 0, dc:-1}
+  ];
+  const OPP = {n:'s', s:'n', e:'w', w:'e'};
+
+  function mulberry32(seed){
+    let a = (seed >>> 0) || 1;
+    return function(){
+      a |= 0; a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  function shuffled(arr, rng){
+    const a = arr.slice();
+    for(let i=a.length-1;i>0;i--){
+      const j = Math.floor(rng()*(i+1));
+      const t=a[i]; a[i]=a[j]; a[j]=t;
+    }
+    return a;
+  }
+
+  let grid = []; // grid[r][c] = {n,e,s,w}
+  let bots = [];
+  let elapsed = 0;
+  let allDone = false;
+  let playTimer = null;
+
+  function generateMaze(seed){
+    const rng = mulberry32(seed);
+    grid = [];
+    for(let r=0;r<ROWS;r++){
+      const row=[];
+      for(let c=0;c<COLS;c++) row.push({n:true,e:true,s:true,w:true});
+      grid.push(row);
+    }
+    const visited = new Array(ROWS*COLS).fill(false);
+    const stack = [{r:0,c:0}];
+    visited[0]=true;
+    while(stack.length){
+      const cur = stack[stack.length-1];
+      const neigh = [];
+      for(const d of DIRS){
+        const nr=cur.r+d.dr, nc=cur.c+d.dc;
+        if(nr>=0&&nr<ROWS&&nc>=0&&nc<COLS&&!visited[nr*COLS+nc]) neigh.push(d);
+      }
+      if(!neigh.length){ stack.pop(); continue; }
+      const d = neigh[Math.floor(rng()*neigh.length)];
+      const nr=cur.r+d.dr, nc=cur.c+d.dc;
+      grid[cur.r][cur.c][d.k]=false;
+      grid[nr][nc][OPP[d.k]]=false;
+      visited[nr*COLS+nc]=true;
+      stack.push({r:nr,c:nc});
+    }
+    // Per-bot exploration preferences (seeded, distinct)
+    const prefs = [];
+    for(let i=0;i<NBOTS;i++){
+      prefs.push(shuffled(DIRS.map(d=>d.k), rng));
+    }
+    return prefs;
+  }
+
+  function makeBots(prefs){
+    const arr=[];
+    for(let i=0;i<NBOTS;i++){
+      const color = 'hsl('+Math.round(i*(360/NBOTS))+',85%,55%)';
+      arr.push({
+        path:[{r:0,c:0}],
+        deadEnds:[],
+        finishTick:null,
+        color:color,
+        _pref:prefs[i],
+        _visited:new Set(['0,0']),
+        _stack:[{r:0,c:0}],
+        _render:{r:0,c:0}
+      });
+    }
+    return arr;
+  }
+
+  function updateHUD(){
+    let done=0;
+    for(const b of bots) if(b.finishTick!==null) done++;
+    completedEl.textContent = String(done);
+    timerEl.textContent = String(elapsed);
+  }
+
+  function degree(r,c){
+    const w=grid[r][c]; let d=0;
+    if(!w.n)d++; if(!w.e)d++; if(!w.s)d++; if(!w.w)d++;
+    return d;
+  }
+
+  function stepBot(bot, tickNum){
+    if(bot.finishTick!==null) return;
+    const cur = bot.path[bot.path.length-1];
+    if(cur.r===ROWS-1 && cur.c===COLS-1){ bot.finishTick=tickNum; return; }
+
+    // Sense only the walls of the current cell (local knowledge).
+    const walls = grid[cur.r][cur.c];
+    let next = null;
+    for(const k of bot._pref){
+      if(walls[k]) continue;
+      const d = DIRS.find(x=>x.k===k);
+      const nr=cur.r+d.dr, nc=cur.c+d.dc;
+      if(nr<0||nr>=ROWS||nc<0||nc>=COLS) continue;
+      if(!bot._visited.has(nr+','+nc)){ next={r:nr,c:nc}; break; }
+    }
+    if(next){
+      bot._visited.add(next.r+','+next.c);
+      bot._stack.push(next);
+      bot.path.push({r:next.r,c:next.c});
+      if(next.r===ROWS-1 && next.c===COLS-1) bot.finishTick=tickNum;
+      return;
+    }
+    // No unvisited passage: dead end / exhausted branch -> backtrack.
+    const isDeadEnd = degree(cur.r,cur.c)===1 && !(cur.r===0&&cur.c===0) && !(cur.r===ROWS-1&&cur.c===COLS-1);
+    if(isDeadEnd && !bot.deadEnds.some(p=>p.r===cur.r&&p.c===cur.c)){
+      bot.deadEnds.push({r:cur.r,c:cur.c});
+    }
+    if(bot._stack.length>1){
+      bot._stack.pop();
+      const parent = bot._stack[bot._stack.length-1];
+      bot.path.push({r:parent.r,c:parent.c});
+      if(parent.r===ROWS-1 && parent.c===COLS-1) bot.finishTick=tickNum;
+    }
+    // If stack length is 1, we are at spawn and everything reachable
+    // has been explored; exit is in a perfect maze, so this should not
+    // happen before reaching the exit.
+  }
+
+  function doTick(n){
+    if(!Number.isFinite(n) || n<=0) return;
+    n = Math.floor(n);
+    for(let i=0;i<n;i++){
+      if(allDone) break;
+      // If all already finished, freeze elapsed.
+      let anyLeft=false;
+      for(const b of bots) if(b.finishTick===null) anyLeft=true;
+      if(!anyLeft){ allDone=true; break; }
+      elapsed++;
+      for(const b of bots) stepBot(b, elapsed);
+      if(bots.every(b=>b.finishTick!==null)) allDone=true;
+    }
+    updateHUD();
+  }
+
+  function reset(seed){
+    stopPlay();
+    if(typeof seed !== 'number' || !Number.isFinite(seed)){
+      seed = (Date.now() ^ (Math.random()*1e9)) >>> 0;
+    }
+    seed = seed>>>0 || 1;
+    const prefs = generateMaze(seed);
+    bots = makeBots(prefs);
+    elapsed = 0;
+    allDone = false;
+    updateHUD();
+    draw();
+  }
+
+  function startPlay(){
+    if(playTimer) return;
+    playBtn.textContent='Pause';
+    playTimer = setInterval(()=>{ if(allDone){ stopPlay(); return; } doTick(1); }, 90);
+  }
+  function stopPlay(){
+    if(playTimer){ clearInterval(playTimer); playTimer=null; }
+    playBtn.textContent='Play';
+  }
+  playBtn.addEventListener('click', ()=>{ playTimer ? stopPlay() : startPlay(); });
+  resetBtn.addEventListener('click', ()=>reset());
+
+  function draw(){
+    const cs = SIZE / COLS;
+    ctx.fillStyle = '#f8fafc';
+    ctx.fillRect(0,0,SIZE,SIZE);
+    ctx.strokeStyle = '#111827';
+    ctx.lineWidth = 3;
+    ctx.lineCap = 'square';
+    for(let r=0;r<ROWS;r++){
+      for(let c=0;c<COLS;c++){
+        const w=grid[r][c];
+        const x=c*cs, y=r*cs;
+        ctx.beginPath();
+        if(w.n){ ctx.moveTo(x,y); ctx.lineTo(x+cs,y); }
+        if(w.s){ ctx.moveTo(x,y+cs); ctx.lineTo(x+cs,y+cs); }
+        if(w.w){ ctx.moveTo(x,y); ctx.lineTo(x,y+cs); }
+        if(w.e){ ctx.moveTo(x+cs,y); ctx.lineTo(x+cs,y+cs); }
+        ctx.stroke();
+      }
+    }
+    // Spawn and exit markers
+    ctx.fillStyle='#22c55e';
+    ctx.fillRect(2,2,cs-4,cs-4);
+    ctx.fillStyle='#ef4444';
+    ctx.fillRect((COLS-1)*cs+2,(ROWS-1)*cs+2,cs-4,cs-4);
+    // Bots: smooth interpolation toward current cell centre.
+    for(const b of bots){
+      const target = b.path[b.path.length-1];
+      const dr = target.r - b._render.r;
+      const dc = target.c - b._render.c;
+      const dist = Math.hypot(dr,dc);
+      if(dist > 1.6){ b._render.r=target.r; b._render.c=target.c; }
+      else { b._render.r += dr*0.22; b._render.c += dc*0.22; }
+      const x = (b._render.c+0.5)*cs;
+      const y = (b._render.r+0.5)*cs;
+      ctx.beginPath();
+      ctx.arc(x,y,Math.max(3,cs*0.30),0,Math.PI*2);
+      ctx.fillStyle=b.color;
+      ctx.fill();
+      ctx.lineWidth=1.5; ctx.strokeStyle='#ffffff'; ctx.stroke();
+    }
+  }
+  function loop(){
+    draw();
+    requestAnimationFrame(loop);
+  }
+
+  window.game = {
+    tick:function(n){ doTick(n===undefined?1:n); },
+    reset:function(seed){ reset(seed); },
+    get elapsed(){ return elapsed; },
+    set elapsed(v){ elapsed=v; },
+    get size(){ return {rows:ROWS, cols:COLS}; },
+    get spawn(){ return {r:0,c:0}; },
+    get exit(){ return {r:ROWS-1,c:COLS-1}; },
+    walls:function(r,c){
+      if(r<0||r>=ROWS||c<0||c>=COLS) return {n:true,e:true,s:true,w:true};
+      const w=grid[r][c];
+      return {n:w.n,e:w.e,s:w.s,w:w.w};
+    },
+    get bots(){ return bots; }
+  };
+
+  reset(12345);
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>

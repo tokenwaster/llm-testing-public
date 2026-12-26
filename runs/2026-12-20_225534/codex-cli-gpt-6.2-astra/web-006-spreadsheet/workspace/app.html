@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mini Spreadsheet</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 24px; background: #eef3f1; color: #18382f; font: 15px system-ui, sans-serif; }
+  main { min-width: 600px; max-width: 1120px; min-height: 400px; margin: auto; padding: 24px; background: white; border: 1px solid #cad8d2; border-radius: 12px; }
+  header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 20px; }
+  h1 { margin: 0; font-size: 26px; }
+  button { padding: 9px 16px; border: 0; border-radius: 6px; background: #17664e; color: white; font: inherit; cursor: pointer; }
+  button:hover { background: #104f3c; }
+  table { width: 100%; table-layout: fixed; border-collapse: collapse; }
+  col:first-child { width: 38px; }
+  th, td { padding: 0; border: 1px solid #cad8d2; }
+  th { height: 32px; background: #e8f0ec; font-size: 13px; }
+  input { display: block; width: 100%; height: 34px; padding: 0 6px; border: 0; border-radius: 0; color: #18382f; font: 14px ui-monospace, monospace; }
+  input:focus { outline: 2px solid #218663; outline-offset: -2px; background: #f3fcf7; }
+  label { display: block; margin: 20px 0 6px; font-weight: 600; }
+  textarea { width: 100%; padding: 8px; border: 1px solid #cad8d2; border-radius: 5px; font: 13px ui-monospace, monospace; resize: vertical; }
+</style>
+</head>
+<body>
+<main>
+  <header><h1>Mini Spreadsheet</h1><button id="export" type="button">Export CSV</button></header>
+  <table aria-label="Spreadsheet"><colgroup><col><col span="10"></colgroup><thead></thead><tbody></tbody></table>
+  <label for="csv">CSV output</label>
+  <textarea id="csv" rows="4" readonly spellcheck="false" wrap="off"></textarea>
+</main>
+<script>
+"use strict";
+const columns = [..."ABCDEFGHIJ"];
+const cells = new Map();
+let editing = null;
+
+function compile(source) {
+  const tokens = source.match(/[A-Za-z_][A-Za-z_0-9]*|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|[^\s]/g) || [];
+  let pos = 0;
+  function fail() { throw new Error("Invalid formula"); }
+  function atom() {
+    const t = tokens[pos++];
+    if (t === "(") {
+      const node = sum();
+      if (tokens[pos++] !== ")") fail();
+      return node;
+    }
+    if (t === "+" || t === "-") {
+      const operand = atom();
+      return read => (t === "-" ? -1 : 1) * operand(read);
+    }
+    if (t && /^[\d.]/.test(t) && !Number.isNaN(Number(t))) return () => Number(t);
+    if (t && cells.has(t.toUpperCase())) return read => read(t.toUpperCase());
+    fail();
+  }
+  function product() {
+    let node = atom();
+    while (tokens[pos] === "*" || tokens[pos] === "/") {
+      const op = tokens[pos++], left = node, right = atom();
+      node = read => op === "*" ? left(read) * right(read) : left(read) / right(read);
+    }
+    return node;
+  }
+  function sum() {
+    let node = product();
+    while (tokens[pos] === "+" || tokens[pos] === "-") {
+      const op = tokens[pos++], left = node, right = product();
+      node = read => op === "+" ? left(read) + right(read) : left(read) - right(read);
+    }
+    return node;
+  }
+  const result = sum();
+  if (pos !== tokens.length) fail();
+  return result;
+}
+
+function recalculate() {
+  const cache = new Map(), active = new Set();
+  function visit(id) {
+    if (active.has(id)) return "#CYCLE";
+    if (cache.has(id)) return cache.get(id);
+    const {raw, formula} = cells.get(id);
+    let value = raw;
+    if (raw.startsWith("=")) {
+      let cycle = false;
+      active.add(id);
+      try {
+        const number = formula(ref => {
+          const result = visit(ref);
+          if (result === "#CYCLE" && cells.get(ref).formula) cycle = true;
+          return Number(result);
+        });
+        value = cycle ? "#CYCLE" : Number.isFinite(number) ? String(number) : "#ERR";
+      } catch { value = "#ERR"; }
+      active.delete(id);
+    }
+    cache.set(id, value);
+    return value;
+  }
+  for (const [id, cell] of cells) {
+    // A fresh traversal detects cycles even in branches shared by several formulas.
+    const value = visit(id);
+    cell.input.value = id === editing ? cell.raw : value;
+    cell.computed = value;
+  }
+}
+
+function set(id, text) {
+  const cell = cells.get(id);
+  cell.raw = String(text);
+  cell.formula = null;
+  if (cell.raw.startsWith("=")) {
+    try { cell.formula = compile(cell.raw.slice(1)); } catch { /* Invalid syntax. */ }
+  }
+  recalculate();
+}
+
+function heading(row, text, scope) {
+  const th = document.createElement("th");
+  th.scope = scope;
+  th.textContent = text;
+  row.append(th);
+}
+const topRow = document.querySelector("thead").insertRow();
+topRow.append(document.createElement("td"));
+columns.forEach(col => heading(topRow, col, "col"));
+for (let r = 1; r <= 10; r++) {
+  const row = document.querySelector("tbody").insertRow();
+  heading(row, r, "row");
+  for (const col of columns) {
+    const id = col + r, input = document.createElement("input");
+    input.id = "cell-" + id;
+    input.setAttribute("aria-label", id);
+    input.autocomplete = "off";
+    input.spellcheck = false;
+    row.insertCell().append(input);
+    const cell = {input, raw: "", computed: "", formula: null};
+    cells.set(id, cell);
+    input.addEventListener("focus", () => {
+      editing = id;
+      input.value = cell.raw;
+    });
+    input.addEventListener("blur", () => {
+      editing = null;
+      set(id, input.value);
+    });
+    input.addEventListener("keydown", event => {
+      if (event.key === "Enter" && !event.isComposing) {
+        event.preventDefault();
+        input.blur();
+      }
+    });
+  }
+}
+window.sheet = {
+  set(id, text) {
+    if (editing !== null) cells.get(editing).input.blur();
+    set(id, text);
+  },
+  get: id => cells.get(id).input.value,
+  raw: id => cells.get(id).raw
+};
+function csvField(value) {
+  return /[",\r\n]/.test(value) ? '"' + value.replace(/"/g, '""') + '"' : value;
+}
+document.getElementById("export").addEventListener("click", () => {
+  if (editing !== null) cells.get(editing).input.blur();
+  document.getElementById("csv").value = Array.from({length: 10}, (_, i) =>
+    columns.map(col => csvField(cells.get(col + (i + 1)).computed)).join(",")
+  ).join("\n");
+});
+</script>
+</body>
+</html>

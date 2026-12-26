@@ -26,7 +26,8 @@ def guard_tree(root: Path) -> None:
             continue
         if not path.is_file():
             continue
-        if (path.name.lower() in _SENSITIVE_NAMES or path.name.lower().startswith('.env.')
+        if (path.name.lower().startswith("results.sqlite3")
+                or path.name.lower() in _SENSITIVE_NAMES or path.name.lower().startswith('.env.')
                 or path.name.endswith('.local.json') or path.suffix.lower() in {'.pem', '.key', '.pfx'}
                 or rel.parts[0] in {'studio', 'watch', 'scouts', 'private'}
                 or (rel.parts[0] == 'harness' and path.stem in PRIVATE_HARNESS)
@@ -46,18 +47,18 @@ def guard_tree(root: Path) -> None:
 PUBLIC_HARNESS = [
     "__init__.py", "__main__.py", "config.py", "util.py", "registry.py",
     "tasks.py", "adapters.py", "scoring.py", "runner.py", "telemetry.py",
-    "tools.py", "lmstudio.py", "gguf.py", "ctxfit.py", "catalog.py", "report.py", "fit.py", "archive.py",
+    "tools.py", "lmstudio.py", "gguf.py", "vram.py", "quantization.py", "local_tokens.py", "ctxfit.py", "catalog.py", "report.py", "result_index.py", "render_cache.py", "fit.py", "archive.py",
     "assess.py", "rescore.py", "discover.py", "interfaces.py", "viewer.py",
     "prices.py",
     "validate.py",
     "mirror.py",
     "thinking.py",
     "apicost.py",
-    "budget.py", "boundary.py", "security.py", "experience.py",
+    "winprocess.py", "isolation.py", "grade.py", "submission.py", "budget.py", "boundary.py", "security.py", "experience.py", "profiles.py",
 ]
 
 
-PRIVATE_HARNESS = ["watch", "jobs", "review", "scout", "rename", "publish"]
+PRIVATE_HARNESS = ["parameters", "watch", "jobs", "review", "scout", "rename", "publish", "server_host"]
 
 
 PRIVATE_TOPLEVEL = ["studio"]
@@ -67,7 +68,7 @@ PUBLIC_TREES = ["tasks", "tasks-refs", "tests", "runs", "archive",
                 "special", "harness/presentation"]
 
 
-PUBLIC_FILES = ["CHANGELOG.md", "LICENSE", "requirements.txt",
+PUBLIC_FILES = ["CHANGELOG.md", "LICENSE", "requirements.txt", "requirements.lock",
                 "harness.ps1", "pytest.ini", "SUITE_VERSION", "directives.yaml",
                 "families.yaml", ".gitignore"]
 
@@ -80,13 +81,13 @@ NEVER = {".git", ".env", "interfaces.yaml", "CONTENT-PLAN.md", "watch", "scouts"
          "settings.local.json", "secrets.local.json", "mirror.json",
          "test_watch.py", "test_studio.py", "test_jobs.py", "test_hardening.py",
          "test_staging.py",
-         "test_review_score.py", "test_review_configs.py", "test_regen_banner.py",
+         "test_review_score.py", "test_review_configs.py", "test_parameters.py", "test_regen_banner.py",
          "test_page_scripts_parse.py",
          "test_mirror_leg.py", "test_mirror.py",
          "test_export_complete.py",
          "test_thinking_probe.py", "test_probe_topup.py",
          "test_operator_style.py",
-         "test_spend_ui.py"}
+         "test_spend_ui.py", "test_cli_forecast.py", "test_dashboard.py", "test_family_editor.py"}
 
 
 def _verify_no_private_imports(dst: Path) -> list[str]:

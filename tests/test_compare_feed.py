@@ -57,3 +57,11 @@ def test_feed_is_valid_atom_newest_first_and_deterministic():
     first = entries[0].getElementsByTagName("title")[0].firstChild.data
     assert "m-new" in first
     assert report.build_feed(runs, tdefs) == xml
+
+
+def test_only_perfect_scores_display_as_perfect():
+    avg = report._avg([1.0] * 57 + [0.985])
+    assert "0.9997" in report._score_cell(avg)
+    assert report._fmt_score(0.9999999) == "0.9999999"
+    assert report._fmt_score(1.0) == "1.000"
+    assert report._fmt_score(0.8126) == "0.813"

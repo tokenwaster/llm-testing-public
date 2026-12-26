@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Maze Discovery</title>
+<style>
+  html,body{ margin:0; padding:0; background:#111; color:#eee; font-family:sans-serif; text-align:center; }
+  #maze{ display:inline-block; margin-top:10px; border:2px solid #888; background:#000; }
+  canvas{ display:block; width:560px; height:560px; }
+  #hud{ margin:8px; }
+  #hud span{ font-weight:bold; }
+  button#reset{ margin:8px; padding:6px 16px; font-size:16px; cursor:pointer; }
+</style>
+</head>
+<body>
+<div id="maze"><canvas id="cv" width="560" height="560"></canvas></div>
+<div id="hud">
+  Completed: <span id="completed">0</span>
+  Timer: <span id="timer">0</span>
+  <button id="reset">Reset</button>
+</div>
+<script>
+(function(){
+'use strict';
+
+/* ---------- deterministic PRNG ---------- */
+function mulberry32(a){
+  return function(){
+    a|=0; a=a+0x6D2B79F5|0;
+    var t=Math.imul(a^a>>>15,1|a);
+    t=t+Math.imul(t^t>>>7,61|t)^t;
+    return ((t^t>>>14)>>>0)/4294967296;
+  };
+}
+function shuffle(arr,rng){
+  for(var i=arr.length-1;i>0;i--){var j=Math.floor(rng()*(i+1));var t=arr[i];arr[i]=arr[j];arr[j]=t;}
+  return arr;
+}
+
+/* ---------- maze ---------- */
+var ROWS=15, COLS=15;
+var DIRS=[{d:'n',dr:-1,dc:0,opp:'s'},{d:'e',dr:0,dc:1,opp:'w'},{d:'s',dr:1,dc:0,opp:'n'},{d:'w',dr:0,dc:-1,opp:'e'}];
+var DIRMAP={n:0,e:1,s:2,w:3};
+
+function genMaze(rows,cols,rng){
+  var walls=[];
+  for(var r=0;r<rows;r++){var row=[];for(var c=0;c<cols;c++)row.push({n:true,e:true,s:true,w:true});walls.push(row);}
+  var visited=[];for(var r=0;r<rows;r++){var v=[];for(var c=0;c<cols;c++)v.push(false);visited.push(v);}
+  var sr=Math.floor(rng()*rows), sc=Math.floor(rng()*cols);
+  visited[sr][sc]=true;
+  var stack=[[sr,sc]];
+  while(stack.length){
+    var cur=stack[stack.length-1];
+    var ns=[];
+    for(var i=0;i<4;i++){
+      var nr=cur[0]+DIRS[i].dr, nc=cur[1]+DIRS[i].dc;
+      if(nr>=0&&nr<rows&&nc>=0&&nc<cols&&!visited[nr][nc]) ns.push(i);
+    }
+    if(ns.length){
+      var k=ns[Math.floor(rng()*ns.length)];
+      var nr=cur[0]+DIRS[k].dr, nc=cur[1]+DIRS[k].dc;
+      walls[cur[0]][cur[1]][DIRS[k].d]=false;
+      walls[nr][nc][DIRS[k].opp]=false;
+      visited[nr][nc]=true;
+      stack.push([nr,nc]);
+    } else stack.pop();
+  }
+  return walls;
+}
+
+/* ---------- game state ---------- */
+var state=null;
+
+function makeSeed(seed){
+  if(seed===undefined||seed===null) seed=Math.floor(Math.random()*2147483647);
+  return Number(seed)||0;
+}
+
+function reset(seed){
+  var s=makeSeed(seed);
+  var rng=mulberry32(s);
+  var walls=genMaze(ROWS,COLS,rng);
+  var er=Math.floor(rng()*ROWS), ec=Math.floor(rng()*COLS);
+  var spr=Math.floor(rng()*ROWS), spc=Math.floor(rng()*COLS);
+  while(spr===er&&spc===ec){spr=Math.floor(rng()*ROWS);spc=Math.floor(rng()*COLS);}
+  var exit={r:er,c:ec}, spawn={r:spr,c:spc};
+
+  var bots=[];
+  var internals=[];
+  var base=[];
+  for(var i=0;i<4;i++)base.push(DIRS[i].d);
+  for(var i=0;i<24;i++){
+    var brng=mulberry32((Math.imul((s|0)^((i+1)*0x9E3779B1),0x85EBCA6B)>>>0)||1);
+    var order=shuffle(base.slice(),brng);
+    var path=[{r:spr,c:spc}];
+    var botObj={path:path,deadEnds:[],finishTick:null};
+    internals.push({
+      obj:botObj,
+      pos:{r:spr,c:spc},
+      stack:[{r:spr,c:spc}],
+      visited:{},
+      known:{},
+      order:order,
+      finished:false
+    });
+    bots.push(botObj);
+    internals[i].visited[key(spr,spc)]=true;
+    internals[i].known[key(spr,spc)]=cloneWalls(walls[spr][spc]);
+  }
+
+  state={
+    seed:s, walls:walls, exit:exit, spawn:spawn,
+    bots:bots, internals:internals,
+    simTicks:0, lastArrival:null
+  };
+  window.game.bots=bots;
+  return state;
+}
+function key(r,c){return r+','+c;}
+function cloneWalls(w){return {n:w.n,e:w.e,s:w.s,w:w.w};}
+
+/* ---------- bot exploration (local memory DFS/Tremaux) ---------- */
+function neighborCell(pos,d){
+  var di=DIRMAP[d];
+  return {r:pos.r+DIRS[di].dr,c:pos.c+DIRS[di].dc};
+}
+function openPassage(walls,r,c,d){
+  var w=walls[r][c];
+  if(!w)return false;
+  return w[d]===false;
+}
+
+function botStep(b,t){
+  if(b.finished)return;
+  var cur=b.pos;
+  var k=key(cur.r,cur.c);
+  if(!b.known[k]){b.known[k]=cloneWalls(state.walls[cur.r][cur.c]);}
+  var nxt=null;
+  for(var i=0;i<4;i++){
+    var d=b.order[i];
+    if(openPassage(state.walls,cur.r,cur.c,d)){
+      var nb=neighborCell(cur,d);
+      if(nb.r>=0&&nb.r<ROWS&&nb.c>=0&&nb.c<COLS){
+        var nk=key(nb.r,nb.c);
+        if(!b.visited[nk]){nxt=nb;break;}
+      }
+    }
+  }
+  if(nxt){
+    b.pos=nxt;
+    var nk2=key(nxt.r,nxt.c);
+    b.visited[nk2]=true;
+    b.stack.push({r:nxt.r,c:nxt.c});
+    b.obj.path.push({r:nxt.r,c:nxt.c});
+    b.known[nk2]=cloneWalls(state.walls[nxt.r][nxt.c]);
+    if(nxt.r===state.exit.r&&nxt.c===state.exit.c){
+      b.finished=true; b.obj.finishTick=t;
+    }
+    return;
+  }
+  // dead end / fully explored branch -> backtrack, record dead
+  var deadK=key(cur.r,cur.c);
+  var de=b.obj.deadEnds;
+  var found=false;
+  for(var q=0;q<de.length;q++){if(de[q].r===cur.r&&de[q].c===cur.c){found=true;break;}}
+  if(!found) de.push({r:cur.r,c:cur.c});
+  if(b.stack.length<=1){return;}
+  b.stack.pop();
+  var par=b.stack[b.stack.length-1];
+  b.pos={r:par.r,c:par.c};
+  b.obj.path.push({r:par.r,c:par.c});
+  if(par.r===state.exit.r&&par.c===state.exit.c){b.finished=true;b.obj.finishTick=t;}
+}
+
+function allFinished(){
+  for(var i=0;i<state.internals.length;i++){if(!state.internals[i].finished)return false;}
+  return true;
+}
+
+/* ---------- public API ---------- */
+window.game={
+  tick:function(n){
+    if(!state)return;
+    var cnt=typeof n==='number'&&isFinite(n)?Math.max(0,Math.floor(n)):0;
+    for(var i=0;i<cnt;i++){
+      state.simTicks++;
+      var t=state.simTicks;
+      var arr=state.internals;
+      for(var j=0;j<arr.length;j++) botStep(arr[j],t);
+      if(state.lastArrival===null && allFinished()) state.lastArrival=t;
+    }
+  },
+  reset:function(seed){reset(seed);},
+  get elapsed(){if(!state)return 0; if(state.lastArrival!==null)return state.lastArrival; return state.simTicks;},
+  get size(){return {rows:ROWS,cols:COLS};},
+  get spawn(){return state?{r:state.spawn.r,c:state.spawn.c}:{r:0,c:0};},
+  get exit(){return state?{r:state.exit.r,c:state.exit.c}:{r:0,c:0};},
+  walls:function(r,c){
+    if(!state)return {n:true,e:true,s:true,w:true};
+    if(r<0||r>=ROWS||c<0||c>=COLS)return {n:true,e:true,s:true,w:true};
+    var w=state.walls[r][c];
+    return {n:w.n,e:w.e,s:w.s,w:w.w};
+  },
+  get bots(){return state?state.bots:[];}
+};
+
+/* ---------- rendering ---------- */
+var cv=document.getElementById('cv'), ctx=cv.getContext('2d');
+var CS=0;
+var COLORS=[];
+for(var i=0;i<24;i++){COLORS.push('hsl('+(i*15)+',90%,55%)');}
+
+function cellCenter(r,c){return {x:(c+0.5)*CS,y:(r+0.5)*CS};}
+
+var smooth=[];
+for(var i=0;i<24;i++)smooth.push({x:0,y:0,tx:0,ty:0,on:false});
+
+function draw(){
+  var W=cv.width,H=cv.height;
+  CS=W/COLS;
+  ctx.clearRect(0,0,W,H);
+  ctx.fillStyle='#000';ctx.fillRect(0,0,W,H);
+  var walls=state?state.walls:null;
+  if(!walls)return;
+  ctx.strokeStyle='#4af';ctx.lineWidth=Math.max(2,CS*0.06);
+  ctx.beginPath();
+  for(var r=0;r<ROWS;r++)for(var c=0;c<COLS;c++){
+    var w=walls[r][c];
+    var x0=c*CS,y0=r*CS,x1=(c+1)*CS,y1=(r+1)*CS;
+    if(w.n){ctx.moveTo(x0,y0);ctx.lineTo(x1,y0);}
+    if(w.s){ctx.moveTo(x0,y1);ctx.lineTo(x1,y1);}
+    if(w.w){ctx.moveTo(x0,y0);ctx.lineTo(x0,y1);}
+    if(w.e){ctx.moveTo(x1,y0);ctx.lineTo(x1,y1);}
+  }
+  ctx.stroke();
+}
+
+function renderBots(now){
+  if(!state)return;
+  var arr=state.internals;
+  var finishedCount=0;
+  for(var i=0;i<24;i++){
+    var b=arr[i].obj;
+    if(b.finishTick!==null)finishedCount++;
+    var last=b.path[b.path.length-1];
+    var tgt=cellCenter(last.r,last.c);
+    var s=smooth[i];
+    if(!s.on){s.x=tgt.x;s.y=tgt.y;s.on=true;}
+    s.tx=tgt.x;s.ty=tgt.y;
+    var alpha=1-Math.exp(-now*0.011);
+    s.x+=(s.tx-s.x)*alpha; s.y+=(s.ty-s.y)*alpha;
+    ctx.fillStyle=COLORS[i];
+    ctx.beginPath();ctx.arc(s.x,s.y,Math.max(3,CS*0.32),0,Math.PI*2);ctx.fill();
+  }
+  document.getElementById('completed').textContent=finishedCount;
+  document.getElementById('timer').textContent=window.game.elapsed;
+}
+
+function frame(now){
+  draw();
+  renderBots(now/1000);
+  requestAnimationFrame(frame);
+}
+
+/* ---------- auto run ---------- */
+var STEP=130;
+var timerEl=document.getElementById('timer');
+function autoTick(){
+  if(!state)return;
+  if(window.game.elapsed===state.lastArrival && state.lastArrival!==null)return;
+  window.game.tick(1);
+  setTimeout(autoTick,STEP);
+}
+document.getElementById('reset').addEventListener('click',function(){window.game.reset();});
+
+reset(Math.floor(Math.random()*2147483647));
+setTimeout(autoTick,STEP);
+requestAnimationFrame(function(t){frame(t);});
+})();
+</script>
+</body>
+</html>

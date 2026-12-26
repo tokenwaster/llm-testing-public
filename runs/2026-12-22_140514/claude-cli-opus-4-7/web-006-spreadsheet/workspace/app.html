@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Mini Spreadsheet</title>
+<style>
+  body { font-family: sans-serif; margin: 10px; }
+  #app { min-width: 600px; min-height: 400px; }
+  table { border-collapse: collapse; }
+  th, td { border: 1px solid #999; padding: 0; }
+  th { background: #eee; width: 70px; height: 24px; text-align: center; font-weight: bold; }
+  td input { width: 70px; height: 24px; border: none; padding: 2px; box-sizing: border-box; font-family: inherit; font-size: 13px; }
+  td input:focus { outline: 2px solid #4a90e2; }
+  #controls { margin-top: 10px; }
+  #csv { width: 100%; height: 150px; margin-top: 5px; font-family: monospace; }
+</style>
+</head>
+<body>
+<div id="app">
+  <table id="grid"></table>
+  <div id="controls">
+    <button id="export">Export CSV</button>
+    <br>
+    <textarea id="csv"></textarea>
+  </div>
+</div>
+<script>
+(function(){
+  const COLS = ['A','B','C','D','E','F','G','H','I','J'];
+  const ROWS = 10;
+
+  const raw = {};      // id -> raw string
+  const display = {};  // id -> displayed string
+
+  // Build grid
+  const grid = document.getElementById('grid');
+  let header = '<tr><th></th>';
+  for (const c of COLS) header += '<th>' + c + '</th>';
+  header += '</tr>';
+  let html = header;
+  for (let r = 1; r <= ROWS; r++) {
+    html += '<tr><th>' + r + '</th>';
+    for (const c of COLS) {
+      const id = 'cell-' + c + r;
+      html += '<td><input id="' + id + '" data-cell="' + c + r + '"></td>';
+    }
+    html += '</tr>';
+  }
+  grid.innerHTML = html;
+
+  function allIds() {
+    const ids = [];
+    for (let r = 1; r <= ROWS; r++)
+      for (const c of COLS) ids.push(c + r);
+    return ids;
+  }
+
+  for (const cell of allIds()) {
+    raw[cell] = '';
+    display[cell] = '';
+    const inp = document.getElementById('cell-' + cell);
+    inp.addEventListener('focus', () => {
+      inp.value = raw[cell];
+    });
+    inp.addEventListener('blur', () => {
+      raw[cell] = inp.value;
+      recalc();
+    });
+    inp.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { inp.blur(); }
+    });
+  }
+
+  // Parser: tokenize and parse expression
+  function tokenize(s) {
+    const tokens = [];
+    let i = 0;
+    while (i < s.length) {
+      const ch = s[i];
+      if (ch === ' ' || ch === '\t') { i++; continue; }
+      if ('+-*/()'.includes(ch)) { tokens.push({t: ch}); i++; continue; }
+      if (/[0-9.]/.test(ch)) {
+        let j = i;
+        while (j < s.length && /[0-9.]/.test(s[j])) j++;
+        tokens.push({t: 'num', v: parseFloat(s.slice(i, j))});
+        i = j; continue;
+      }
+      if (/[A-Za-z]/.test(ch)) {
+        let j = i;
+        while (j < s.length && /[A-Za-z]/.test(s[j])) j++;
+        const letters = s.slice(i, j).toUpperCase();
+        let k = j;
+        while (k < s.length && /[0-9]/.test(s[k])) k++;
+        if (k === j) throw new Error('bad ref');
+        const digits = s.slice(j, k);
+        tokens.push({t: 'ref', v: letters + digits});
+        i = k; continue;
+      }
+      throw new Error('bad char');
+    }
+    return tokens;
+  }
+
+  function parse(tokens) {
+    let pos = 0;
+    function peek() { return tokens[pos]; }
+    function eat() { return tokens[pos++]; }
+    function parseExpr() {
+      let left = parseTerm();
+      while (peek() && (peek().t === '+' || peek().t === '-')) {
+        const op = eat().t;
+        const right = parseTerm();
+        left = {op, left, right};
+      }
+      return left;
+    }
+    function parseTerm() {
+      let left = parseFactor();
+      while (peek() && (peek().t === '*' || peek().t === '/')) {
+        const op = eat().t;
+        const right = parseFactor();
+        left = {op, left, right};
+      }
+      return left;
+    }
+    function parseFactor() {
+      const t = peek();
+      if (!t) throw new Error('unexpected end');
+      if (t.t === '-') { eat(); return {op: 'neg', val: parseFactor()}; }
+      if (t.t === '+') { eat(); return parseFactor(); }
+      if (t.t === '(') {
+        eat();
+        const e = parseExpr();
+        if (!peek() || peek().t !== ')') throw new Error('missing )');
+        eat();
+        return e;
+      }
+      if (t.t === 'num') { eat(); return {num: t.v}; }
+      if (t.t === 'ref') { eat(); return {ref: t.v}; }
+      throw new Error('unexpected token');
+    }
+    const result = parseExpr();
+    if (pos !== tokens.length) throw new Error('trailing');
+    return result;
+  }
+
+  function isValidRef(ref) {
+    const m = /^([A-J])([1-9]|10)$/.exec(ref);
+    return !!m;
+  }
+
+  function collectRefs(ast, out) {
+    if (ast.num !== undefined) return;
+    if (ast.ref) { out.push(ast.ref); return; }
+    if (ast.op === 'neg') { collectRefs(ast.val, out); return; }
+    collectRefs(ast.left, out);
+    collectRefs(ast.right, out);
+  }
+
+  function evalAst(ast, values) {
+    if (ast.num !== undefined) return ast.num;
+    if (ast.ref) {
+      const v = values[ast.ref];
+      if (v === '' || v === undefined) return 0;
+      const n = Number(v);
+      if (isNaN(n)) throw new Error('nonnum');
+      return n;
+    }
+    if (ast.op === 'neg') return -evalAst(ast.val, values);
+    const a = evalAst(ast.left, values);
+    const b = evalAst(ast.right, values);
+    switch (ast.op) {
+      case '+': return a + b;
+      case '-': return a - b;
+      case '*': return a * b;
+      case '/': return a / b;
+    }
+  }
+
+  function recalc() {
+    // Parse all formulas, build dep graph
+    const asts = {};
+    const errors = {};
+    const deps = {};  // cell -> list of deps
+    const ids = allIds();
+
+    for (const id of ids) {
+      const r = raw[id] || '';
+      if (r.startsWith('=')) {
+        try {
+          const tokens = tokenize(r.slice(1));
+          const ast = parse(tokens);
+          const refs = [];
+          collectRefs(ast, refs);
+          for (const ref of refs) {
+            if (!isValidRef(ref)) throw new Error('bad ref');
+          }
+          asts[id] = ast;
+          deps[id] = refs;
+        } catch (e) {
+          errors[id] = '#ERR';
+        }
+      }
+    }
+
+    // Detect cycles via DFS
+    const inCycle = {};
+    const state = {}; // 0=unvisited, 1=visiting, 2=done
+    const stack = [];
+    function dfs(node) {
+      state[node] = 1;
+      stack.push(node);
+      const ds = deps[node] || [];
+      for (const d of ds) {
+        if (state[d] === 1) {
+          // found cycle - mark everything from d onward in stack
+          const idx = stack.indexOf(d);
+          for (let i = idx; i < stack.length; i++) inCycle[stack[i]] = true;
+        } else if (state[d] !== 2 && asts[d]) {
+          dfs(d);
+        }
+      }
+      stack.pop();
+      state[node] = 2;
+    }
+    for (const id of Object.keys(asts)) {
+      if (!state[id]) dfs(id);
+    }
+
+    // Propagate cycle marking: any cell that depends (transitively) on a cycle cell is also #CYCLE
+    // Actually per spec: only cells IN the cycle display #CYCLE. Cells depending on them display #ERR? 
+    // Spec says "every cell of the cycle". Let's make cells that depend on cycle cells show #ERR.
+    
+    const values = {}; // for formula eval, computed numeric or raw
+    const displayed = {};
+
+    // First set non-formula values
+    for (const id of ids) {
+      if (!asts[id] && !errors[id]) {
+        values[id] = raw[id];
+        displayed[id] = raw[id];
+      }
+    }
+
+    // Evaluate formulas in dependency order (topo). Use memoization with recursion.
+    const computing = {};
+    function compute(id) {
+      if (displayed[id] !== undefined) return;
+      if (errors[id]) { displayed[id] = '#ERR'; return; }
+      if (inCycle[id]) { displayed[id] = '#CYCLE'; values[id] = NaN; return; }
+      if (!asts[id]) { displayed[id] = raw[id] || ''; values[id] = raw[id] || ''; return; }
+      if (computing[id]) { displayed[id] = '#ERR'; return; }
+      computing[id] = true;
+      // Compute deps first
+      for (const d of deps[id] || []) {
+        compute(d);
+        if (displayed[d] === '#CYCLE' || displayed[d] === '#ERR') {
+          displayed[id] = '#ERR';
+          computing[id] = false;
+          return;
+        }
+      }
+      try {
+        const v = evalAst(asts[id], values);
+        if (!isFinite(v) && !isNaN(v)) {
+          // Infinity from div by zero
+          displayed[id] = '#ERR';
+        } else if (isNaN(v)) {
+          displayed[id] = '#ERR';
+        } else {
+          values[id] = v;
+          displayed[id] = String(v);
+        }
+      } catch (e) {
+        displayed[id] = '#ERR';
+      }
+      computing[id] = false;
+    }
+
+    for (const id of ids) compute(id);
+
+    // Update display
+    for (const id of ids) {
+      display[id] = displayed[id];
+      const inp = document.getElementById('cell-' + id);
+      if (document.activeElement !== inp) {
+        inp.value = displayed[id];
+      }
+    }
+  }
+
+  // Export CSV
+  document.getElementById('export').addEventListener('click', () => {
+    const lines = [];
+    for (let r = 1; r <= ROWS; r++) {
+      const row = [];
+      for (const c of COLS) row.push(display[c + r] || '');
+      lines.push(row.join(','));
+    }
+    document.getElementById('csv').value = lines.join('\n');
+  });
+
+  // Scripting API
+  window.sheet = {
+    set(cell, text) {
+      raw[cell] = text;
+      recalc();
+    },
+    get(cell) {
+      return display[cell] || '';
+    },
+    raw(cell) {
+      return raw[cell] || '';
+    }
+  };
+
+  recalc();
+})();
+</script>
+</body>
+</html>

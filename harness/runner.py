@@ -5,11 +5,13 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import config, gguf, scoring
-from .adapters import (AdapterError, BaseAdapter, ChatResult, _fmt_epoch,
+from . import vram
+from .vram import _footprint_mib, history as _vram_history, estimate as _vram_estimate
+from . import config, gguf, isolation, profiles, scoring
+from .adapters import (AdapterError, BaseAdapter, ChatResult, OpenAICompatAdapter, _fmt_epoch,
                        make_adapter)
 from .registry import Model
-from .tasks import Task
+from .tasks import Task, display_id
 from .tools import TOOL_DEFS, execute_tool
 from .util import append_jsonl, now_iso, now_ms, write_json
 
@@ -131,30 +133,35 @@ def measured_window_need(model: str, task: str) -> float | None:
     return _WINDOW_NEED.get((model, task))
 
 
-def _same_delivery(m: Model, used: dict, want: dict) -> bool:
+def _same_delivery(m: Model, used: dict, want: dict) -> bool | None:
     """True when a result's recorded sampling reached the model the same way the
     current config would: keys the route never accepted, or sampling the model
-    ignores entirely, change nothing about the result."""
+    ignores entirely, change nothing about the result. None means OpenRouter
+    capability data is missing, so equivalence cannot be verified."""
     if used == want or not m.sampling_settable:
         return True
     if used in (m.sampling_equivalent or []):
         return True
-    from .catalog import route_params
+    from .catalog import is_openrouter, route_params
     allowed = route_params(m, fetch=False)
     if allowed is None:
-        return False
+        return None if is_openrouter(m) else False
     keep = lambda d: {k: v for k, v in d.items() if k in allowed}
     return keep(used) == keep(want)
 
 
-def sampling_drift(models=None) -> dict[str, dict]:
+def sampling_drift(models=None, *, runs=None) -> dict[str, dict]:
     from .registry import load_models
     from .tasks import load_tasks
     from .util import read_json
     models = models or load_models(include_disabled=True)
     tasks = {t.id: t for t in load_tasks()}
     newest: dict[tuple, dict] = {}
-    if config.RUNS_DIR.is_dir():
+    if runs is not None:
+        for run in runs:
+            for result in run["results"]:
+                newest[result["model"], result["task"]] = result
+    elif config.RUNS_DIR.is_dir():
         for mfile in sorted(config.RUNS_DIR.glob("*/*/*/metrics.json")):
             key = (mfile.parents[1].name, mfile.parent.name)
             if key[1] in tasks:
@@ -170,7 +177,10 @@ def sampling_drift(models=None) -> dict[str, dict]:
             if used is None:
                 unverified += 1
                 continue
-            if _same_delivery(m, used, m.sampling_payload(task.category)):
+            same = _same_delivery(m, used, m.sampling_payload(task.category))
+            if same is None:
+                unverified += 1
+            elif same:
                 current += 1
             else:
                 mismatch.append(tid)
@@ -306,6 +316,18 @@ AGENT_SYSTEM_PROMPT = (
 )
 
 
+def single_prompt(task):
+    instructions = {"pytest": config.CODE_INSTRUCTION, "webapp": config.HTML_INSTRUCTION,
+                    "answer": config.ANSWER_INSTRUCTION}
+    return task.prompt + instructions.get(getattr(task, "scoring_type", None), "")
+
+
+def initial_request(task, agent):
+    return {"messages": [{"role": "system", "content": AGENT_SYSTEM_PROMPT if agent else SYSTEM_PROMPT},
+                         {"role": "user", "content": task.prompt if agent else single_prompt(task)}],
+            "tools": [{"type": "function", "function": tool} for tool in TOOL_DEFS] if agent else []}
+
+
 def _cli_effort_default() -> str | None:
     from pathlib import Path as _P
     import json as _json
@@ -374,6 +396,8 @@ class TaskRunner:
         self.run_dir = run_dir
         self.model = model
         self.adapter = adapter
+        self.weights = None
+        self.weight_pin = None
         self.cancel = cancel
         self.progress = None
 
@@ -408,7 +432,8 @@ class TaskRunner:
         except AdapterError as e:
             err = str(e)
         ping_ms = round(now_ms() - t0, 1)
-        meta = {"cold_start_ms": round(preload_ms, 1) if preload_ms else ping_ms,
+        meta = {**({"weights": self.weights} if self.weights else {}),
+                "cold_start_ms": round(preload_ms, 1) if preload_ms else ping_ms,
                 "preload_ms": round(preload_ms, 1) if preload_ms else None,
                 "warm_ping_ms": ping_ms,
                 "unloaded_others": unloaded_others,
@@ -420,14 +445,24 @@ class TaskRunner:
 
 
     def _attempt(self, task_dir: Path, messages: list[dict], system: str,
-                 tools: list[dict] | None, timeout_s: int, n: int) -> tuple[ChatResult | None, dict]:
+                 tools: list[dict] | None, timeout_s: int, n: int,
+                 max_tokens=None, can_retry=False) -> tuple[ChatResult | None, dict]:
+        override = {"max_tokens": max_tokens} if max_tokens is not None else {}
         self._log(task_dir, "request", {
-            "attempt": n, "n_messages": len(messages),
+            **override, "attempt": n, "n_messages": len(messages),
             "roles": [m["role"] for m in messages],
             "messages": messages[-1:]})
         rec: dict = {"n": n, "t_start": now_iso()}
+        if isinstance(self.adapter, OpenAICompatAdapter) and self.adapter.direct_openai:
+            rec["endpoint"] = "responses" if tools else "chat/completions"
+        if max_tokens is not None:
+            rec["max_tokens_used"] = max_tokens
         try:
-            res = self.adapter.chat(messages, system=system, tools=tools, timeout_s=timeout_s)
+            if tools and self.model.is_cli:
+                from .adapters import cli_tool_turn
+                res = cli_tool_turn(self.adapter, messages, system, tools, timeout_s)
+            else:
+                res = self.adapter.chat(messages, system=system, tools=tools, timeout_s=timeout_s, **override)
         except AdapterError as e:
             rec.update({"error": str(e), "error_kind": e.kind,
                         "retryable": e.retryable, "reset_at": e.reset_at,
@@ -435,11 +470,19 @@ class TaskRunner:
                         "retry_after": getattr(e, "retry_after", None),
                         "total_ms": None,
                         "ttft_ms": None, "tokens_in": None, "tokens_out": None})
+            if (can_retry and max_tokens is None and e.kind == "api"
+                    and isinstance(self.adapter, OpenAICompatAdapter)):
+                room = self.adapter.reservation_retry(str(e))
+                if room is not None:
+                    rec.update(retryable=True, reservation_retry_tokens=room)
+            if e.identity:
+                rec["identity"] = e.identity
             if e.stream:
                 rec["stream"] = e.stream
             self._log(task_dir, "error", {"attempt": n, "kind": e.kind,
-                                          "retryable": e.retryable,
+                                          "retryable": rec["retryable"],
                                           "message": str(e),
+                                          **({"identity": e.identity} if e.identity else {}),
                                           **({"stream": e.stream}
                                              if e.stream else {})})
             return None, rec
@@ -456,6 +499,7 @@ class TaskRunner:
             "stop_reason": res.stop_reason,
             "over_cap_tokens": res.over_cap_tokens,
             "cost_usd": res.cost_usd, "served_by": res.served_by,
+            **({"identity": res.identity} if res.identity else {}),
             "tool_attempts": res.tool_attempts,
         })
         self._log(task_dir, "response", {
@@ -464,6 +508,7 @@ class TaskRunner:
             "reasoning_tokens": res.reasoning_tokens,
             "total_ms": rec["total_ms"], "ttft_ms": rec["ttft_ms"],
             "cost_usd": res.cost_usd, "served_by": res.served_by,
+            **({"identity": res.identity} if res.identity else {}),
             "tool_calls": [{"id": tc.id, "name": tc.name, "args": tc.args}
                            for tc in res.tool_calls],
         })
@@ -472,16 +517,26 @@ class TaskRunner:
     def _chat_with_retries(self, task_dir: Path, task: Task, messages: list[dict],
                            system: str, tools: list[dict] | None,
                            attempts: list[dict],
-                           validate=None) -> ChatResult | None:
+                           validate=None, deadline=None) -> ChatResult | None:
         runaway_retries = 0
+        max_tokens = None
         for n in range(1, task.max_retries + 2):
             if self._cancelled():
                 return None
-            res, rec = self._attempt(task_dir, messages, system, tools, task.timeout_s,
-                                     len(attempts) + 1)
+            timeout = task.timeout_s
+            if deadline is not None:
+                timeout = min(timeout, deadline - time.monotonic())
+                if timeout <= 0:
+                    return None
+            res, rec = self._attempt(task_dir, messages, system, tools, timeout,
+                                     len(attempts) + 1, max_tokens, n <= task.max_retries)
             attempts.append(rec)
             last_try = n == task.max_retries + 1
             if res is None:
+                if rec.get("reservation_retry_tokens"):
+                    max_tokens = rec["reservation_retry_tokens"]
+                    self._say(_attempt_note(task, n, rec, f"retrying with {max_tokens:,} output tokens"))
+                    continue
                 if rec.get("retryable") and rec.get("error_kind") != "usage_limit":
                     self._say(_attempt_note(task, n, rec,
                                             "giving up" if last_try else "retrying"))
@@ -491,18 +546,29 @@ class TaskRunner:
                     raise UsageLimitReached(rec.get("reset_at"),
                                             rec.get("reset_hint", ""))
                 if not rec.get("retryable"):
-                    if rec.get("error_kind") in ("request_rejected", "auth",
-                                                "infra"):
+                    if rec.get("error_kind") in ("request_rejected", "auth", "cli_identity", "tools_rejected",
+                                                "infra", "tool_use"):
                         raise RequestRejected(str(rec.get("error") or "")[:300],
                                               rec.get("error_kind"))
                     return None
                 if rec.get("error_kind") == "rate_limit":
+                    if last_try:
+                        break
                     wait = rec.get("retry_after") or min(10 * (2 ** (n - 1)), 60)
+                    if deadline is not None:
+                        wait = min(wait, max(0, deadline - time.monotonic()))
                     self._log(task_dir, "rate_limit",
                               {"attempt": n, "waiting_s": round(wait, 1)})
-                    time.sleep(min(wait, 120))
+                    if self.cancel is not None:
+                        if self.cancel.wait(min(wait, 120)):
+                            raise RateLimited(str(rec["error"]), wait)
+                    else:
+                        time.sleep(min(wait, 120))
                 else:
-                    time.sleep(min(2 ** n, 15))
+                    pause = min(2 ** n, 15)
+                    if deadline is not None:
+                        pause = min(pause, max(0, deadline - time.monotonic()))
+                    time.sleep(pause)
                 continue
             if validate:
                 problem = validate(res)
@@ -525,7 +591,7 @@ class TaskRunner:
         if last.get("error_kind") == "rate_limit":
             raise RateLimited(str(last.get("error") or "")[:200],
                               last.get("retry_after"))
-        if last.get("error_kind") in ("request_rejected", "auth", "infra"):
+        if last.get("error_kind") in ("request_rejected", "auth", "infra", "tools_rejected"):
             raise RequestRejected(str(last.get("error") or "")[:300],
                                   last.get("error_kind"))
         return None
@@ -549,16 +615,24 @@ class TaskRunner:
         status = "ok"
         response_text = ""
 
-        if task.tier >= 2 and self.model.is_cli:
-            turns, response_text, status = self._run_agentic_cli(task, task_dir,
-                                                                 workspace, attempts)
-        elif task.tier >= 2 and self.model.supports_tools:
+        if task.tier >= 2 and (self.model.is_cli or self.model.supports_tools):
             turns, response_text, status = self._run_agentic(task, task_dir, workspace, attempts)
         else:
             response_text, status = self._run_single(task, task_dir, workspace, attempts)
             turns = 1
 
         wall_ms = now_ms() - t0
+        if getattr(self, "gpu_sampler", None):
+            self.task_window = self.gpu_sampler.window(self.sample_mark)
+        if self.weights:
+            from . import lmstudio
+            from .quantization import WeightError
+            try:
+                self.actual_after = lmstudio.verified_info(
+                    self.model, self.weights["instance"], self.weight_pin).get("actual", {})
+            except (WeightError, OSError) as exc:
+                self._log(task_dir, "weight_mismatch", {"error": str(exc)})
+                raise RequestRejected(str(exc), "weight_mismatch") from exc
         unreachable = never_reached_provider(attempts)
         if unreachable:
             score = {"status": "unscored", "score": None,
@@ -592,6 +666,7 @@ class TaskRunner:
                             if a.get("served_by")})
         metrics = {
             "run_id": self.run_dir.name, "model": self.model.name,
+            **({"weights": self.weights} if self.weights else {}),
             "task": task.id, "task_hash": task.content_hash,
             "category": task.category, "tier": task.tier,
             "started": started, "finished": now_iso(),
@@ -599,6 +674,8 @@ class TaskRunner:
             "failure_mode": _failure_mode(attempts, status),
             "wall_ms": round(wall_ms, 1),
             "turns": turns,
+            "agent_harness": "workspace-tools-v1" if task.tier >= 2 else None,
+            **({"cli_tool_parser": 2} if task.tier >= 2 and self.model.is_cli else {}),
             "attempts": attempts,
             "n_attempts": len(attempts),
             "n_retries": max(0, len(attempts) - turns),
@@ -607,6 +684,7 @@ class TaskRunner:
             "reasoning_tokens": reasoning_tokens,
             "sampling_used": self.model.sampling_payload(task.category),
             "sampling_profile": self.model.resolved_sampling(task.category)[1],
+            **profiles.effort_record(self.model),
             "effort_used": (self.model.effort_as_tested
                             if self.model.effort_settable else None),
             "thinking_off": self.model.thinking_off or None,
@@ -621,18 +699,15 @@ class TaskRunner:
 
     def _run_single(self, task: Task, task_dir: Path, workspace: Path,
                     attempts: list[dict]) -> tuple[str, str]:
-        prompt = task.prompt
+        prompt = single_prompt(task)
         validate = None
         if task.scoring_type == "pytest":
-            prompt += config.CODE_INSTRUCTION
             validate = lambda r: (None if scoring.extract_code_block(r.text)
                                   else "no python code block in response")
         elif task.scoring_type == "webapp":
-            prompt += config.HTML_INSTRUCTION
             validate = lambda r: (None if scoring.extract_html_block(r.text)
                                   else "no html code block in response")
         elif task.scoring_type == "answer":
-            prompt += config.ANSWER_INSTRUCTION
             validate = lambda r: (None if scoring.extract_answer(r.text)
                                   else "no ANSWER: line in response")
         elif task.scoring_type == "response":
@@ -655,67 +730,43 @@ class TaskRunner:
             (workspace / "response.txt").write_text(res.text, encoding="utf-8")
         return res.text, "ok"
 
-    def _run_agentic_cli(self, task: Task, task_dir: Path, workspace: Path,
-                         attempts: list[dict]) -> tuple[int, str, str]:
-        from .adapters import AdapterError
-        self._log(task_dir, "request", {
-            "attempt": 1, "n_messages": 1, "roles": ["user"],
-            "agent_harness": getattr(self.adapter, "agent_harness",
-                                     "claude-code-cli"),
-            "messages": [{"role": "user", "content": task.prompt}]})
-        rec: dict = {"n": 1, "t_start": now_iso()}
-        try:
-            res = self.adapter.chat_agentic(task.prompt, workspace,
-                                            task.max_turns, task.timeout_s)
-        except AdapterError as e:
-            rec.update({"error": str(e), "error_kind": e.kind, "total_ms": None,
-                        "ttft_ms": None, "tokens_in": None, "tokens_out": None})
-            if e.stream:
-                rec["stream"] = e.stream
-            attempts.append(rec)
-            self._log(task_dir, "error", {"attempt": 1, "kind": e.kind,
-                                          "message": str(e),
-                                          **({"stream": e.stream}
-                                             if e.stream else {})})
-            if e.kind == "usage_limit":
-                raise UsageLimitReached(e.reset_at, e.reset_hint)
-            return 0, "", "error"
-        rec.update({"error": None, "error_kind": None,
-                    "total_ms": round(res.total_ms, 1), "ttft_ms": None,
-                    "tokens_in": res.tokens_in, "tokens_out": res.tokens_out,
-                    "cache_read_tokens": res.cache_read_tokens,
-                    "cache_write_tokens": res.cache_write_tokens,
-                    "stop_reason": res.stop_reason,
-                    "served_by": res.served_by})
-        attempts.append(rec)
-        self._log(task_dir, "response", {
-            "attempt": 1, "text": res.text, "stop_reason": res.stop_reason,
-            "tokens_in": res.tokens_in, "tokens_out": res.tokens_out,
-            "total_ms": rec["total_ms"], "cli_turns": res.turns})
-        return res.turns or 1, res.text, "ok"
-
     def _run_agentic(self, task: Task, task_dir: Path, workspace: Path,
                      attempts: list[dict]) -> tuple[int, str, str]:
         messages: list[dict] = [{"role": "user", "content": task.prompt}]
         turns = 0
         last_text = ""
+        deadline = time.monotonic() + task.timeout_s if self.model.is_cli else None
         for _ in range(task.max_turns):
             if self._cancelled():
                 return turns, last_text, "error"
             res = self._chat_with_retries(task_dir, task, messages,
-                                          AGENT_SYSTEM_PROMPT, TOOL_DEFS, attempts)
+                                          AGENT_SYSTEM_PROMPT, TOOL_DEFS, attempts,
+                                          deadline=deadline)
             if res is None:
                 return turns, last_text, "error"
             turns += 1
             last_text = res.text or last_text
+            if self.model.is_cli and res.tool_format_error:
+                problem = res.tool_format_error
+                attempts[-1].update(error=problem, error_kind="tool_format")
+                self._log(task_dir, "format_error", {"message": problem, "turn": turns})
+                self._say(f"[{self.model.name}] {task.id}: invalid CLI tool format on turn {turns}: {problem}")
+                messages.extend([{"role": "assistant", "content": res.text},
+                                 {"role": "user", "content": f"No actions ran ({problem}). "
+                                  'Return only {"calls": [...]} or {"done": "summary"}.'}])
+                continue
             if not res.tool_calls:
                 return turns, last_text, "ok"
-            messages.append({"role": "assistant", "content": res.text,
+            messages.append({"role": "assistant", "content": "" if self.model.is_cli else res.text,
                              "tool_calls": [{"id": tc.id, "name": tc.name, "args": tc.args}
                                             for tc in res.tool_calls]})
+            if getattr(res, "continuation", None):
+                messages[-1]["continuation"] = res.continuation
             results = []
             for tc in res.tool_calls:
-                output = execute_tool(workspace, tc.name, tc.args)
+                if self._cancelled() or (deadline is not None and time.monotonic() >= deadline):
+                    return turns, last_text, "error"
+                output = execute_tool(workspace, tc.name, tc.args, deadline=deadline)
                 self._log(task_dir, "tool_result",
                           {"tool": tc.name, "args": tc.args, "output": output})
                 results.append({"id": tc.id, "name": tc.name, "output": output})
@@ -801,33 +852,70 @@ def context_buckets(model: Model, tasks: list[Task], fit: dict | None = None) ->
 
 
 _VRAM_MB_CACHE = "unset"
+_GPU_NAME = None
 
 
 def _gpu_vram_mb():
-    global _VRAM_MB_CACHE
+    global _VRAM_MB_CACHE, _GPU_NAME
     if _VRAM_MB_CACHE != "unset":
         return _VRAM_MB_CACHE
     import subprocess
     val = None
     try:
         r = subprocess.run(
-            ["nvidia-smi", "--query-gpu=memory.total",
+            ["nvidia-smi", "--query-gpu=name,memory.total",
              "--format=csv,noheader,nounits"],
             capture_output=True, text=True, encoding="utf-8", timeout=10)
         if r.returncode == 0 and r.stdout.strip():
-            val = int(r.stdout.strip().splitlines()[0].strip())
+            name, capacity = r.stdout.strip().splitlines()[0].rsplit(",", 1)
+            val = int(capacity.strip())
+            _GPU_NAME = name.strip()
     except (OSError, ValueError, IndexError, subprocess.TimeoutExpired):
         val = None
     _VRAM_MB_CACHE = val
     return val
 
 
+def _load_footprint(model, vram_mb):
+    from .registry import load_models
+    fp = gguf.footprint(getattr(model, "weight_id", model.model))
+    if not fp:
+        return None
+    return vram.calibrated(model, fp, _GPU_NAME, vram_mb,
+                           lambda: load_models(include_disabled=True),
+                           lambda name: vram.records(name, config.RUNS_DIR))
+
+
+def gpu_budget(model, context, history=None, models=None):
+    """Return the planner's usable bytes and evidence for the largest Run-page window."""
+    capacity = _gpu_vram_mb()
+    if not capacity or not context:
+        return None, None
+    if history is None:
+        fp = _load_footprint(model, capacity)
+    else:
+        fp = gguf.footprint(model.weight_id)
+        if fp:
+            fp = vram.calibrated(model, fp, _GPU_NAME, capacity, lambda: models or [],
+                                 lambda name: history.get(name, []))
+    if not fp:
+        return None, None
+    ctx = _ctx_bucket(context["largest_need"] + 1024)
+    cap = model.context_length or context.get("max_context")
+    if cap:
+        ctx = min(ctx, cap)
+    estimate = _vram_estimate(fp, ctx, capacity)
+    if context.get("too_big"):
+        estimate["status"] = "Insufficient context"
+    elif context.get("no_room"):
+        estimate["status"] += " · reduced output room"
+    return max(0, capacity - estimate["reserve_mib"]) * 1024**2, estimate
+
+
 def _bucket_offload(fp: dict | None, ctx: int, vram_mb) -> str:
     if not fp or not vram_mb:
         return "auto"
-    need_gb = fp["weights_gb"] + fp["kv_fixed_gb"] + fp["kv_per_tok_gb"] * ctx
-    safe_gb = (vram_mb / 1024.0) * 0.90
-    return "max" if need_gb <= safe_gb else "auto"
+    return _vram_estimate(fp, ctx, vram_mb)["offload"]
 
 
 def _log_context_plan(model: Model, tasks: list[Task], fit: dict, progress) -> None:
@@ -838,28 +926,41 @@ def _log_context_plan(model: Model, tasks: list[Task], fit: dict, progress) -> N
     head = (f"[{model.name}] context: max {mx:,}{src}" if mx
             else f"[{model.name}] context: max unknown")
     if big:
-        head += f"; largest need {big[0]} {describe(big[1], mx)}"
+        head += f"; largest task {display_id(big[0])} · {describe(big[1], mx)}"
     progress(head)
     for tid, row in sorted(rows.items(), key=lambda kv: -kv[1]["need"]):
         if row["verdict"] in ("too-big", "no-room", "tight"):
-            progress(f"[{model.name}]   {tid}: {describe(row, mx)}")
+            progress(f"[{model.name}]   {display_id(tid)}: {describe(row, mx)}")
 
 
 def _record_context(task_dir: Path, m: dict, fit: dict | None, task_id: str,
                     loaded: int | None) -> None:
+    from .ctxfit import rejected_input
     from .util import read_json
     row = ((fit or {}).get("tasks") or {}).get(task_id)
-    if not row or not m:
+    if not m:
+        return
+    path = task_dir / "metrics.json"
+    disk = read_json(path, {})
+    if "hardware" in m:
+        loaded = m["hardware"]["actual"].get("context_length")
+        if disk:
+            disk["hardware"] = m["hardware"]
+            if not row:
+                write_json(path, disk)
+    if not row:
         return
     actual = next((a.get("tokens_in") for a in m.get("attempts") or []
                    if a.get("tokens_in")), None)
+    if not actual:
+        actual = rejected_input(m.get("attempts") or [])
     m["context"] = {"predicted_input": row["input"], "needed": row["need"],
-                    "basis": row["basis"], "verdict": row["verdict"],
+                    "basis": row["basis"], "source": row.get("source"),
+                    "verdict": row["verdict"],
                     "loaded": loaded, "model_max": fit.get("max_context"),
                     "model_max_source": fit.get("max_source") or None,
-                    "actual_input": actual if m.get("turns") == 1 else None}
-    path = task_dir / "metrics.json"
-    disk = read_json(path, {})
+                    "actual_input": actual if m.get("turns") == 1 else None,
+                    "first_turn_input": (m.get("attempts") or [{}])[0].get("tokens_in")}
     if disk:
         disk["context"] = m["context"]
         write_json(path, disk)
@@ -871,7 +972,15 @@ def _start_ctx(fit: dict | None, task_id: str) -> str:
     if not row:
         return ""
     flag = "" if row["verdict"] == "fits" else f" [{row['verdict']}]"
-    return f", ~{tok(row['input'])} tokens in{flag}"
+    source = f" · {row['source']}" if row.get("source") else ""
+    return f", ~{tok(row['input'])} tokens in{source}{flag}"
+
+
+def _forecast_warning(previous, current, forecast):
+    if forecast > 0 and previous <= forecast < current:
+        return (f"Recorded API cost ${current:,.4f} exceeded the per-run forecast "
+                f"of ${forecast:,.4f}. Only the configured spend guard can stop a run on cost.")
+    return ""
 
 
 def _context_str(c: dict | None) -> str:
@@ -879,8 +988,12 @@ def _context_str(c: dict | None) -> str:
         return ""
     from .ctxfit import tok
     s = f", ctx in ~{tok(c['predicted_input'])} pred"
+    if c.get("source"):
+        s += f" ({c['source']})"
     if c.get("actual_input"):
         s += f" / {c['actual_input']:,} actual"
+    elif c.get("first_turn_input"):
+        s += f" / {c['first_turn_input']:,} actual first turn"
     if c.get("loaded"):
         s += f" · loaded {c['loaded']:,}"
     if c.get("model_max"):
@@ -906,15 +1019,23 @@ def load_plan(model: Model, tasks: list[Task], footprint=None, vram_mb=None,
     return groups
 
 
-def _stamp_load_plan(meta_path, plan: list[tuple]) -> None:
+def _stamp_load_plan(meta_path, plan: list[tuple], fp=None, vram_mb=None, loads=None) -> None:
     from .util import read_json
     meta = read_json(meta_path, {})
     if not meta:
         return
+    meta["parallel_predictions"] = 1
     meta["load_strategy"] = ("grouped-context" if len(plan) > 1
                              else "single-context")
     meta["context_groups"] = [{"ctx": c, "gpu": off, "n_tasks": len(g)}
                               for c, off, g in plan]
+    if fp:
+        meta["gguf_bytes"] = fp.get("gguf_bytes")
+        if vram_mb:
+            for group in meta["context_groups"]:
+                group["estimate"] = _vram_estimate(fp, group["ctx"], vram_mb)
+    for group in meta["context_groups"]:
+        group.update((loads or {}).get(group["ctx"], {}))
     write_json(meta_path, meta)
 
 
@@ -951,21 +1072,41 @@ def run_model_cycles(run_dirs: list[Path], model: Model, tasks: list[Task],
                      cancel=None, spend=None, predicted=None) -> None:
     from . import budget
     from .util import read_json
+    from .quantization import WeightError, check_pin, pin_fields
+    pinned = model.local and model.provider == "openai" and bool(model.source_file or model.gguf_file)
+    instance = None
+    if pinned:
+        from . import lmstudio as lms
+        from .discover import same_route, LMSTUDIO_DEFAULT_URL
+        try:
+            if not same_route(model, LMSTUDIO_DEFAULT_URL, local=True) or not lms.lms_exe():
+                raise WeightError("Pinned weights require the local LM Studio loader")
+            pin = check_pin(model)
+        except (OSError, WeightError) as exc:
+            progress(f"[{model.name}] UNSCORED: {exc}")
+            _stop_all(run_dirs, model.name, "weight_mismatch")
+            return
     per_task_predicted = (predicted or {}).get(model.name, {})
+    forecast = sum(p.get("cost") or 0 for p in per_task_predicted.values())
+    recorded = dict.fromkeys(run_dirs, 0.0)
     adapter = make_adapter(model)
     runners = [TaskRunner(rd, model, adapter, cancel=cancel) for rd in run_dirs]
     for r in runners:
         r.progress = lambda msg: progress(f"[{model.name}] {msg}")
     n_cycles = len(runners)
+    if pinned:
+        progress(f"[{model.name}] pinned {model.quantization} · {model.gguf_file}")
     progress(f"[{model.name}] start ({model.provider}"
              f"{', local' if model.local else ''}"
              f"{f', {n_cycles} cycles per load' if n_cycles > 1 else ''})")
+    policy = profiles.effort_policy(model)
+    if policy:
+        progress(f"[{model.name}] reasoning effort · {policy['label']}")
     sampler = None
-    if model.local:
-        from .telemetry import GpuSampler
-        if GpuSampler.available():
-            sampler = GpuSampler()
-            sampler.start()
+    windows = {}
+    loads = {}
+    sample_start = None
+    loaded_ctx = None
     try:
         if not model.local and "openrouter" in (model.base_url or ""):
             from .interfaces import endpoint_quants
@@ -980,10 +1121,12 @@ def run_model_cycles(run_dirs: list[Path], model: Model, tasks: list[Task],
         if model.local:
             from . import lmstudio as lms
             lms_ctl = bool(lms.lms_exe())
-        _fp = gguf.footprint(model.model) if lms_ctl else None
         _vram = _gpu_vram_mb() if lms_ctl else None
+        _fp = _load_footprint(model, _vram) if lms_ctl else None
         try:
             from . import ctxfit
+            if pinned:
+                progress(f"[{model.name}] checking measured input and counting unseen prompts with the GGUF tokenizer")
             ctx_fit = ctxfit.plan([model], tasks)[model.name]
         except Exception as e:
             ctx_fit = None
@@ -992,6 +1135,11 @@ def run_model_cycles(run_dirs: list[Path], model: Model, tasks: list[Task],
                 else [(0, "auto", list(tasks))])
         if ctx_fit:
             _log_context_plan(model, tasks, ctx_fit, progress)
+        if model.local:
+            from .telemetry import GpuSampler
+            if GpuSampler.available():
+                sampler = GpuSampler()
+                sampler.start()
 
         def _skipped(t: Task) -> bool:
             return (t.tier >= 2 and not model.supports_tools
@@ -1010,8 +1158,8 @@ def run_model_cycles(run_dirs: list[Path], model: Model, tasks: list[Task],
                          " — skipping model")
                 return
 
-        loaded_ctx = None
         rl_streak = 0
+        tools_rejected = False
         for bctx, gpu, group in plan:
             for t in group:
                 if _skipped(t):
@@ -1021,19 +1169,58 @@ def run_model_cycles(run_dirs: list[Path], model: Model, tasks: list[Task],
             if not live:
                 continue
             if lms_ctl and bctx != loaded_ctx:
+                if sampler and sample_start is not None:
+                    windows[loaded_ctx] = sampler.window(sample_start)
+                    loads[loaded_ctx]["telemetry"] = windows[loaded_ctx]
+                    sample_start = None
                 unloaded = False
                 if manage_memory:
                     progress(f"[{model.name}] lms: unloading to free VRAM...")
                     unloaded = lms.unload_all(
                         progress=lambda m: progress(f"[{model.name}] {m}"))
+                from .telemetry import available_ram_mib
+                from uuid import uuid4
+                background = sampler.baseline() if sampler and unloaded else None
+                load = dict(load_id=uuid4().hex, background_mib=background,
+                            ram_free_before_mib=available_ram_mib(), unloaded=unloaded)
+                if _fp and _vram:
+                    estimate = _vram_estimate(_fp, bctx, _vram, background)
+                    load["estimate"] = estimate
+                    if estimate["offload"] == "auto":
+                        gpu = "auto"
+                    progress(f"[{model.name}] VRAM: {estimate['base_mib']:,} MiB model + cache, "
+                             f"{estimate['reserve_mib']:,} MiB reserve "
+                             f"({estimate['basis']}, n={estimate['samples']})")
                 progress(f"[{model.name}] lms: loading {model.model} @ context "
                          f"{bctx:,} ({gpu} GPU offload) for {len(live)} task(s)"
                          f"{f' x {n_cycles} cycles' if n_cycles > 1 else ''}...")
+                if pinned:
+                    offsets = lms.log_offsets()
+                    instance = "suite-" + load["load_id"]
                 preload_ms = lms.load_model(
                     model.model, progress=lambda m: progress(f"[{model.name}] {m}"),
-                    context_length=bctx, gpu_offload=gpu)
-                info = lms.model_info(model.base_url or "http://localhost:1234/v1",
-                                      model.key_env, model.model)
+                    context_length=bctx, gpu_offload=gpu,
+                    **({"identifier": instance, "model": model, "pin": pin} if pinned else {}))
+                if preload_ms is None:
+                    if pinned:
+                        _stop_all(run_dirs, model.name, "weight_mismatch")
+                    progress(f"[{model.name}] explicit load failed, skipping model to avoid a JIT load")
+                    return
+                if pinned:
+                    info = lms.verified_info(model, instance, pin)
+                    adapter.instance_id = instance
+                    for r in runners:
+                        r.weight_pin = pin
+                        r.weights = {**pin_fields(pin), "instance": instance, "verified": True}
+                else:
+                    info = lms.model_info(model.base_url or "http://localhost:1234/v1",
+                                          model.key_env, model.model)
+                actual = dict((info or {}).get("actual") or {})
+                if pinned:
+                    actual.update(lms.load_evidence(offsets, gguf._MODELS_DIR / model.gguf_file))
+                actual.setdefault("placement", "unknown")
+                load.update(actual=actual, gpu=gpu, ram_free_loaded_mib=available_ram_mib())
+                loads[bctx] = load
                 meta = runners[0].warm_up(preload_ms=preload_ms,
                                           unloaded_others=unloaded, model_info=info)
                 _spread(meta)
@@ -1042,10 +1229,12 @@ def run_model_cycles(run_dirs: list[Path], model: Model, tasks: list[Task],
                              f"{meta['warmup_error']} — skipping model")
                     return
                 for rd in run_dirs:
-                    _stamp_load_plan(rd / model.name / "model_meta.json", plan)
+                    _stamp_load_plan(rd / model.name / "model_meta.json", plan, _fp, _vram, loads)
                 progress(f"[{model.name}] loaded @ {bctx:,} "
                          f"(cold {meta['cold_start_ms'] / 1000:.1f}s)")
                 loaded_ctx = bctx
+                if sampler and unloaded:
+                    sample_start = sampler.mark()
             for cycle in range(n_cycles):
                 runner = runners[cycle]
                 run_dir = runner.run_dir
@@ -1054,6 +1243,12 @@ def run_model_cycles(run_dirs: list[Path], model: Model, tasks: list[Task],
                              f"context {bctx:,} ({len(live)} task(s)) "
                              f"-> {run_dir.name}")
                 for i_task, task in enumerate(live, 1):
+                    if tools_rejected and task.tier >= 2:
+                        if cancel is not None and cancel.is_set():
+                            return
+                        _record_dropped(run_dir, model.name, task.id, "tools_rejected")
+                        progress(f"[{model.name}] {task.id}: skipped UNSCORED (provider rejected tools)")
+                        continue
                     progress(f"[{model.name}] > {task.id} started "
                              f"({i_task}/{len(live)}"
                              f"{f', cycle {cycle + 1}/{n_cycles}' if n_cycles > 1 else ''})"
@@ -1066,7 +1261,31 @@ def run_model_cycles(run_dirs: list[Path], model: Model, tasks: list[Task],
                                  f"tasks skipped")
                         return
                     try:
+                        if pinned:
+                            try:
+                                before = lms.verified_info(model, instance, pin).get("actual", {})
+                            except WeightError as exc:
+                                raise RequestRejected(str(exc), "weight_mismatch") from exc
+                        if sampler:
+                            runner.gpu_sampler = sampler
+                            runner.sample_mark = sampler.mark()
+                            runner.task_window = None
                         m = runner.run_task(task)
+                        if lms_ctl and m:
+                            observed = dict(load["actual"])
+                            if pinned:
+                                after = getattr(runner, "actual_after", before)
+                                if before != after or before != (info.get("actual") or {}):
+                                    load["unstable"] = True
+                                observed.update(before)
+                            if load.get("unstable"):
+                                observed = {"placement": "unknown"}
+                            m["hardware"] = dict(load_id=load["load_id"], requested_ctx=bctx,
+                                requested_gpu=gpu, actual=observed, estimate=load.get("estimate"),
+                                background_mib=background, telemetry=getattr(runner, "task_window", None),
+                                ram_free_before_mib=load["ram_free_before_mib"],
+                                ram_free_loaded_mib=load["ram_free_loaded_mib"],
+                                ram_free_mib=available_ram_mib())
                         rl_streak = 0
                         _record_context(run_dir / model.name / task.id, m, ctx_fit,
                                         task.id, loaded_ctx if lms_ctl else None)
@@ -1074,16 +1293,32 @@ def run_model_cycles(run_dirs: list[Path], model: Model, tasks: list[Task],
                             spend.add(m.get("cost_usd"))
                     except RequestRejected as rr:
                         task_dir = run_dir / model.name / task.id
+                        if rr.kind == "weight_mismatch":
+                            _record_dropped(run_dir, model.name, task.id, rr.kind)
+                            _stop_all(run_dirs, model.name, rr.kind)
+                            progress(f"[{model.name}] {task.id} UNSCORED: {rr}")
+                            return
+                        if rr.kind in ("cli_identity", "tool_use") and model.is_cli:
+                            _record_dropped(run_dir, model.name, task.id, rr.kind)
+                            _stop_all(run_dirs, model.name, "cli_identity")
+                            progress(f"[{model.name}] {task.id}: {rr}. UNSCORED. "
+                                     "Skipping this model. See the saved transcript for evidence.")
+                            return
                         if task_dir.exists():
                             shutil.rmtree(task_dir, ignore_errors=True)
                         _record_dropped(run_dir, model.name, task.id, rr.kind)
+                        if rr.kind == "tools_rejected" and task.tier >= 2 and not model.is_cli:
+                            tools_rejected = True
+                            rl_streak = 0
+                            progress(f"[{model.name}] {task.id}: provider rejected tools. "
+                                     f"Leaving tool tasks UNSCORED and continuing other tasks. {rr}")
+                            continue
                         done = sum(1 for t in tasks
                                    if (run_dir / model.name / t.id / "score.json").exists())
                         progress(
                             f"[{model.name}] {task.id}: provider REFUSED the request "
-                            f"({rr.kind}) - dropped UNSCORED, not zeroed. Every "
-                            f"remaining task would be refused the same way, so this "
-                            f"model is skipped. {done} completed task(s) saved. Fix the "
+                            f"({rr.kind}) - dropped UNSCORED. Stopping this model. "
+                            f"{done} completed task(s) saved. Fix the "
                             f"model's config and re-run {model.name}. -- {rr}")
                         _stop_all(run_dirs, model.name, rr.kind)
                         return
@@ -1096,8 +1331,9 @@ def run_model_cycles(run_dirs: list[Path], model: Model, tasks: list[Task],
                             (task_dir / stale).unlink(missing_ok=True)
                         _record_dropped(run_dir, model.name, task.id, "rate_limit")
                         rl_streak += 1
-                        progress(f"[{model.name}] {task.id}: provider rate-limited "
-                                 f"(429) - dropped UNSCORED, not zeroed. Re-run to fill "
+                        cause = "temporary credit hold (402)" if rl.detail.startswith("HTTP 402:") else "provider rate-limited (429)"
+                        progress(f"[{model.name}] {task.id}: {cause} "
+                                 f"- dropped UNSCORED, not zeroed. Re-run to fill "
                                  f"it in.")
                         if rl_streak < RATE_LIMIT_STREAK:
                             wait = min(float(getattr(rl, "retry_after", None)
@@ -1174,8 +1410,16 @@ def run_model_cycles(run_dirs: list[Path], model: Model, tasks: list[Task],
                         pred_str = ", predicted n/a (no comparable data)"
                     else:
                         pred_str = ""
+                    if model.is_cli:
+                        from .apicost import cli_usage_estimate
+                        estimate = cli_usage_estimate([m], model)
+                        pred_str = ", API estimate unavailable"
+                        if estimate:
+                            partial = " (partial)" if estimate["missing"] else ""
+                            pred_str = f", API estimate ${estimate['usd']:.4f}{partial}"
                     actual = m.get("cost_usd")
-                    actual_str = (f", actual ${actual:,.4f}"
+                    label = "billed" if m.get("cost_source") == "billed" else "list price"
+                    actual_str = (f", {label} ${actual:,.4f}"
                                   if actual is not None
                                   and not model.local and not model.is_cli else "")
                     progress(f"[{model.name}] {task.id}: {m['status']}, {score_str}, "
@@ -1183,17 +1427,33 @@ def run_model_cycles(run_dirs: list[Path], model: Model, tasks: list[Task],
                              f"tok {m['tokens_in'] or '?'}/{m['tokens_out'] or '?'}, "
                              f"retries {m['n_retries']}{pred_str}{actual_str}"
                              f"{_context_str(m.get('context'))}")
+                    if actual_str and forecast:
+                        previous = recorded[run_dir]
+                        recorded[run_dir] += actual
+                        warning = _forecast_warning(previous, recorded[run_dir], forecast)
+                        if warning:
+                            progress(f"[{model.name}] {warning}")
         progress(f"[{model.name}] done")
+    except WeightError as exc:
+        progress(f"[{model.name}] UNSCORED: {exc}")
+        _stop_all(run_dirs, model.name, "weight_mismatch")
+        return
     finally:
         if sampler:
             gpu = sampler.stop()
+            if sample_start is not None:
+                windows[loaded_ctx] = sampler.window(sample_start)
             if gpu:
                 for rd in run_dirs:
                     meta_path = rd / model.name / "model_meta.json"
                     meta = read_json(meta_path, {})
                     meta["gpu"] = gpu
+                    for group in meta.get("context_groups", []):
+                        group.update(loads.get(group["ctx"], {}))
+                        if group["ctx"] in windows:
+                            group["telemetry"] = windows[group["ctx"]]
                     write_json(meta_path, meta)
-                progress(f"[{model.name}] gpu: peak {gpu['vram_peak_mb']:,} MB "
+                progress(f"[{model.name}] gpu: peak {gpu['vram_peak_mb']:,} MiB "
                          f"VRAM · avg {gpu['power_avg_w']:.0f} W · "
                          f"{gpu['energy_wh']:.2f} Wh")
         if model.local and manage_memory:
@@ -1249,11 +1509,15 @@ def run_suite(models: list[Model], tasks: list[Task], run_dir: Path | None = Non
 
     from .validate import validate_models
     problems = validate_models(models)
+    if parallel and sum(m.local for m in models) > 1:
+        problems.append("Use serial mode to compare local weights without concurrent GPU loads.")
     if problems:
         raise ValueError("model configuration problems — fix these before "
                          "running:\n  " + "\n  ".join(problems))
 
     from . import budget
+    if any(getattr(t, "scoring_type", None) == "pytest" or getattr(t, "tier", 1) >= 2 for t in tasks):
+        isolation.require_windows()
     pre = budget.preflight(models, tasks, len(run_dirs) if run_dirs else 1)
     if pre["problems"] and not force:
         raise SpendRefused(
@@ -1292,6 +1556,13 @@ def run_suite(models: list[Model], tasks: list[Task], run_dir: Path | None = Non
             f"${pre['estimate']['billable']:,.2f}"
             + (f" (ceiling ${pre['cap']:,.2f})" if pre["cap"] else
                " (no ceiling set; put max_spend_usd in settings.local.json)"))
+    for row in pre["estimate"]["rows"]:
+        if row.get("blind"):
+            log(f"[{row['model']}] {row['blind']} tasks excluded from forecast due to missing usage")
+        risk = row.get("retry_scenario")
+        if risk:
+            log(f"[{row['model']}] forecast ${row['per_sweep']:.4f} per run, "
+                f"${row['per_sweep'] + risk['extra']:.4f} if {risk['task']} hits the output limit twice")
     _seen_bal = set()
     for _b in (pre["balances"] or {}).values():
         if not _b or _b.get("remaining") is None:
@@ -1335,7 +1606,8 @@ def _forecast_record(pre: dict, n_cycles: int) -> dict:
             continue
         rows.append({k: r[k] for k in
                      ("model", "basis", "priced", "tasks", "missing",
-                      "modelled", "blind", "known", "projected", "total")
+                      "modelled", "blind", "known", "projected", "total",
+                      "per_sweep", "high_peer", "retry_scenario", "fallback")
                      if k in r})
     bal = {}
     for b in (pre.get("balances") or {}).values():
@@ -1370,9 +1642,13 @@ def _manifest(models, tasks, run_dir: Path, tag: str, parallel: bool,
                      "sampling": dict(m.sampling or {}),
                      "sampling_profiles": {k: dict(v) for k, v in
                                            (m.sampling_profiles or {}).items()},
+                     **profiles.effort_record(m),
                      "effort": (m.effort_as_tested if m.effort_settable
                                 else None)}
             for m in models},
+        "local_weights": {m.name: {"gguf_file": m.gguf_file, "quantization": m.quantization,
+                                    "gguf_bytes": m.gguf_bytes, "variant_group": m.variant_group}
+                          for m in models if getattr(m, "gguf_file", "")},
         "cli_effort_default": _cli_effort_default(),
         "tasks": [{"id": t.id, "hash": t.content_hash, "tier": t.tier,
                    "category": t.category} for t in tasks],
@@ -1408,8 +1684,11 @@ def cycle_plan_summary(models: list[Model], tasks: list[Task],
         return []
     vram = _gpu_vram_mb()
     lines = []
+    pinned = [m for m in cycling if getattr(m, "gguf_file", None)]
+    from . import ctxfit
+    fits = ctxfit.plan(pinned, tasks) if pinned else {}
     for m in cycling:
-        plan = load_plan(m, tasks, gguf.footprint(m.model), vram)
+        plan = load_plan(m, tasks, _load_footprint(m, vram), vram, fits.get(m.name))
         detail = " + ".join(f"{c:,} {o} ({len(g)} task"
                             f"{'' if len(g) == 1 else 's'})"
                             for c, o, g in plan)

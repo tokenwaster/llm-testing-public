@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Maze Discovery — 24 Bots</title>
+<style>
+  *{box-sizing:border-box}
+  body{font-family:system-ui,Arial,sans-serif;background:#111;color:#eee;margin:0;padding:16px;display:flex;flex-direction:column;align-items:center}
+  h1{margin:6px 0 10px;font-size:22px}
+  #hud{display:flex;gap:18px;align-items:center;background:#1e1e1e;border:1px solid #333;border-radius:10px;padding:10px 16px;margin-bottom:12px}
+  #hud .label{font-size:12px;color:#aaa;text-transform:uppercase;letter-spacing:.08em}
+  #completed,#timer{font-size:20px;font-weight:700;color:#fff;min-width:60px;display:inline-block}
+  #reset{cursor:pointer;background:#2e7d32;color:#fff;border:0;border-radius:8px;padding:9px 16px;font-size:15px;font-weight:700}
+  #reset:hover{background:#388e3c}
+  #maze{position:relative;width:480px;height:480px;background:#fff;border:4px solid #444;border-radius:6px;overflow:hidden}
+  #mc{position:absolute;left:0;top:0;width:480px;height:480px;display:block}
+  .bot{position:absolute;width:13px;height:13px;border-radius:50%;border:1.5px solid #000;transform:translate(-50%,-50%);transition:left .18s linear,top .18s linear;pointer-events:none;z-index:5}
+  #info{margin-top:10px;font-size:13px;color:#bbb;max-width:520px;text-align:center}
+</style>
+</head>
+<body>
+<h1>Maze Discovery — 24 Exploring Bots</h1>
+<div id="hud">
+  <div><div class="label">Completed</div><span id="completed">0/24</span></div>
+  <div><div class="label">Timer (ticks)</div><span id="timer">0</span></div>
+  <button id="reset">Reset</button>
+</div>
+<div id="maze"><canvas id="mc" width="480" height="480"></canvas></div>
+<div id="info">Bots explore with Tremaux / DFS memory, backtrack from dead ends and never re-explore them. Timer freezes when the last bot arrives.</div>
+<script>
+'use strict';
+(function(){
+var ROWS=15, COLS=15, SIZE=480, CELL=SIZE/COLS;
+var canvas=document.getElementById('mc');
+var ctx=canvas.getContext('2d');
+var mazeEl=document.getElementById('maze');
+var completedEl=document.getElementById('completed');
+var timerEl=document.getElementById('timer');
+var resetBtn=document.getElementById('reset');
+
+function mulberry32(a){a=a|0;return function(){a=a+0x6D2B79F5|0;var t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
+function shuffleInPlace(arr,rng){for(var i=arr.length-1;i>0;i--){var j=(rng()*(i+1))|0;var t=arr[i];arr[i]=arr[j];arr[j]=t;}return arr;}
+
+var wallsGrid=null;
+var spawnPt={r:0,c:0};
+var exitPt={r:ROWS-1,c:COLS-1};
+var mazeSeed=1;
+
+var DIRS_ALL=[
+  {k:'n',dr:-1,dc:0},
+  {k:'e',dr:0,dc:1},
+  {k:'s',dr:1,dc:0},
+  {k:'w',dr:0,dc:-1}
+];
+function opposite(k){return k==='n'?'s':k==='s'?'n':k==='e'?'w':'e';}
+
+function generateMaze(seed){
+  var rng=mulberry32(seed);
+  var g=[];
+  for(var r=0;r<ROWS;r++){g.push([]);for(var c=0;c<COLS;c++){g[r].push({n:true,e:true,s:true,w:true});}}
+  var vis=[];
+  for(var i=0;i<ROWS;i++){vis.push([]);for(var j=0;j<COLS;j++)vis[i].push(false);}
+  vis[0][0]=true;
+  var stack=[{r:0,c:0}];
+  while(stack.length){
+    var cur=stack[stack.length-1];
+    var opts=[];
+    for(var d=0;d<4;d++){
+      var dd=DIRS_ALL[d];
+      var nr=cur.r+dd.dr,nc=cur.c+dd.dc;
+      if(nr<0||nr>=ROWS||nc<0||nc>=COLS)continue;
+      if(!vis[nr][nc])opts.push(dd);
+    }
+    if(!opts.length){stack.pop();continue;}
+    shuffleInPlace(opts,rng);
+    var pick=opts[(rng()*opts.length)|0];
+    var pr=cur.r+pick.dr,pc=cur.c+pick.dc;
+    g[cur.r][cur.c][pick.k]=false;
+    g[pr][pc][opposite(pick.k)]=false;
+    vis[pr][pc]=true;
+    stack.push({r:pr,c:pc});
+  }
+  wallsGrid=g;
+  spawnPt={r:0,c:0};
+  exitPt={r:ROWS-1,c:COLS-1};
+}
+
+function botColor(i){return 'hsl('+((i*360/24)|0)+',85%,52%)';}
+
+function makeBots(seed){
+  var arr=[];
+  // clear old bot divs
+  var olds=mazeEl.querySelectorAll('.bot');
+  for(var k=0;k<olds.length;k++)olds[k].remove();
+  for(var i=0;i<24;i++){
+    var rng=mulberry32((seed|0)^Math.imul(i+1,0x9E3779B1));
+    var order=[DIRS_ALL[0],DIRS_ALL[1],DIRS_ALL[2],DIRS_ALL[3]].slice();
+    shuffleInPlace(order,rng);
+    var b={
+      pos:{r:spawnPt.r,c:spawnPt.c},
+      path:[{r:spawnPt.r,c:spawnPt.c}],
+      deadEnds:[],
+      finishTick:null,
+      _visited:{},
+      _dead:{},
+      _stack:[{r:spawnPt.r,c:spawnPt.c}],
+      _order:order,
+      _color:botColor(i),
+      _el:null
+    };
+    b._visited[spawnPt.r+','+spawnPt.c]=1;
+    var el=document.createElement('div');
+    el.className='bot';
+    el.style.background=b._color;
+    el.style.left=((spawnPt.c+0.5)*CELL)+'px';
+    el.style.top=((spawnPt.r+0.5)*CELL)+'px';
+    mazeEl.appendChild(el);
+    b._el=el;
+    arr.push(b);
+  }
+  return arr;
+}
+
+function drawMaze(){
+  ctx.fillStyle='#ffffff';
+  ctx.fillRect(0,0,SIZE,SIZE);
+  // spawn / exit highlights
+  ctx.fillStyle='#c8f5c8';
+  ctx.fillRect(spawnPt.c*CELL+1,spawnPt.r*CELL+1,CELL-2,CELL-2);
+  ctx.fillStyle='#ffd2d2';
+  ctx.fillRect(exitPt.c*CELL+1,exitPt.r*CELL+1,CELL-2,CELL-2);
+  ctx.fillStyle='#0a7a0a';
+  ctx.font='bold '+(CELL*0.4)+'px sans-serif';
+  ctx.textAlign='center';ctx.textBaseline='middle';
+  ctx.fillText('S',(spawnPt.c+0.5)*CELL,(spawnPt.r+0.5)*CELL);
+  ctx.fillStyle='#a00';
+  ctx.fillText('E',(exitPt.c+0.5)*CELL,(exitPt.r+0.5)*CELL);
+  ctx.strokeStyle='#000';
+  ctx.lineWidth=3;
+  ctx.lineCap='square';
+  ctx.beginPath();
+  for(var r=0;r<ROWS;r++){
+    for(var c=0;c<COLS;c++){
+      var w=wallsGrid[r][c];
+      var x=c*CELL,y=r*CELL;
+      if(w.n){ctx.moveTo(x,y);ctx.lineTo(x+CELL,y);}
+      if(w.w){ctx.moveTo(x,y);ctx.lineTo(x,y+CELL);}
+      if(r===ROWS-1&&w.s){ctx.moveTo(x,y+CELL);ctx.lineTo(x+CELL,y+CELL);}
+      if(c===COLS-1&&w.e){ctx.moveTo(x+CELL,y);ctx.lineTo(x+CELL,y+CELL);}
+    }
+  }
+  ctx.stroke();
+}
+
+function updateHUD(){
+  var done=0;
+  var bs=window.game.bots;
+  for(var i=0;i<bs.length;i++)if(bs[i].finishTick!==null)done++;
+  completedEl.textContent=done+'/24';
+  timerEl.textContent=String(window.game.elapsed);
+  // move DOM dots smoothly via CSS transition (interpolated, centered)
+  for(var j=0;j<bs.length;j++){
+    var b=bs[j];
+    if(b._el){
+      b._el.style.left=((b.pos.c+0.5)*CELL)+'px';
+      b._el.style.top=((b.pos.r+0.5)*CELL)+'px';
+    }
+  }
+}
+
+// smooth interpolation helper for canvas-free DOM is CSS transition above;
+// also run rAF fine-tuner to keep dots centered during rapid jumps (lerp assist not needed)
+(function raf(){
+  requestAnimationFrame(raf);
+})();
+
+function stepBot(b){
+  if(b.finishTick!==null)return;
+  if(b.pos.r===exitPt.r&&b.pos.c===exitPt.c){b.finishTick=window.game.elapsed;return;}
+  var cur=b.pos;
+  var w=wallsGrid[cur.r][cur.c];
+  var order=b._order;
+  for(var i=0;i<order.length;i++){
+    var d=order[i];
+    if(w[d.k])continue;
+    var nr=cur.r+d.dr,nc=cur.c+d.dc;
+    if(nr<0||nr>=ROWS||nc<0||nc>=COLS)continue;
+    var key=nr+','+nc;
+    if(b._dead[key])continue;
+    if(b._visited[key])continue;
+    b.pos={r:nr,c:nc};
+    b.path.push({r:nr,c:nc});
+    b._visited[key]=1;
+    b._stack.push({r:nr,c:nc});
+    if(nr===exitPt.r&&nc===exitPt.c)b.finishTick=window.game.elapsed;
+    return;
+  }
+  // no unvisited forward move -> backtrack, record dead branch
+  var open=[];
+  for(var a=0;a<DIRS_ALL.length;a++){
+    var dd=DIRS_ALL[a];
+    if(w[dd.k])continue;
+    var or=cur.r+dd.dr,oc=cur.c+dd.dc;
+    if(or<0||or>=ROWS||oc<0||oc>=COLS)continue;
+    open.push({r:or,c:oc});
+  }
+  var isSpawn=(cur.r===spawnPt.r&&cur.c===spawnPt.c);
+  var shouldMark=false;
+  if(!isSpawn){
+    if(open.length===1)shouldMark=true;
+    else if(open.length>0){
+      var allDead=true;
+      for(var q=0;q<open.length;q++){if(!b._dead[open[q].r+','+open[q].c]){allDead=false;break;}}
+      if(allDead)shouldMark=true;
+    }
+  }
+  if(shouldMark){
+    var ck=cur.r+','+cur.c;
+    if(!b._dead[ck]){b._dead[ck]=1;b.deadEnds.push({r:cur.r,c:cur.c});}
+  }
+  if(b._stack.length>1){
+    b._stack.pop();
+    var par=b._stack[b._stack.length-1];
+    b.pos={r:par.r,c:par.c};
+    b.path.push({r:par.r,c:par.c});
+    if(par.r===exitPt.r&&par.c===exitPt.c)b.finishTick=window.game.elapsed;
+  }
+}
+
+window.game={
+  elapsed:0,
+  size:{rows:ROWS,cols:COLS},
+  spawn:{r:0,c:0},
+  exit:{r:ROWS-1,c:COLS-1},
+  bots:[],
+  walls:function(r,c){
+    if(r<0||r>=ROWS||c<0||c>=COLS)return{n:true,e:true,s:true,w:true};
+    var w=wallsGrid[r][c];
+    return{n:!!w.n,e:!!w.e,s:!!w.s,w:!!w.w};
+  },
+  tick:function(n){
+    n=Math.floor(Number(n));
+    if(!(n>0))return;
+    for(var i=0;i<n;i++){
+      var all=true;
+      var bs=window.game.bots;
+      for(var k=0;k<bs.length;k++){if(bs[k].finishTick===null){all=false;break;}}
+      if(all)break;
+      window.game.elapsed++;
+      for(var j=0;j<bs.length;j++){
+        var b=bs[j];
+        if(b.finishTick!==null)continue;
+        stepBot(b);
+      }
+    }
+    updateHUD();
+  },
+  reset:function(seed){
+    var s;
+    if(typeof seed==='number'&&isFinite(seed))s=Math.floor(seed)|0;
+    else s=(Math.random()*0x7fffffff)|0;
+    mazeSeed=s;
+    generateMaze(mazeSeed);
+    window.game.elapsed=0;
+    window.game.size={rows:ROWS,cols:COLS};
+    window.game.spawn={r:spawnPt.r,c:spawnPt.c};
+    window.game.exit={r:exitPt.r,c:exitPt.c};
+    window.game.bots=makeBots(mazeSeed);
+    drawMaze();
+    updateHUD();
+  }
+};
+
+resetBtn.addEventListener('click',function(){window.game.reset();});
+window.game.reset((Math.random()*0x7fffffff)|0);
+// visible timer runs automatically while any bot searches; frozen after last arrival
+setInterval(function(){
+  var bs=window.game.bots;
+  var all=true;
+  for(var i=0;i<bs.length;i++)if(bs[i].finishTick===null){all=false;break;}
+  if(!all)window.game.tick(1);
+},70);
+})();
+</script>
+</body>
+</html>

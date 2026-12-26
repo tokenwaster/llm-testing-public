@@ -26,6 +26,209 @@ that version — there is never an `## Unreleased` stranded between two releases
 
 ## Unreleased
 
+## 0.7.52 — Reasoning effort visibility
+
+- Show recorded reasoning effort separately from documented model and provider defaults on public and private profiles. Identify mixed and unrecorded trial settings without inferring historical levels from current CLI settings.
+- Display effort in run selection, startup logs, saved outputs, comparisons and downloads. Capture request metadata for future reports without changing model requests or scores.
+- Outline controlled reasoning effort comparisons in docs/V0.8-PLAN.md.
+
+## 0.7.51 — Site navigation, model browsing and report status
+
+- Split the public and private reports into dedicated pages. Group header links by purpose, highlight the current page and preserve links to saved GGUF comparisons.
+- Separate model registration, provider credentials, pricing, parameters, spending and server controls. Show API catalogs next to the provider selector and add model search to rankings and comparisons.
+- Limit GPU memory selectors to 32 GiB while keeping larger context windows available.
+- Show elapsed time while reports rebuild after a benchmark. Disable Stop during that phase so a completed run keeps its completion status.
+
+## 0.7.50 — Phase 1B analytics and API cost forecasting
+
+- Add shareable model report cards, failure costs, output budget usage, agent efficiency, difficulty and context breakdowns, repeat consistency and GPU efficiency to public and private reports. Compare selected tasks and inspect the cost of individual failures.
+- Forecast API spend from matching task revisions and output limits. Prefer same-route history, identify fallback estimates and show high-cost and retry scenarios separately. Warn when recorded costs exceed the forecast and compare each completed cycle with its own estimate.
+- Expand Overview field notes and add Muse Glimmer, Ornith and Fable 5.2 stories. Benchmark tasks, scoring and retry policies are unchanged.
+
+## 0.7.49 — Phase 1 model profiles and completion metrics
+
+- Show completion rates and scores on completed submissions alongside official results. Highlight category strengths, weaknesses and failure patterns without changing scores.
+- Add copyable local settings, GGUF revision links and a GPU fit selector to model pages. Distinguish current presets from recorded settings.
+- Expand Overview field notes with evidence links, copyable video briefs and optional YouTube reviews.
+
+## 0.7.48 — Historical quantization comparisons
+
+- Match historical trials by task and recorded settings. Average repeats within each shared setting, then give those settings equal weight per task. Unmatched trials stay in the ordinary results without disqualifying valid comparisons.
+- Open matching trials by default in the output viewer. Keep inspection-only trials selectable and preserve links to specific runs.
+
+## 0.7.47 — Side-by-side outputs and quantization summaries
+
+- Compare saved responses and tool calls side by side for two precisions of the same local model. Select individual runs and share a link to the comparison.
+- Summarize score and weight changes across matched pairs. Rank tasks by the mean change at higher precision, giving each model equal weight. Trials with different or incomplete settings remain available for inspection only.
+
+## 0.7.46 — Local model precision labels
+
+- Show the selected precision in live progress, job status and dashboard logs. Keep the original model IDs for history and file links.
+- Use recorded GGUF precision in report headings, task outputs and matched comparison labels. Remove redundant precision suffixes from model names.
+
+## 0.7.45 — Local context prediction
+
+- Prefer measured first-turn input counts. For unseen prompts, use the pinned GGUF vocabulary and chat template before loading weights. Cache the counts and label fallback estimates.
+- Add an offline token preview to Run and show prediction sources alongside measured input in reports and logs.
+- Display the measured input range for CTX-008 while preserving the task ID, prompt, scoring and historical links.
+
+## 0.7.44 — LM Studio loading, frontier selection and site navigation
+
+- Load pinned GGUF variants by their exact LM Studio keys. Verify the loaded instance even when the model list omits a nondefault precision. Skip registrations without a unique key.
+- Add seven frontier configurations and remove five. Document the coverage, score and availability criteria in the README and Methodology page.
+- Standardize headings and navigation across public and private pages. Highlight the current section, add a mobile menu and keep management links available throughout the private site.
+
+## 0.7.43 — OpenAI tool calling and rejection handling
+
+- Use the Responses API for direct OpenAI agentic tasks. Keep reasoning items in memory across tool turns and record the endpoint and token usage for each attempt.
+- When a provider rejects tool calling, leave affected tasks unscored, show the reason in the run report and continue tasks that do not require tools.
+
+## 0.7.42 — Local GPU estimates and load telemetry
+
+- Use one VRAM estimate across the loader, Run page and public reports. Calibrate overhead from compatible completed loads while keeping weight sizes specific to each quantization.
+- Record background GPU use, free system RAM, requested and observed load settings, and per-task VRAM samples when available.
+- Show estimated capacity, confidence and potential spill to system RAM. Compare generation speed only for matched full and partial GPU placements.
+
+## 0.7.41 — Local quantization safeguards and comparisons
+
+- Pin local registrations to specific GGUF files and verify the loaded instance, precision and size before scoring. Keep mismatched results unscored.
+- Register nine additional variants, preserve historical model names and align context estimates for sibling precisions.
+- Show precision on Run and results pages. Compare matched trials by quality, speed, memory, energy and repeatability, with links from Overview field notes.
+
+## 0.7.40 — Flint field note and story outline
+
+- Show the time Flint V1.1 Free spent on consecutive tasks that reached their deadlines while streaming reasoning without an answer. Include retry time and link to the saved run.
+- Add the seven-task example to the story outline and test that separate runs, stalled streams and completed answers break the streak.
+
+## 0.7.39 — Family color recovery and safer saves
+
+- Restore seven family colors from Git and assign distinct colors to the eight remaining default-grey families. Keep the existing Claude, GPT, Gemini and Qwen selections.
+- Reject stale or incomplete organizer saves and preserve individual colors across family moves and renames.
+- Update only changed files, back up the previous settings and roll back failed writes. Defer report refreshes during active runs.
+
+## 0.7.38 — Model attribution, cost estimates and results navigation
+
+- Check Claude and Codex responses for model changes and native delegation. Preserve identity evidence and leave rejected tasks unscored.
+- Refresh OpenRouter rates against eligible endpoints. Register direct API rates, account for cache traffic and long prompts, and show subscription API estimates separately from spend.
+- Exclude partial models from the ranked Fleet mean, show coverage by difficulty and keep missing costs out of efficiency comparisons.
+- Combine local GPU energy across measured sessions, account for shared cycles and show memory estimates by context.
+- Reorganize the public Overview and private dashboard, add billing links and publishable evidence stories, and update the content outline.
+
+## 0.7.37 — SQLite result index and incremental reports
+
+- Index local results in SQLite and share one snapshot across the Run page. The original JSON files remain authoritative.
+- Reuse unchanged report pages and downloads. Use `harness report --rebuild` after restoring files with preserved sizes and timestamps.
+- Keep public exports and archived reports static and independent of the local index.
+
+## 0.7.36 — CLI tool calls and completion messages
+
+- Accept standalone tool calls, completion summaries inside or alongside a calls array, and completion messages formatted as a done tool.
+- Validate the full reply before dispatch, preserve the 32-call limit per turn and return actual tool results before accepting completion.
+
+## 0.7.35 — Muse Glimmer and model registration
+
+- Register Muse Glimmer 1.5 locally and distinguish it from the original local model and the OpenRouter version. Existing model IDs and score histories stay intact.
+- Match registrations by endpoint and model ID. Resolve name collisions without overwriting existing entries and skip LM Studio aliases that point to the same GGUF file.
+
+## 0.7.34 — Overview Field Notes and LM Studio offload planning
+
+- Select up to nine findings from twelve topics. Show three per page and feature each model at most once across Field Notes. Group activity from multi-model runs.
+- Request one prediction slot per explicit LM Studio load. Use comparable VRAM measurements to plan GPU offload, record telemetry per context group and show estimates on Run.
+
+## 0.7.33 — Windows resource limits and server controls
+
+- Cap each grading job or standalone Python tool at two logical processors. Monitor scratch storage, directory entries and cumulative writes. Check the combined workspace size before copying files back.
+- Restart the operator server and configured LAN gateway from Backend. Refuse restart during active runs, report refreshes and concurrent writes.
+- Add a Windows Task Scheduler launcher for automatic startup at sign-in under the operator's account.
+
+## 0.7.32 — Windows isolation, frontier labels and Claude 5.6
+
+- Run submitted Python with Windows AppContainer and Job Objects. Bound subprocess output, keep browser grading and Studio capture offline, and verify structured checker outcomes.
+- Route Claude and Codex agent actions through the harness workspace tools and enforce the task turn limit. Historical native CLI agent results and host timings used different execution conditions.
+- Apply operator request checks to the family manager, separate private tests from public exports and pin the existing Python dependencies.
+- Register Claude Opus 5.6 and Sonnet 5.6 through the subscription CLI with API-equivalent pricing. Update the saved frontier model selections.
+
+## 0.7.31 — Cloud output budgets and website fixes
+
+- DeepSeek V4.1 Flash, Gemini 4 Carbon, Ling 3.1 Flash and Qwen4 35B A3B now request 65,536 output tokens. OpenRouter registration uses the highest advertised endpoint limit up to that budget and checks temperature support on eligible routes.
+- Overview controls and task summaries wrap on narrow screens. Wide tables scroll within their sections on Backend, Info and Special.
+- Added keyboard sorting, accessible control labels and main landmarks. Untested matrix cells link to the task page. Archived methodology pages keep their grading and effort sections available.
+
+## 0.7.30 — Run filters and responsive headings
+
+- Cloud and Local each have independent Incomplete only and Hide disabled filters. Empty groups hide automatically and selected models stay selected.
+- Let page titles wrap to fit the available space. Removed forced line breaks in the model finder and Fable story and adjusted the Overview layout.
+
+## 0.7.29 — Collapsible model groups on the Run page
+
+- Browse Cloud and Local models by interface, then family. Collapsed groups show selected counts. Status refreshes preserve selections and expanded groups.
+
+## 0.7.28 — Context sizing and temporary credit holds
+
+- Calibrate against the full live task set, guard against extrapolating from short examples, and reuse exact prompt counts from rejections without treating them as successful grades. The Qwen3.8 27B CTX-008 sizing failure was moved to private recovery storage for a rerun.
+- OpenRouter in-flight credit holds use bounded rate-limit backoff. Exhausted holds stay unscored. Ordinary billing refusals still stop the model.
+
+## 0.7.27 — LAN access and model parameter review
+
+- On configured machines, the operator server starts and stops the password-protected HTTPS gateway alongside localhost. Generated apps use a separate port.
+- Refresh Model Parameters on the Backend page previews OpenRouter pricing and supported creator sampling settings. Applying selected groups requires confirmation and is blocked during active runs or when the preview is stale.
+
+## 0.7.26 — Provider-aware sampling for new registrations
+
+- OpenRouter registration now omits temperature unless an endpoint advertises support. This fixes the Mistral 5 Nano validation failure.
+- Added LFM3 1.7B and Mistral 5 Nano settings, completed the Qwen4 sampling profiles and refreshed DeepSeek V4.1 Flash pricing. See the [model parameter audit](docs/MODEL-PARAMETERS-2026-12-21.md) for source links.
+
+## 0.7.25 — Context planning, provider requests and report display
+
+### Model management and scoring display
+
+- Check installed LM Studio Hub revisions from the backend without downloading weights. Files without a Hub revision are listed separately.
+- Show extra precision for near-perfect scores so only a perfect score displays as 1.000.
+- Route Kimi K3.1 Pro directly through Moonshot, omit fixed sampling controls and preserve tool-call continuations in memory.
+
+### Output reservations and report typography
+
+- When a hosted OpenAI-compatible endpoint explicitly rejects a prompt plus output reservation, use the reported remaining room for a retry within the existing attempt limit. The full prompt and configured model budget are preserved. Attempts record the adjusted limit. The saved GPT-OSS 120B CTX-008 request left 1,259 tokens available.
+- The shared header and report pages use regular-width system fonts. The model finder and overview headings have a smaller, more readable scale.
+
+### Local context planning
+
+- Match exact GGUF variants and account for hybrid, shared and sliding-window caches. Convert NVIDIA MiB to decimal GB before applying the 10% reserve.
+- Removed the 96,000-token overrides for Ornith 1.0 35B, Qwen3.6 35B A3B, Qwen3.6 27B and Qwen3 Coder Next. Moved only the four CTX-008 rejections at that limit out of live results for reruns. See [local VRAM audit](docs/LOCAL-VRAM-AUDIT-2026-12-21.md) for the offline estimates.
+
+### Streamed context errors and provider metadata
+
+- Both API streaming adapters use the shared HTTP error policy: context overflow
+  is non-retryable, while transient errors retain retries.
+- Refreshed provider capabilities and disabled five registrations without a
+  verified active OpenRouter route; identities and historical results stay intact.
+  Exact route observations and Laguna sampling provenance are recorded in
+  `docs/PROVIDER-METADATA-2026-12-20.md`.
+- Missing OpenRouter capabilities leave sampling comparisons unverified rather
+  than falsely stale; the tooltip explains both missing-record and metadata cases.
+  Laguna S now cites its own generation configuration; temperature stays 1.0.
+
+### Claude registration pricing and agent guidance
+
+- New Claude 5.5 CLI registrations use model-specific base API-equivalent rates
+  matching their pinned YAMLs; older models retain their existing family rates.
+  Regression coverage checks alias resolution, pricing, and existing-file protection.
+- Agent instructions now describe both CLI effort transports and distinguish the
+  Claude-only default-effort metadata from Codex. No benchmark runs were started.
+
+## 0.7.24 — Accept a leading UTF-8 BOM in pipeline JSON
+
+### Data pipeline grading
+
+The ag-004 checker accepts an optional UTF-8 byte-order mark before the JSON
+array. All five content checks and the task prompt are unchanged. Of 237 saved
+pipeline outputs across the live, archived and cleared runs, two had a BOM.
+Both went from 0/5 to 5/5 on isolated replay. Original grades and checkers are
+preserved in each result's grading-history directory.
+
+- 2026-09-25_084930 / codex-cli-gpt-6-luna-high
+- 2026-12-20_221953 / codex-cli-gpt-6.1-terra
+
 ## 0.7.23 — easy/hard by cloud results, sampling that reaches every route
 
 ### LM Studio never received `repetition_penalty`

@@ -117,3 +117,27 @@ def test_a_stall_is_charged_to_infra_and_a_live_timeout_to_the_model():
     assert live["category"] == "think-timeout"
     assert live["attribution"] == "model"
     assert _classify(None)["category"] == "think-timeout"
+
+
+@pytest.mark.parametrize("adapter_class", [adapters.OpenAICompatAdapter, adapters.AnthropicAdapter])
+@pytest.mark.parametrize("error, retryable, kind", [
+    ({"message": "request exceeds the available context size", "code": 400}, False, "api"),
+    ({"message": "exceed_context_size_error: too many tokens"}, False, "api"),
+    ({"message": "overloaded", "code": 503}, True, "api"),
+    ({"message": "temporary provider failure"}, True, "api"),
+    ({"message": "invalid key", "code": 401}, False, "auth"),
+    ({"message": "slow down", "code": 429}, True, "rate_limit"),
+])
+def test_stream_errors_use_the_shared_retry_policy(monkeypatch, adapter_class, error, retryable, kind):
+    clock = _Clock()
+    monkeypatch.setattr(adapters, "now_ms", clock)
+    event = "data: " + json.dumps({"type": "error", "error": error})
+    monkeypatch.setattr(adapters.httpx, "stream",
+                        lambda *a, **k: _Stream(clock, [(1, event)]))
+    monkeypatch.setenv("TEST_STREAM_KEY", "test-only")
+    model = Model(name="m", provider="mock", model="x", key_env="TEST_STREAM_KEY",
+                  base_url="http://example.invalid/v1", local=True)
+    with pytest.raises(AdapterError) as caught:
+        adapter_class(model)._chat_stream({}, timeout_s=10)
+    assert caught.value.retryable is retryable
+    assert caught.value.kind == kind

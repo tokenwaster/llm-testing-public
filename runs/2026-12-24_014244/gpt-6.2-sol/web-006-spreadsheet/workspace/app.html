@@ -1,0 +1,379 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mini Spreadsheet</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 24px;
+    background: #eef3f8;
+    color: #172a40;
+    font: 15px/1.5 system-ui, sans-serif;
+  }
+  main {
+    max-width: 1100px;
+    min-width: 600px;
+    min-height: 400px;
+    margin: 0 auto;
+    padding: 24px;
+    border: 1px solid #cdd8e4;
+    border-radius: 14px;
+    background: #fff;
+  }
+  h1 { margin: 0; font-size: 26px; }
+  p { margin: 6px 0 18px; color: #475b72; }
+  code { color: #134e75; }
+  table {
+    width: 100%;
+    table-layout: fixed;
+    border-collapse: collapse;
+  }
+  th, td { height: 34px; padding: 0; border: 1px solid #cdd8e4; }
+  th {
+    background: #eaf1f8;
+    color: #344d66;
+    font-size: 13px;
+    font-weight: 650;
+  }
+  thead th:first-child { width: 40px; }
+  td input {
+    display: block;
+    width: 100%;
+    min-width: 0;
+    height: 33px;
+    padding: 0 6px;
+    border: 0;
+    background: #fff;
+    color: inherit;
+    font: 13px ui-monospace, monospace;
+  }
+  td input:focus {
+    outline: 2px solid #1468ba;
+    outline-offset: -2px;
+    background: #f0f7ff;
+  }
+  td input[data-error] { color: #9b2929; }
+  .export-panel { margin-top: 18px; }
+  .export-bar { display: flex; align-items: center; gap: 12px; }
+  button {
+    padding: 8px 14px;
+    border: 0;
+    border-radius: 6px;
+    background: #145e9a;
+    color: #fff;
+    font: inherit;
+    font-weight: 650;
+    cursor: pointer;
+  }
+  button:hover { background: #104c7c; }
+  button:focus-visible, textarea:focus-visible { outline: 2px solid #1468ba; outline-offset: 2px; }
+  #status { color: #475b72; font-size: 13px; }
+  label { display: block; margin: 10px 0 4px; font-size: 13px; font-weight: 650; }
+  textarea {
+    display: block;
+    width: 100%;
+    min-height: 86px;
+    resize: vertical;
+    padding: 8px;
+    border: 1px solid #cdd8e4;
+    border-radius: 6px;
+    background: #f8fafc;
+    color: inherit;
+    font: 13px/1.5 ui-monospace, monospace;
+  }
+</style>
+</head>
+<body>
+<main>
+  <h1>Mini Spreadsheet</h1>
+  <p id="instructions">Select a cell to edit it. Press Enter or click away to save. Start formulas with <code>=</code>, for example <code>=A1*2+B2</code>.</p>
+  <table aria-label="Spreadsheet" aria-describedby="instructions">
+    <thead><tr id="columns"><th aria-label="Row numbers"></th></tr></thead>
+    <tbody id="rows"></tbody>
+  </table>
+  <div class="export-panel">
+    <div class="export-bar">
+      <button type="button" id="export">Export CSV</button>
+      <span id="status" role="status"></span>
+    </div>
+    <label for="csv">CSV output</label>
+    <textarea id="csv" readonly wrap="off" spellcheck="false"></textarea>
+  </div>
+</main>
+<script>
+(() => {
+  "use strict";
+
+  const columns = "ABCDEFGHIJ";
+  const cells = new Map();
+  const grid = [];
+  const header = document.getElementById("columns");
+  const body = document.getElementById("rows");
+  const status = document.getElementById("status");
+  const numberPattern = /^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/;
+  let editing = null;
+
+  for (const column of columns) {
+    const th = document.createElement("th");
+    th.scope = "col";
+    th.textContent = column;
+    header.append(th);
+  }
+
+  for (let row = 1; row <= 10; row++) {
+    const tr = body.insertRow();
+    const th = document.createElement("th");
+    th.scope = "row";
+    th.textContent = row;
+    tr.append(th);
+    const rowCells = [];
+    grid.push(rowCells);
+
+    for (const column of columns) {
+      const address = column + row;
+      const input = document.createElement("input");
+      input.type = "text";
+      input.id = "cell-" + address;
+      input.setAttribute("aria-label", address);
+      input.autocomplete = "off";
+      input.spellcheck = false;
+      tr.insertCell().append(input);
+
+      const cell = { input, raw: "", display: "", error: null, formula: null };
+      cells.set(address, cell);
+      rowCells.push(cell);
+
+      input.addEventListener("focus", () => {
+        editing = cell;
+        input.value = cell.raw;
+        input.removeAttribute("data-error");
+      });
+      input.addEventListener("click", () => {
+        if (document.activeElement !== input) input.focus();
+      });
+      input.addEventListener("blur", () => {
+        if (editing !== cell) return;
+        editing = null;
+        commit(cell, input.value);
+      });
+      input.addEventListener("keydown", event => {
+        if (event.key === "Enter" && !event.isComposing) {
+          event.preventDefault();
+          input.blur();
+        }
+      });
+    }
+  }
+
+  // Compile to postfix instructions while collecting cell dependencies.
+  function parse(source) {
+    let pos = 0;
+    const code = [];
+    const refs = new Set();
+
+    function skipSpace() {
+      while (pos < source.length && /\s/.test(source[pos])) pos++;
+    }
+
+    function expression() {
+      term();
+      skipSpace();
+      while (source[pos] === "+" || source[pos] === "-") {
+        const op = source[pos++];
+        term();
+        code.push(["binary", op]);
+        skipSpace();
+      }
+    }
+
+    function term() {
+      factor();
+      skipSpace();
+      while (source[pos] === "*" || source[pos] === "/") {
+        const op = source[pos++];
+        factor();
+        code.push(["binary", op]);
+        skipSpace();
+      }
+    }
+
+    function factor() {
+      skipSpace();
+      const signs = [];
+      while (source[pos] === "+" || source[pos] === "-") {
+        signs.push(source[pos++]);
+        skipSpace();
+      }
+
+      if (source[pos] === "(") {
+        pos++;
+        expression();
+        skipSpace();
+        if (source[pos++] !== ")") throw new Error("Missing closing parenthesis");
+      } else {
+        const rest = source.slice(pos);
+        const number = rest.match(numberPattern);
+        const reference = rest.match(/^[a-z]+\d+/i);
+        if (number) {
+          pos += number[0].length;
+          code.push(["number", Number(number[0])]);
+        } else if (reference) {
+          pos += reference[0].length;
+          const target = cells.get(reference[0].toUpperCase());
+          if (!target) throw new Error("Unknown cell");
+          refs.add(target);
+          code.push(["reference", target]);
+        } else {
+          throw new Error("Expected a number, cell, or parenthesis");
+        }
+      }
+
+      while (signs.length) code.push(["unary", signs.pop()]);
+    }
+
+    expression();
+    skipSpace();
+    if (pos !== source.length) throw new Error("Unexpected input");
+    return { code, refs };
+  }
+
+  function commit(cell, text) {
+    if (cell.raw !== text) {
+      cell.raw = text;
+      cell.formula = null;
+      if (text.startsWith("=")) {
+        try {
+          cell.formula = parse(text.slice(1));
+        } catch {
+          // A formula with no compiled instructions is invalid.
+        }
+      }
+      if (document.getElementById("csv").value) {
+        status.textContent = "Sheet changed. Export again to refresh the CSV.";
+      }
+    }
+    recalculate();
+  }
+
+  // A cell is in a cycle exactly when one of its dependency paths returns to it.
+  function isCyclic(start) {
+    if (!start.formula) return false;
+    const seen = new Set();
+    const pending = [...start.formula.refs];
+    while (pending.length) {
+      const cell = pending.pop();
+      if (cell === start) return true;
+      if (seen.has(cell)) continue;
+      seen.add(cell);
+      if (cell.formula) {
+        for (const dependency of cell.formula.refs) pending.push(dependency);
+      }
+    }
+    return false;
+  }
+
+  function recalculate() {
+    const cycles = new Set([...cells.values()].filter(isCyclic));
+    const results = new Map();
+
+    function evaluate(cell) {
+      if (results.has(cell)) return results.get(cell);
+      let result;
+      if (cycles.has(cell)) {
+        result = { error: "#CYCLE" };
+      } else if (!cell.raw.startsWith("=")) {
+        result = { value: cell.raw };
+      } else if (!cell.formula) {
+        result = { error: "#ERR" };
+      } else {
+        const stack = [];
+        try {
+          for (const [kind, operand] of cell.formula.code) {
+            let value;
+            if (kind === "number") {
+              value = operand;
+            } else if (kind === "reference") {
+              const referenced = evaluate(operand);
+              if (referenced.error) throw new Error("Invalid dependency");
+              value = Number(referenced.value);
+            } else if (kind === "unary") {
+              const item = stack.pop();
+              value = operand === "-" ? -item : item;
+            } else {
+              const right = stack.pop();
+              const left = stack.pop();
+              switch (operand) {
+                case "+": value = left + right; break;
+                case "-": value = left - right; break;
+                case "*": value = left * right; break;
+                case "/": value = left / right; break;
+              }
+            }
+            if (!Number.isFinite(value)) throw new Error("Invalid number");
+            stack.push(value);
+          }
+          result = { value: stack[0] };
+        } catch {
+          result = { error: "#ERR" };
+        }
+      }
+      results.set(cell, result);
+      return result;
+    }
+
+    for (const cell of cells.values()) {
+      const result = evaluate(cell);
+      cell.error = result.error || null;
+      cell.display = cell.error || String(result.value);
+      if (cell !== editing) {
+        cell.input.value = cell.display;
+        cell.input.toggleAttribute("data-error", Boolean(cell.error));
+      }
+    }
+  }
+
+  function findCell(address) {
+    const cell = cells.get(String(address).toUpperCase());
+    if (!cell) throw new RangeError("Unknown cell: " + address);
+    return cell;
+  }
+
+  window.sheet = {
+    set(address, text) {
+      const cell = findCell(address);
+      const raw = String(text);
+      if (editing === cell) {
+        cell.input.value = raw;
+        cell.input.blur();
+      } else {
+        commit(cell, raw);
+      }
+    },
+    get(address) {
+      return findCell(address).input.value;
+    },
+    raw(address) {
+      return findCell(address).raw;
+    }
+  };
+
+  function csvField(value) {
+    return /[",\r\n]/.test(value) ? '"' + value.replace(/"/g, '""') + '"' : value;
+  }
+
+  document.getElementById("export").addEventListener("click", () => {
+    if (editing) editing.input.blur();
+    document.getElementById("csv").value = grid
+      .map(row => row.map(cell => csvField(cell.display)).join(","))
+      .join("\n");
+    status.textContent = "Exported 10 rows × 10 columns.";
+  });
+
+  recalculate();
+})();
+</script>
+</body>
+</html>

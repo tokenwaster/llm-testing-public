@@ -1,0 +1,414 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mini Spreadsheet</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font: 15px system-ui, sans-serif;
+      color: #182b26;
+      background: #eef3f0;
+    }
+
+    * { box-sizing: border-box; }
+
+    body { margin: 0; padding: 24px; }
+
+    main {
+      width: 100%;
+      max-width: 1040px;
+      min-width: 600px;
+      min-height: 400px;
+      margin: 0 auto;
+      padding: 20px;
+      border: 1px solid #cddbd4;
+      border-radius: 12px;
+      background: #fff;
+    }
+
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 16px;
+    }
+
+    h1 { margin: 0; font-size: 1.4rem; }
+
+    button {
+      padding: 8px 14px;
+      border: 0;
+      border-radius: 6px;
+      background: #17604a;
+      color: #fff;
+      font: inherit;
+      cursor: pointer;
+    }
+
+    button:hover { background: #104b39; }
+
+    table {
+      width: 100%;
+      table-layout: fixed;
+      border-collapse: collapse;
+    }
+
+    th, td {
+      height: 34px;
+      padding: 0;
+      border: 1px solid #d7e1dc;
+    }
+
+    th {
+      background: #edf4f0;
+      color: #375148;
+      font-size: 0.85rem;
+      font-weight: 600;
+    }
+
+    thead th:first-child { width: 36px; }
+
+    td input {
+      display: block;
+      width: 100%;
+      height: 33px;
+      padding: 0 6px;
+      border: 0;
+      border-radius: 0;
+      background: transparent;
+      color: inherit;
+      font: inherit;
+    }
+
+    td input:focus {
+      outline: 2px solid #21785d;
+      outline-offset: -2px;
+      background: #f4fbf7;
+    }
+
+    label {
+      display: block;
+      margin: 16px 0 6px;
+      font-size: 0.9rem;
+      font-weight: 600;
+    }
+
+    textarea {
+      display: block;
+      width: 100%;
+      min-height: 82px;
+      padding: 8px;
+      border: 1px solid #cddbd4;
+      border-radius: 6px;
+      color: inherit;
+      font: 0.85rem ui-monospace, monospace;
+      resize: vertical;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Mini Spreadsheet</h1>
+      <button id="export" type="button">Export CSV</button>
+    </header>
+
+    <table aria-label="Spreadsheet">
+      <thead><tr id="column-headers"><th aria-label="Row"></th></tr></thead>
+      <tbody id="grid"></tbody>
+    </table>
+
+    <label for="csv">CSV output</label>
+    <textarea id="csv" readonly spellcheck="false"></textarea>
+  </main>
+
+  <script>
+    "use strict";
+
+    const columns = [..."ABCDEFGHIJ"];
+    const cells = new Map();
+    const rows = [];
+    let editing = null;
+
+    const columnHeaders = document.getElementById("column-headers");
+    const grid = document.getElementById("grid");
+
+    for (const column of columns) {
+      const header = document.createElement("th");
+      header.scope = "col";
+      header.textContent = column;
+      columnHeaders.append(header);
+    }
+
+    for (let rowNumber = 1; rowNumber <= 10; rowNumber++) {
+      const row = document.createElement("tr");
+      const header = document.createElement("th");
+      const rowCells = [];
+      header.scope = "row";
+      header.textContent = rowNumber;
+      row.append(header);
+
+      for (const column of columns) {
+        const address = column + rowNumber;
+        const slot = document.createElement("td");
+        const input = document.createElement("input");
+        input.type = "text";
+        input.id = "cell-" + address;
+        input.setAttribute("aria-label", address);
+        input.autocomplete = "off";
+        input.spellcheck = false;
+
+        const cell = {
+          input,
+          raw: "",
+          computed: "",
+          formula: null
+        };
+
+        input.addEventListener("focus", () => {
+          editing = cell;
+          input.value = cell.raw;
+        });
+
+        input.addEventListener("blur", () => {
+          editing = null;
+          commit(cell, input.value);
+        });
+
+        input.addEventListener("keydown", (event) => {
+          if (event.key === "Enter" && !event.isComposing) {
+            event.preventDefault();
+            input.blur();
+          }
+        });
+
+        cells.set(address, cell);
+        rowCells.push(cell);
+        slot.append(input);
+        row.append(slot);
+      }
+
+      rows.push(rowCells);
+      grid.append(row);
+    }
+
+    function compile(source) {
+      const tokenPattern = /\s*(?:(\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?|([A-Za-z]+\d+)|([()+*/-]))/y;
+      const instructions = [];
+      const dependencies = new Set();
+      const text = source.trim();
+      let token;
+
+      function advance() {
+        if (tokenPattern.lastIndex === text.length) {
+          token = null;
+          return;
+        }
+
+        const match = tokenPattern.exec(text);
+        if (!match) throw new Error("Invalid token");
+
+        if (match[1] !== undefined) {
+          token = { type: "number", value: Number(match[0]) };
+        } else if (match[2] !== undefined) {
+          const reference = cells.get(match[2].toUpperCase());
+          if (!reference) throw new Error("Invalid cell reference");
+          token = { type: "reference", value: reference };
+        } else {
+          token = { type: match[3] };
+        }
+      }
+
+      function factor() {
+        if (!token) throw new Error("Expected an operand");
+        const current = token;
+
+        if (current.type === "+" || current.type === "-") {
+          advance();
+          factor();
+          instructions.push({ type: "unary", value: current.type });
+        } else if (current.type === "(") {
+          advance();
+          expression();
+          if (token?.type !== ")") throw new Error("Expected a closing parenthesis");
+          advance();
+        } else if (current.type === "number" || current.type === "reference") {
+          if (current.type === "reference") dependencies.add(current.value);
+          instructions.push(current);
+          advance();
+        } else {
+          throw new Error("Expected an operand");
+        }
+      }
+
+      function term() {
+        factor();
+        while (token?.type === "*" || token?.type === "/") {
+          const operator = token.type;
+          advance();
+          factor();
+          instructions.push({ type: "binary", value: operator });
+        }
+      }
+
+      function expression() {
+        term();
+        while (token?.type === "+" || token?.type === "-") {
+          const operator = token.type;
+          advance();
+          term();
+          instructions.push({ type: "binary", value: operator });
+        }
+      }
+
+      advance();
+      expression();
+      if (token !== null) throw new Error("Unexpected token");
+      return { instructions, dependencies };
+    }
+
+    function isInCycle(cell) {
+      if (!cell.formula) return false;
+
+      const pending = [...cell.formula.dependencies];
+      const visited = new Set();
+
+      while (pending.length) {
+        const dependency = pending.pop();
+        if (dependency === cell) return true;
+        if (visited.has(dependency)) continue;
+
+        visited.add(dependency);
+        if (dependency.formula) {
+          pending.push(...dependency.formula.dependencies);
+        }
+      }
+
+      return false;
+    }
+
+    function evaluate(formula, numericValue) {
+      const stack = [];
+
+      for (const instruction of formula.instructions) {
+        switch (instruction.type) {
+          case "number":
+            stack.push(instruction.value);
+            break;
+          case "reference":
+            stack.push(numericValue(instruction.value));
+            break;
+          case "unary": {
+            const operand = stack.pop();
+            stack.push(instruction.value === "-" ? -operand : operand);
+            break;
+          }
+          case "binary": {
+            const right = stack.pop();
+            const left = stack.pop();
+            switch (instruction.value) {
+              case "+": stack.push(left + right); break;
+              case "-": stack.push(left - right); break;
+              case "*": stack.push(left * right); break;
+              case "/": stack.push(left / right); break;
+            }
+            break;
+          }
+        }
+
+        if (!Number.isFinite(stack[stack.length - 1])) return "#ERR";
+      }
+
+      return String(stack[0]);
+    }
+
+    function recalculate() {
+      const cycles = new Set();
+      const results = new Map();
+
+      for (const cell of cells.values()) {
+        if (isInCycle(cell)) cycles.add(cell);
+      }
+
+      function computedValue(cell) {
+        if (results.has(cell)) return results.get(cell);
+
+        let value = cell.raw;
+        if (cycles.has(cell)) {
+          value = "#CYCLE";
+        } else if (cell.formula) {
+          value = evaluate(cell.formula, (dependency) => Number(computedValue(dependency)));
+        } else if (cell.raw.startsWith("=")) {
+          value = "#ERR";
+        }
+
+        results.set(cell, value);
+        return value;
+      }
+
+      for (const cell of cells.values()) {
+        cell.computed = computedValue(cell);
+        if (cell !== editing) cell.input.value = cell.computed;
+      }
+    }
+
+    function commit(cell, text) {
+      cell.raw = text;
+      cell.formula = null;
+
+      if (text.startsWith("=")) {
+        try {
+          cell.formula = compile(text.slice(1));
+        } catch {
+          cell.formula = null;
+        }
+      }
+
+      recalculate();
+    }
+
+    function getCell(address) {
+      const cell = cells.get(String(address).toUpperCase());
+      if (!cell) throw new RangeError("Unknown cell: " + address);
+      return cell;
+    }
+
+    window.sheet = {
+      set(address, text) {
+        const cell = getCell(address);
+        const value = String(text);
+
+        if (cell === editing) {
+          cell.input.value = value;
+          cell.input.blur();
+        } else {
+          commit(cell, value);
+        }
+      },
+
+      get(address) {
+        return getCell(address).input.value;
+      },
+
+      raw(address) {
+        return getCell(address).raw;
+      }
+    };
+
+    function csvField(value) {
+      return /[",\r\n]/.test(value) ? '"' + value.replace(/"/g, '""') + '"' : value;
+    }
+
+    document.getElementById("export").addEventListener("click", () => {
+      if (editing) editing.input.blur();
+
+      document.getElementById("csv").value = rows
+        .map((row) => row.map((cell) => csvField(cell.computed)).join(","))
+        .join("\n");
+    });
+  </script>
+</body>
+</html>

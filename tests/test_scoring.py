@@ -100,19 +100,14 @@ def _summary(out, tmp_path, monkeypatch, cap=None):
 
     from harness import scoring
 
-    class _P:
-        timed_out = False
-        returncode = 1
-        stdout = out
-        stderr = ""
-
-    monkeypatch.setattr(scoring, "run_capped", lambda *a, **k: _P())
-    chk = tmp_path / "checker.py"
-    chk.write_text("def test_x():\n    assert True\n", encoding="utf-8")
-    task = types.SimpleNamespace(
-        checker=chk, checker_timeout_s=60,
-        scoring={} if cap is None else {"automated_max": cap})
-    return scoring.run_pytest_checker(task, tmp_path)
+    task = types.SimpleNamespace(scoring={} if cap is None else {"automated_max": cap})
+    expected = {f"test_{i}" for i in range(9)}
+    if out == REAL_FAILURE:
+        receipt = {"exit": 1, "tests": {k: "failed" if k == "test_0" else "passed"
+                                        for k in expected}, "detail": out}
+    else:
+        receipt = {"exit": 2, "tests": {}, "collection": [out], "detail": out}
+    return scoring._grade_receipt(task, expected, receipt)
 
 
 def test_a_broken_submission_names_the_error_not_a_test_count(tmp_path,

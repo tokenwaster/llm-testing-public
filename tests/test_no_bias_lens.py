@@ -87,13 +87,19 @@ def test_the_lens_is_wired_into_the_overview():
     assert Path(config.ROOT / "harness" / "report.py").is_file()
 
 
-def test_the_claude_effort_argv_carries_the_level_only_when_set():
-    import types
-
-    from harness.adapters import ClaudeCLIAdapter
-    src = __import__("inspect").getsource(ClaudeCLIAdapter)
-    assert 'cmd += ["--effort", self.model.effort]' in src
-    assert src.count('if self.model.effort:') == 2
+def test_the_claude_effort_argv_carries_the_level_only_when_set(monkeypatch):
+    from harness import adapters
+    from harness.registry import Model
+    monkeypatch.setattr("shutil.which", lambda _: "fixture")
+    monkeypatch.setattr(adapters, "_stream_claude_cli", lambda cmd, *args: cmd)
+    for level in (None, "high"):
+        adapter = adapters.ClaudeCLIAdapter(Model("example", "claude-cli", "example", effort=level))
+        monkeypatch.setattr(adapter, "_parse_result", lambda data, ms: data)
+        cmd = adapter.chat([{"role": "user", "content": "fixture"}])
+        if level:
+            assert cmd.count("--effort") == 1 and cmd[cmd.index("--effort") + 1] == level
+        else:
+            assert "--effort" not in cmd
 
 
 def test_a_run_records_the_effort_it_used():

@@ -1,0 +1,714 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Mini Spreadsheet</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      padding: 16px;
+      background: #f3f6f8;
+      color: #1f2933;
+      font-family: Arial, Helvetica, sans-serif;
+    }
+
+    .sheet-app {
+      width: 760px;
+      min-width: 600px;
+      min-height: 400px;
+      padding: 12px;
+      background: #ffffff;
+      border: 1px solid #cbd5df;
+      border-radius: 6px;
+      box-shadow: 0 2px 8px rgba(31, 41, 51, 0.08);
+    }
+
+    .toolbar {
+      display: flex;
+      align-items: center;
+      margin-bottom: 10px;
+    }
+
+    button {
+      padding: 7px 14px;
+      border: 1px solid #1f5f99;
+      border-radius: 4px;
+      background: #2674b8;
+      color: #ffffff;
+      font: 14px Arial, Helvetica, sans-serif;
+      cursor: pointer;
+    }
+
+    button:hover {
+      background: #1f5f99;
+    }
+
+    button:active {
+      background: #184d7d;
+    }
+
+    .grid-wrap {
+      width: 100%;
+      overflow: auto;
+      margin-bottom: 12px;
+    }
+
+    table {
+      width: 100%;
+      min-width: 700px;
+      border-collapse: collapse;
+      table-layout: fixed;
+      background: #ffffff;
+    }
+
+    th,
+    td {
+      height: 34px;
+      padding: 0;
+      border: 1px solid #c7d0d9;
+    }
+
+    th {
+      background: #eaf0f5;
+      color: #34495e;
+      font-size: 12px;
+      font-weight: 600;
+      text-align: center;
+    }
+
+    th.corner,
+    th.row-header {
+      width: 40px;
+    }
+
+    td {
+      background: #ffffff;
+    }
+
+    td input {
+      display: block;
+      width: 100%;
+      height: 32px;
+      margin: 0;
+      padding: 4px 6px;
+      border: 0;
+      outline: none;
+      background: transparent;
+      color: #17242e;
+      font: 13px/1.2 Consolas, "Courier New", monospace;
+    }
+
+    td input:focus {
+      outline: 2px solid #2674b8;
+      outline-offset: -2px;
+      background: #fffdf2;
+    }
+
+    .csv-label {
+      display: block;
+      margin-bottom: 5px;
+      color: #34495e;
+      font-size: 13px;
+      font-weight: 600;
+    }
+
+    textarea {
+      display: block;
+      width: 100%;
+      min-height: 82px;
+      padding: 7px;
+      resize: vertical;
+      border: 1px solid #c7d0d9;
+      border-radius: 4px;
+      color: #17242e;
+      background: #fbfcfd;
+      font: 12px/1.4 Consolas, "Courier New", monospace;
+    }
+  </style>
+</head>
+<body>
+  <main id="app" class="sheet-app">
+    <div class="toolbar">
+      <button id="export" type="button">Export CSV</button>
+    </div>
+
+    <div class="grid-wrap">
+      <table id="grid" aria-label="10 by 10 spreadsheet">
+        <thead id="grid-head"></thead>
+        <tbody id="grid-body"></tbody>
+      </table>
+    </div>
+
+    <label class="csv-label" for="csv">CSV output</label>
+    <textarea id="csv" spellcheck="false" aria-label="CSV output"></textarea>
+  </main>
+
+  <script>
+    (() => {
+      "use strict";
+
+      const COLUMNS = "ABCDEFGHIJ".split("");
+      const ROW_COUNT = 10;
+      const COLUMN_COUNT = 10;
+      const CELL_COUNT = ROW_COUNT * COLUMN_COUNT;
+      const NUMERIC_TEXT = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+      const ERR = Object.freeze({ kind: "error", text: "#ERR" });
+      const CYCLE = Object.freeze({ kind: "error", text: "#CYCLE" });
+
+      const raws = new Array(CELL_COUNT).fill("");
+      const displayed = new Array(CELL_COUNT).fill("");
+      const inputs = new Array(CELL_COUNT);
+      const editing = new Array(CELL_COUNT).fill(false);
+
+      let asts = new Array(CELL_COUNT).fill(null);
+      let parseFailed = new Array(CELL_COUNT).fill(false);
+      let dependencies = Array.from({ length: CELL_COUNT }, () => []);
+      let cycles = new Array(CELL_COUNT).fill(false);
+      let status = new Array(CELL_COUNT).fill(0);
+      let results = new Array(CELL_COUNT).fill(null);
+
+      function refToIndex(ref) {
+        const match = /^([A-J])(10|[1-9])$/i.exec(String(ref));
+        if (!match) return -1;
+
+        const column = match[1].toUpperCase().charCodeAt(0) - 65;
+        const row = Number(match[2]) - 1;
+        return row * COLUMN_COUNT + column;
+      }
+
+      function apiIndex(ref) {
+        const index = refToIndex(ref);
+        if (index < 0) {
+          throw new Error("Invalid cell reference: " + ref);
+        }
+        return index;
+      }
+
+      function buildGrid() {
+        const headRow = document.createElement("tr");
+        const corner = document.createElement("th");
+        corner.className = "corner";
+        corner.setAttribute("aria-hidden", "true");
+        headRow.appendChild(corner);
+
+        for (const column of COLUMNS) {
+          const th = document.createElement("th");
+          th.scope = "col";
+          th.textContent = column;
+          headRow.appendChild(th);
+        }
+        document.getElementById("grid-head").appendChild(headRow);
+
+        const body = document.getElementById("grid-body");
+
+        for (let row = 0; row < ROW_COUNT; row++) {
+          const tr = document.createElement("tr");
+
+          const rowHeader = document.createElement("th");
+          rowHeader.scope = "row";
+          rowHeader.className = "row-header";
+          rowHeader.textContent = String(row + 1);
+          tr.appendChild(rowHeader);
+
+          for (let column = 0; column < COLUMN_COUNT; column++) {
+            const index = row * COLUMN_COUNT + column;
+            const ref = COLUMNS[column] + String(row + 1);
+            const td = document.createElement("td");
+            const input = document.createElement("input");
+
+            input.type = "text";
+            input.id = "cell-" + ref;
+            input.dataset.ref = ref;
+            input.autocomplete = "off";
+            input.spellcheck = false;
+            input.setAttribute("aria-label", "Cell " + ref);
+
+            input.addEventListener("focus", () => {
+              editing[index] = true;
+              input.value = raws[index];
+            });
+
+            input.addEventListener("blur", () => {
+              if (!editing[index]) return;
+              const value = input.value;
+              editing[index] = false;
+              commit(index, value);
+            });
+
+            input.addEventListener("keydown", event => {
+              if (event.key !== "Enter") return;
+              event.preventDefault();
+
+              const value = input.value;
+              editing[index] = false;
+              commit(index, value);
+
+              if (document.activeElement === input) {
+                input.blur();
+              }
+            });
+
+            inputs[index] = input;
+            td.appendChild(input);
+            tr.appendChild(td);
+          }
+
+          body.appendChild(tr);
+        }
+      }
+
+      function tokenize(text) {
+        const tokens = [];
+        let position = 0;
+
+        while (position < text.length) {
+          const character = text[position];
+
+          if (/\s/.test(character)) {
+            position++;
+            continue;
+          }
+
+          if (/[0-9.]/.test(character)) {
+            const match = /^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/.exec(
+              text.slice(position)
+            );
+
+            if (!match) throw new Error("Invalid number");
+
+            const value = Number(match[0]);
+            if (!Number.isFinite(value)) throw new Error("Invalid number");
+
+            tokens.push({ type: "number", value });
+            position += match[0].length;
+            continue;
+          }
+
+          if (/[A-Za-z]/.test(character)) {
+            const match = /^[A-Za-z]+[0-9]+/.exec(text.slice(position));
+            if (!match) throw new Error("Invalid reference");
+
+            const index = refToIndex(match[0]);
+            if (index < 0) throw new Error("Invalid reference");
+
+            tokens.push({ type: "ref", index });
+            position += match[0].length;
+            continue;
+          }
+
+          if ("+-*/()".includes(character)) {
+            tokens.push({ type: character });
+            position++;
+            continue;
+          }
+
+          throw new Error("Unexpected character");
+        }
+
+        return tokens;
+      }
+
+      function parseFormula(text) {
+        const tokens = tokenize(text);
+        let position = 0;
+
+        function peek(type) {
+          return position < tokens.length && tokens[position].type === type;
+        }
+
+        function consume(type) {
+          if (!peek(type)) throw new Error("Unexpected token");
+          return tokens[position++];
+        }
+
+        function parseExpression() {
+          let node = parseTerm();
+
+          while (peek("+") || peek("-")) {
+            const operator = tokens[position++].type;
+            node = {
+              type: "binary",
+              operator,
+              left: node,
+              right: parseTerm()
+            };
+          }
+
+          return node;
+        }
+
+        function parseTerm() {
+          let node = parseUnary();
+
+          while (peek("*") || peek("/")) {
+            const operator = tokens[position++].type;
+            node = {
+              type: "binary",
+              operator,
+              left: node,
+              right: parseUnary()
+            };
+          }
+
+          return node;
+        }
+
+        function parseUnary() {
+          if (peek("+") || peek("-")) {
+            const operator = tokens[position++].type;
+            return {
+              type: "unary",
+              operator,
+              argument: parseUnary()
+            };
+          }
+
+          return parsePrimary();
+        }
+
+        function parsePrimary() {
+          if (peek("number")) {
+            return {
+              type: "number",
+              value: tokens[position++].value
+            };
+          }
+
+          if (peek("ref")) {
+            return {
+              type: "ref",
+              index: tokens[position++].index
+            };
+          }
+
+          if (peek("(")) {
+            position++;
+            const node = parseExpression();
+            consume(")");
+            return node;
+          }
+
+          throw new Error("Expected a value");
+        }
+
+        const ast = parseExpression();
+        if (position !== tokens.length) {
+          throw new Error("Unexpected trailing input");
+        }
+
+        return ast;
+      }
+
+      function collectReferences(node, output) {
+        if (!node) return;
+
+        if (node.type === "ref") {
+          output.push(node.index);
+        } else if (node.type === "unary") {
+          collectReferences(node.argument, output);
+        } else if (node.type === "binary") {
+          collectReferences(node.left, output);
+          collectReferences(node.right, output);
+        }
+      }
+
+      function findCycles(graph) {
+        const indices = new Array(CELL_COUNT).fill(-1);
+        const lowLinks = new Array(CELL_COUNT).fill(0);
+        const onStack = new Array(CELL_COUNT).fill(false);
+        const stack = [];
+        const isCycle = new Array(CELL_COUNT).fill(false);
+        let nextIndex = 0;
+
+        function visit(vertex) {
+          indices[vertex] = nextIndex;
+          lowLinks[vertex] = nextIndex;
+          nextIndex++;
+
+          stack.push(vertex);
+          onStack[vertex] = true;
+
+          for (const neighbor of graph[vertex]) {
+            if (indices[neighbor] === -1) {
+              visit(neighbor);
+              lowLinks[vertex] = Math.min(
+                lowLinks[vertex],
+                lowLinks[neighbor]
+              );
+            } else if (onStack[neighbor]) {
+              lowLinks[vertex] = Math.min(
+                lowLinks[vertex],
+                indices[neighbor]
+              );
+            }
+          }
+
+          if (lowLinks[vertex] === indices[vertex]) {
+            const component = [];
+            let member;
+
+            do {
+              member = stack.pop();
+              onStack[member] = false;
+              component.push(member);
+            } while (member !== vertex);
+
+            if (component.length > 1) {
+              for (const cell of component) isCycle[cell] = true;
+            } else {
+              const cell = component[0];
+              if (graph[cell].includes(cell)) isCycle[cell] = true;
+            }
+          }
+        }
+
+        for (let cell = 0; cell < CELL_COUNT; cell++) {
+          if (indices[cell] === -1) visit(cell);
+        }
+
+        return isCycle;
+      }
+
+      function numberResult(value) {
+        if (!Number.isFinite(value)) return ERR;
+        return {
+          kind: "number",
+          value: Object.is(value, -0) ? 0 : value
+        };
+      }
+
+      function referenceValue(index) {
+        const result = evaluateCell(index);
+
+        if (result.kind === "error" || result.kind === "number") {
+          return result;
+        }
+
+        const text = result.text.trim();
+        if (text === "") return numberResult(0);
+        if (!NUMERIC_TEXT.test(text)) return ERR;
+
+        return numberResult(Number(text));
+      }
+
+      function evaluateNode(node) {
+        if (!node) return ERR;
+
+        if (node.type === "number") {
+          return numberResult(node.value);
+        }
+
+        if (node.type === "ref") {
+          return referenceValue(node.index);
+        }
+
+        if (node.type === "unary") {
+          const argument = evaluateNode(node.argument);
+          if (argument.kind === "error") return argument;
+
+          return numberResult(
+            node.operator === "-" ? -argument.value : argument.value
+          );
+        }
+
+        if (node.type === "binary") {
+          const left = evaluateNode(node.left);
+          if (left.kind === "error") return left;
+
+          const right = evaluateNode(node.right);
+          if (right.kind === "error") return right;
+
+          let value;
+
+          switch (node.operator) {
+            case "+":
+              value = left.value + right.value;
+              break;
+            case "-":
+              value = left.value - right.value;
+              break;
+            case "*":
+              value = left.value * right.value;
+              break;
+            case "/":
+              if (right.value === 0) return ERR;
+              value = left.value / right.value;
+              break;
+            default:
+              return ERR;
+          }
+
+          return numberResult(value);
+        }
+
+        return ERR;
+      }
+
+      function evaluateCell(index) {
+        if (status[index] === 2) return results[index];
+
+        if (cycles[index]) {
+          status[index] = 2;
+          results[index] = CYCLE;
+          return CYCLE;
+        }
+
+        // The dependency analysis should already have found every cycle.
+        // This is a safe fallback for recursive evaluation.
+        if (status[index] === 1) return CYCLE;
+
+        status[index] = 1;
+        let result;
+
+        try {
+          const raw = raws[index];
+
+          if (raw.startsWith("=")) {
+            result = parseFailed[index] ? ERR : evaluateNode(asts[index]);
+          } else {
+            result = { kind: "plain", text: raw };
+          }
+        } catch (error) {
+          result = ERR;
+        }
+
+        status[index] = 2;
+        results[index] = result;
+        return result;
+      }
+
+      function formatNumber(value) {
+        if (!Number.isFinite(value)) return "#ERR";
+        return String(Object.is(value, -0) ? 0 : value);
+      }
+
+      function render() {
+        for (let index = 0; index < CELL_COUNT; index++) {
+          if (!editing[index]) {
+            inputs[index].value = displayed[index];
+          }
+        }
+      }
+
+      function recalculate() {
+        asts = new Array(CELL_COUNT).fill(null);
+        parseFailed = new Array(CELL_COUNT).fill(false);
+        dependencies = Array.from({ length: CELL_COUNT }, () => []);
+
+        for (let index = 0; index < CELL_COUNT; index++) {
+          const raw = raws[index];
+          if (!raw.startsWith("=")) continue;
+
+          try {
+            const ast = parseFormula(raw.slice(1));
+            asts[index] = ast;
+            collectReferences(ast, dependencies[index]);
+          } catch (error) {
+            asts[index] = null;
+            parseFailed[index] = true;
+            dependencies[index] = [];
+          }
+        }
+
+        cycles = findCycles(dependencies);
+        status = new Array(CELL_COUNT).fill(0);
+        results = new Array(CELL_COUNT).fill(null);
+
+        for (let index = 0; index < CELL_COUNT; index++) {
+          if (cycles[index]) {
+            status[index] = 2;
+            results[index] = CYCLE;
+          }
+        }
+
+        for (let index = 0; index < CELL_COUNT; index++) {
+          evaluateCell(index);
+        }
+
+        for (let index = 0; index < CELL_COUNT; index++) {
+          if (raws[index].startsWith("=")) {
+            const result = results[index];
+            displayed[index] = result.kind === "error"
+              ? result.text
+              : formatNumber(result.value);
+          } else {
+            displayed[index] = raws[index];
+          }
+        }
+
+        render();
+      }
+
+      function commit(index, value) {
+        raws[index] = String(value);
+        recalculate();
+      }
+
+      function setCell(ref, value) {
+        const index = apiIndex(ref);
+        const text = String(value);
+
+        if (editing[index] || document.activeElement === inputs[index]) {
+          editing[index] = false;
+          if (document.activeElement === inputs[index]) {
+            inputs[index].blur();
+          }
+        }
+
+        commit(index, text);
+      }
+
+      function csvEscape(value) {
+        const text = String(value);
+        if (/[",\n\r]/.test(text)) {
+          return '"' + text.replace(/"/g, '""') + '"';
+        }
+        return text;
+      }
+
+      function exportCSV() {
+        const lines = [];
+
+        for (let row = 0; row < ROW_COUNT; row++) {
+          const values = [];
+
+          for (let column = 0; column < COLUMN_COUNT; column++) {
+            const index = row * COLUMN_COUNT + column;
+            values.push(csvEscape(displayed[index]));
+          }
+
+          lines.push(values.join(","));
+        }
+
+        document.getElementById("csv").value = lines.join("\n");
+      }
+
+      buildGrid();
+
+      document.getElementById("export").addEventListener("click", exportCSV);
+
+      recalculate();
+
+      window.sheet = {
+        set: setCell,
+
+        get(ref) {
+          const index = apiIndex(ref);
+          return inputs[index].value;
+        },
+
+        raw(ref) {
+          const index = apiIndex(ref);
+          return raws[index];
+        }
+      };
+    })();
+  </script>
+</body>
+</html>

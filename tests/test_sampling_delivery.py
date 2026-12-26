@@ -114,3 +114,32 @@ def test_lm_studio_gets_repeat_penalty_under_the_name_it_reads():
     cloud = {"repetition_penalty": 1.1}
     _lmstudio_param_names(cloud, _m())
     assert cloud == {"repetition_penalty": 1.1}
+
+
+def test_direct_moonshot_replays_complete_tool_message(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from harness import adapters, runner
+
+    model = _m(model="kimi-k3.1-pro", base_url="https://api.moonshot.ai/v1",
+               temperature=None, sampling_settable_yaml=False)
+    adapter = adapters.OpenAICompatAdapter(model)
+    first = {"role": "assistant", "content": None, "reasoning_content": "opaque-test",
+             "tool_calls": [{"id": "c", "type": "function",
+                             "function": {"name": "read", "arguments": "{ }"}}]}
+    replies = iter([first, {"role": "assistant", "content": "done"}])
+    sent = []
+
+    def post(payload, timeout_s):
+        sent.append(payload)
+        return SimpleNamespace(json=lambda: {"choices": [{"message": next(replies)}]})
+
+    monkeypatch.setattr(adapter, "_post", post)
+    monkeypatch.setattr(runner, "execute_tool", lambda *args, deadline=None: "result")
+    task = SimpleNamespace(prompt="test", max_turns=2, timeout_s=10, max_retries=0)
+    actor = runner.TaskRunner(tmp_path, model, adapter)
+    assert actor._run_agentic(task, tmp_path, tmp_path, []) == (2, "done", "ok")
+    assert sent[1]["messages"][-2] == first
+    assert sent[1]["messages"][-1]["tool_call_id"] == "c"
+    assert sent[0]["max_completion_tokens"] == 65536
+    assert not {"max_tokens", "temperature", "top_p", "provider"} & sent[0].keys()
+    assert "opaque-test" not in (tmp_path / "transcript.jsonl").read_text(encoding="utf-8")

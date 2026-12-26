@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Mini Spreadsheet</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 20px; font-family: Arial, Helvetica, sans-serif; background: #f3f4f6; color: #111; }
+  .app { width: 760px; min-width: 650px; min-height: 460px; margin: 0 auto; background: #fff; border: 1px solid #cbd5e1; border-radius: 8px; padding: 16px; }
+  h1 { font-size: 20px; margin: 0 0 12px; }
+  .toolbar { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; flex-wrap: wrap; }
+  button { padding: 8px 14px; font-size: 14px; cursor: pointer; border: 1px solid #94a3b8; border-radius: 5px; background: #e2e8f0; }
+  button:hover { background: #cbd5e1; }
+  button:focus { outline: 2px solid #2563eb; outline-offset: 1px; }
+  .grid-wrap { overflow-x: auto; }
+  table { border-collapse: collapse; }
+  th, td { padding: 0; border: 1px solid #cbd5e1; }
+  th { background: #e2e8f0; font-weight: bold; text-align: center; width: 34px; height: 32px; font-size: 13px; }
+  td { width: 60px; height: 32px; }
+  td.corner { width: 34px; height: 32px; background: #e2e8f0; }
+  input.cell-input { width: 100%; height: 100%; border: none; padding: 6px 6px; font-size: 13px; font-family: inherit; background: #fff; }
+  input.cell-input:focus { outline: 2px solid #2563eb; outline-offset: -2px; background: #eff6ff; }
+  textarea#csv { display: block; width: 100%; height: 110px; margin-top: 12px; padding: 8px; font-family: monospace; font-size: 13px; border: 1px solid #cbd5e1; border-radius: 5px; resize: vertical; }
+  .hint { font-size: 12px; color: #64748b; }
+</style>
+</head>
+<body>
+<div class="app">
+  <h1>Mini Spreadsheet</h1>
+  <div class="toolbar">
+    <button type="button" id="export">Export CSV</button>
+    <span class="hint">Click a cell to edit. Press Enter or click away to commit.</span>
+  </div>
+  <div class="grid-wrap">
+    <table id="grid" aria-label="Spreadsheet grid"></table>
+  </div>
+  <textarea id="csv" rows="11" aria-label="CSV output"></textarea>
+</div>
+<script>
+(function () {
+  var COLS = ['A','B','C','D','E','F','G','H','I','J'];
+  var ROWS = [1,2,3,4,5,6,7,8,9,10];
+
+  function keyFor(col, row) { return col + row; }
+  function isValidAddr(addr) {
+    return typeof addr === 'string' && /^[A-J](10|[1-9])$/.test(addr);
+  }
+  function normalizeAddr(addr) {
+    if (typeof addr !== 'string') return null;
+    var a = addr.trim().toUpperCase();
+    return isValidAddr(a) ? a : null;
+  }
+  var NUMERIC_RE = /^[+-]?(\d+(\.\d*)?|\.\d+)$/;
+
+  var rawMap = {};
+  var computedMap = {};
+  var inputs = {};
+
+  COLS.forEach(function (c) {
+    ROWS.forEach(function (r) { rawMap[keyFor(c, r)] = ''; });
+  });
+
+  // Build grid
+  var table = document.getElementById('grid');
+  var headerRow = document.createElement('tr');
+  var corner = document.createElement('th');
+  corner.className = 'corner';
+  corner.textContent = '';
+  headerRow.appendChild(corner);
+  COLS.forEach(function (c) {
+    var th = document.createElement('th');
+    th.textContent = c;
+    headerRow.appendChild(th);
+  });
+  table.appendChild(headerRow);
+
+  ROWS.forEach(function (r) {
+    var tr = document.createElement('tr');
+    var th = document.createElement('th');
+    th.textContent = String(r);
+    tr.appendChild(th);
+    COLS.forEach(function (c) {
+      var td = document.createElement('td');
+      var input = document.createElement('input');
+      var addr = keyFor(c, r);
+      input.type = 'text';
+      input.id = 'cell-' + addr;
+      input.className = 'cell-input';
+      input.setAttribute('data-addr', addr);
+      input.setAttribute('autocomplete', 'off');
+      input.setAttribute('spellcheck', 'false');
+      inputs[addr] = input;
+      td.appendChild(input);
+      tr.appendChild(td);
+
+      input.addEventListener('focus', function () {
+        input.value = rawMap[addr] || '';
+      });
+      input.addEventListener('blur', function () {
+        rawMap[addr] = input.value;
+        recalculate();
+      });
+      input.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          input.blur();
+        }
+      });
+      // Commit on change as a safety net (fires before blur in some flows;
+      // blur handler will commit again with the same value)
+      input.addEventListener('change', function () {
+        rawMap[addr] = input.value;
+        recalculate();
+      });
+    });
+    table.appendChild(tr);
+  });
+
+  // Tokenizer
+  function tokenize(str) {
+    var tokens = [];
+    var i = 0;
+    while (i < str.length) {
+      var ch = str[i];
+      if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') { i++; continue; }
+      if (ch === '+' || ch === '-' || ch === '*' || ch === '/' || ch === '(' || ch === ')') {
+        tokens.push({ type: ch, value: ch });
+        i++;
+        continue;
+      }
+      if ((ch >= '0' && ch <= '9') || (ch === '.' && i + 1 < str.length && str[i + 1] >= '0' && str[i + 1] <= '9')) {
+        var numStr = '';
+        while (i < str.length && ((str[i] >= '0' && str[i] <= '9') || str[i] === '.')) {
+          numStr += str[i];
+          i++;
+        }
+        if (!/^\d+(\.\d*)?$|^\.\d+$/.test(numStr)) return null;
+        var n = Number(numStr);
+        if (!isFinite(n)) return null;
+        tokens.push({ type: 'num', value: n });
+        continue;
+      }
+      if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) {
+        var ident = '';
+        while (i < str.length && ((str[i] >= 'A' && str[i] <= 'Z') || (str[i] >= 'a' && str[i] <= 'z') || (str[i] >= '0' && str[i] <= '9'))) {
+          ident += str[i];
+          i++;
+        }
+        tokens.push({ type: 'ref', value: ident.toUpperCase() });
+        continue;
+      }
+      return null; // illegal character
+    }
+    return tokens;
+  }
+
+  // Parser: recursive descent
+  function parseFormula(expr) {
+    var tokens = tokenize(expr);
+    if (!tokens || tokens.length === 0) return null;
+    var pos = 0;
+    function peek() { return tokens[pos]; }
+    function consume() { return tokens[pos++]; }
+    function expect(type) {
+      if (peek() && peek().type === type) { pos++; return true; }
+      return false;
+    }
+    function parseExpression() {
+      var node = parseTerm();
+      if (!node) return null;
+      while (peek() && (peek().type === '+' || peek().type === '-')) {
+        var op = consume().type;
+        var right = parseTerm();
+        if (!right) return null;
+        node = { kind: 'bin', op: op, left: node, right: right };
+      }
+      return node;
+    }
+    function parseTerm() {
+      var node = parseFactor();
+      if (!node) return null;
+      while (peek() && (peek().type === '*' || peek().type === '/')) {
+        var op = consume().type;
+        var right = parseFactor();
+        if (!right) return null;
+        node = { kind: 'bin', op: op, left: node, right: right };
+      }
+      return node;
+    }
+    function parseFactor() {
+      if (peek() && (peek().type === '+' || peek().type === '-')) {
+        var op = consume().type;
+        var operand = parseFactor();
+        if (!operand) return null;
+        return { kind: 'unary', op: op, operand: operand };
+      }
+      return parsePrimary();
+    }
+    function parsePrimary() {
+      var t = peek();
+      if (!t) return null;
+      if (t.type === 'num') {
+        pos++;
+        return { kind: 'num', value: t.value };
+      }
+      if (t.type === 'ref') {
+        pos++;
+        if (!isValidAddr(t.value)) return null;
+        return { kind: 'ref', addr: t.value };
+      }
+      if (t.type === '(') {
+        pos++;
+        var inner = parseExpression();
+        if (!inner) return null;
+        if (!expect(')')) return null;
+        return inner;
+      }
+      return null;
+    }
+    var ast = parseExpression();
+    if (!ast || pos !== tokens.length) return null;
+    return ast;
+  }
+
+  function formatNumber(v) {
+    if (!isFinite(v)) return '#ERR';
+    if (Number.isInteger(v)) return String(v);
+    var rounded = Math.round(v * 1e10) / 1e10;
+    if (Number.isInteger(rounded)) return String(rounded);
+    return String(parseFloat(rounded.toPrecision(12)));
+  }
+
+  // Evaluation with cycle detection, memoized per recalculation pass
+  var memo = {};
+  var visiting = {};
+
+  function evaluateCell(addr) {
+    if (memo.hasOwnProperty(addr)) return memo[addr];
+    if (visiting[addr]) {
+      return { error: '#CYCLE' };
+    }
+    var raw = rawMap[addr] || '';
+    if (raw === '') {
+      var emptyResult = { value: 0, display: '' };
+      memo[addr] = emptyResult;
+      return emptyResult;
+    }
+    if (raw.charAt(0) !== '=') {
+      var plainResult = { value: null, display: raw };
+      memo[addr] = plainResult;
+      return plainResult;
+    }
+    visiting[addr] = true;
+    var result;
+    var ast = parseFormula(raw.slice(1));
+    if (!ast) {
+      result = { error: '#ERR' };
+    } else {
+      var ev = evalAst(ast);
+      if (ev.error) {
+        result = { error: ev.error };
+      } else {
+        result = { value: ev.value, display: formatNumber(ev.value) };
+      }
+    }
+    delete visiting[addr];
+    memo[addr] = result;
+    return result;
+  }
+
+  function evalAst(node) {
+    if (node.kind === 'num') {
+      return { value: node.value };
+    }
+    if (node.kind === 'unary') {
+      var v = evalAst(node.operand);
+      if (v.error) return v;
+      return { value: node.op === '-' ? -v.value : v.value };
+    }
+    if (node.kind === 'ref') {
+      var cell = evaluateCell(node.addr);
+      if (cell.error) return { error: cell.error };
+      if (cell.display === '') return { value: 0 };
+      if (typeof cell.value === 'number') return { value: cell.value };
+      // Plain text referenced in a formula
+      var raw = rawMap[node.addr] || '';
+      if (NUMERIC_RE.test(raw.trim())) {
+        return { value: Number(raw.trim()) };
+      }
+      return { error: '#ERR' };
+    }
+    if (node.kind === 'bin') {
+      var left = evalAst(node.left);
+      if (left.error) return left;
+      var right = evalAst(node.right);
+      if (right.error) return right;
+      var a = left.value, b = right.value;
+      if (node.op === '+') return { value: a + b };
+      if (node.op === '-') return { value: a - b };
+      if (node.op === '*') return { value: a * b };
+      if (node.op === '/') {
+        if (b === 0) return { error: '#ERR' };
+        return { value: a / b };
+      }
+    }
+    return { error: '#ERR' };
+  }
+
+  function recalculate() {
+    memo = {};
+    visiting = {};
+    computedMap = {};
+    COLS.forEach(function (c) {
+      ROWS.forEach(function (r) {
+        var addr = keyFor(c, r);
+        var res = evaluateCell(addr);
+        computedMap[addr] = res.error ? res.error : (res.display !== undefined ? res.display : '');
+      });
+    });
+    COLS.forEach(function (c) {
+      ROWS.forEach(function (r) {
+        var addr = keyFor(c, r);
+        var input = inputs[addr];
+        if (input && document.activeElement !== input) {
+          input.value = computedMap[addr];
+        }
+      });
+    });
+  }
+
+  function displayOf(addr) {
+    var a = normalizeAddr(addr);
+    if (!a) return '';
+    // Ensure fresh in case internal state was touched externally
+    return computedMap[a] !== undefined ? computedMap[a] : '';
+  }
+
+  window.sheet = {
+    set: function (addr, text) {
+      var a = normalizeAddr(addr);
+      if (!a) return;
+      rawMap[a] = (text === null || text === undefined) ? '' : String(text);
+      recalculate();
+      var input = inputs[a];
+      if (input && document.activeElement === input) {
+        input.value = rawMap[a];
+      }
+    },
+    get: function (addr) {
+      return displayOf(addr);
+    },
+    raw: function (addr) {
+      var a = normalizeAddr(addr);
+      if (!a) return '';
+      return rawMap[a] || '';
+    }
+  };
+
+  document.getElementById('export').addEventListener('click', function () {
+    var lines = [];
+    ROWS.forEach(function (r) {
+      var rowVals = COLS.map(function (c) {
+        return computedMap[keyFor(c, r)] || '';
+      });
+      lines.push(rowVals.join(','));
+    });
+    document.getElementById('csv').value = lines.join('\n');
+  });
+
+  recalculate();
+})();
+</script>
+</body>
+</html>

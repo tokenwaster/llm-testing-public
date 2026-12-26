@@ -57,24 +57,65 @@ def child_env(extra: dict | None = None, keep: tuple = ()) -> dict:
     return env
 
 
-def run_capped(cmd, timeout: float, **kwargs) -> CappedResult:
+def run_capped(cmd, timeout: float, *, output_limit=4 * 1024 * 1024,
+               input_bytes=None, **kwargs) -> CappedResult:
+    import threading
+    kwargs.setdefault("env", child_env())
     kwargs.setdefault("stdout", subprocess.PIPE)
     kwargs.setdefault("stderr", subprocess.PIPE)
-    kwargs.setdefault("text", True)
-    kwargs.setdefault("env", child_env())
+    text = kwargs.pop("text", True)
+    encoding = kwargs.pop("encoding", "utf-8")
+    errors = kwargs.pop("errors", "replace")
+    if input_bytes is not None:
+        kwargs["stdin"] = subprocess.PIPE
     if os.name != "nt":
         kwargs.setdefault("start_new_session", True)
     proc = subprocess.Popen(cmd, **kwargs)
-    try:
-        out, err = proc.communicate(timeout=timeout)
-        return CappedResult(proc.returncode, out, err, False)
-    except subprocess.TimeoutExpired:
-        terminate_tree(proc)
+    buffers = [bytearray(), bytearray()]
+    exceeded = threading.Event()
+    lock = threading.Lock()
+
+    def drain(pipe, dest):
+        with pipe:
+            while chunk := pipe.read1(65536):
+                with lock:
+                    left = output_limit - len(buffers[0]) - len(buffers[1])
+                    dest.extend(chunk[:left])
+                    if len(chunk) > left and not exceeded.is_set():
+                        exceeded.set()
+                        terminate_tree(proc)
+
+    def feed():
         try:
-            out, err = proc.communicate(timeout=10)
-        except subprocess.TimeoutExpired:
-            out, err = "", ""
-        return CappedResult(None, out or "", err or "", True)
+            with proc.stdin:
+                if input_bytes:
+                    proc.stdin.write(input_bytes)
+        except (BrokenPipeError, OSError):
+            pass
+
+    threads = [threading.Thread(target=drain, args=(pipe, buf), daemon=True)
+               for pipe, buf in zip((proc.stdout, proc.stderr), buffers) if pipe]
+    if proc.stdin:
+        threads.append(threading.Thread(target=feed, daemon=True))
+    for thread in threads:
+        thread.start()
+    timed_out = False
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        terminate_tree(proc)
+        proc.wait(timeout=10)
+    finally:
+        for thread in threads:
+            thread.join(timeout=1)
+    if text:
+        buffers = [b.decode(encoding, errors) for b in buffers]
+    result = CappedResult(None if timed_out else proc.returncode, *buffers, timed_out)
+    result.output_exceeded = exceeded.is_set()
+    if result.output_exceeded:
+        result.returncode = -1
+    return result
 
 
 def process_started(pid: int) -> float | None:

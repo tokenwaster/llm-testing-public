@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Game of Life</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; min-height: 100%; }
+  body {
+    background: radial-gradient(circle at 50% 20%, #1a1530 0%, #0b0b14 60%, #050508 100%);
+    color: #e6e6f0;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    display: flex; flex-direction: column; align-items: center;
+    padding: 20px 12px 32px;
+  }
+  h1 {
+    margin: 0 0 4px; font-size: 28px; letter-spacing: 1px;
+    background: linear-gradient(90deg, #7df9ff, #b388ff, #ff7ad9);
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+  .sub { margin: 0 0 14px; font-size: 13px; color: #8a8aa5; }
+  #life {
+    width: 600px; height: 600px;
+    min-width: 400px; min-height: 400px;
+    border-radius: 12px;
+    background: #0a0a12;
+    box-shadow: 0 0 0 1px #2a2a44, 0 0 40px rgba(125, 120, 255, 0.25);
+    cursor: crosshair; touch-action: none; display: block;
+  }
+  .controls { display: flex; flex-wrap: wrap; gap: 10px; justify-content: center; margin: 16px 0 10px; }
+  button {
+    font: inherit; font-weight: 600; font-size: 15px;
+    color: #e6e6f0; background: #1b1b2e;
+    border: 1px solid #34345a; border-radius: 999px;
+    padding: 9px 18px; cursor: pointer;
+    transition: transform .08s, background .15s, box-shadow .15s, border-color .15s;
+  }
+  button:hover { background: #26264a; border-color: #6a6ad0; box-shadow: 0 0 14px rgba(125,120,255,.35); transform: translateY(-1px); }
+  button:active { transform: translateY(1px) scale(.97); }
+  #play.on { background: linear-gradient(90deg, #5b3df5, #c04bd8); border-color: transparent; }
+  .row { display: flex; flex-wrap: wrap; gap: 18px; align-items: center; justify-content: center; font-size: 13px; color: #9a9ab8; }
+  .row b { color: #7df9ff; font-variant-numeric: tabular-nums; }
+  input[type=range] { accent-color: #b388ff; vertical-align: middle; }
+  select {
+    font: inherit; font-size: 13px; color: #e6e6f0; background: #1b1b2e;
+    border: 1px solid #34345a; border-radius: 8px; padding: 4px 8px;
+  }
+</style>
+</head>
+<body>
+  <h1>Game of Life</h1>
+  <p class="sub">Click or drag to paint cells. Space = play/pause, S = step, R = random, C = clear.</p>
+
+  <canvas id="life" width="600" height="600"></canvas>
+
+  <div class="controls">
+    <button id="step" title="Advance one generation">⏭ Step</button>
+    <button id="play" title="Toggle auto-run">▶ Play</button>
+    <button id="random" title="Seed random cells">🎲 Random</button>
+    <button id="clear" title="Kill all cells">🧹 Clear</button>
+  </div>
+
+  <div class="row">
+    <span>Generation <b id="gen">0</b></span>
+    <span>Alive <b id="pop">0</b></span>
+    <label>Speed <input id="speed" type="range" min="1" max="30" value="10"></label>
+    <label>Stamp
+      <select id="stamp">
+        <option value="">— pattern —</option>
+        <option value="glider">Glider</option>
+        <option value="lwss">Spaceship</option>
+        <option value="pulsar">Pulsar</option>
+        <option value="rpent">R-pentomino</option>
+        <option value="gun">Glider gun</option>
+      </select>
+    </label>
+  </div>
+
+<script>
+(function () {
+  'use strict';
+
+  var W = 60, H = 60, CELL = 10;
+  var canvas = document.getElementById('life');
+  var ctx = canvas.getContext('2d');
+  var dpr = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
+  canvas.width = W * CELL * dpr;
+  canvas.height = H * CELL * dpr;
+
+  var cells = new Uint8Array(W * H);
+  var next = new Uint8Array(W * H);
+  var age = new Uint16Array(W * H);   // generations a cell has been alive (for colour)
+  var generation = 0;
+  var playing = false;
+  var timer = null;
+
+  var genEl = document.getElementById('gen');
+  var popEl = document.getElementById('pop');
+  var playBtn = document.getElementById('play');
+  var speedEl = document.getElementById('speed');
+  var stampEl = document.getElementById('stamp');
+
+  function inb(x, y) { return x >= 0 && y >= 0 && x < W && y < H; }
+
+  function get(x, y) {
+    x = Math.floor(x); y = Math.floor(y);
+    return inb(x, y) ? cells[y * W + x] : 0;
+  }
+
+  function setRaw(x, y, v) {
+    x = Math.floor(x); y = Math.floor(y);
+    if (!inb(x, y)) return;
+    var i = y * W + x, nv = v ? 1 : 0;
+    if (cells[i] !== nv) { cells[i] = nv; age[i] = nv ? 1 : 0; }
+  }
+
+  function set(x, y, v) { setRaw(x, y, v); draw(); }
+
+  // One generation, computed from the current state into a separate buffer.
+  function step() {
+    var x, y, i, n, xm, xp, up, dn, alive;
+    for (y = 0; y < H; y++) {
+      up = y > 0; dn = y < H - 1;
+      for (x = 0; x < W; x++) {
+        i = y * W + x; xm = x > 0; xp = x < W - 1; n = 0;
+        if (up) { if (xm) n += cells[i - W - 1]; n += cells[i - W]; if (xp) n += cells[i - W + 1]; }
+        if (xm) n += cells[i - 1];
+        if (xp) n += cells[i + 1];
+        if (dn) { if (xm) n += cells[i + W - 1]; n += cells[i + W]; if (xp) n += cells[i + W + 1]; }
+        alive = cells[i];
+        next[i] = (n === 3 || (alive && n === 2)) ? 1 : 0;
+      }
+    }
+    for (i = 0; i < cells.length; i++) {
+      age[i] = next[i] ? Math.min(age[i] + 1, 60000) : 0;
+    }
+    var t = cells; cells = next; next = t;
+    generation++;
+    draw();
+  }
+
+  function clear() {
+    cells.fill(0); next.fill(0); age.fill(0);
+    generation = 0;
+    draw();
+  }
+
+  function randomize() {
+    for (var i = 0; i < cells.length; i++) {
+      cells[i] = Math.random() < 0.28 ? 1 : 0;
+      age[i] = cells[i];
+    }
+    generation = 0;
+    draw();
+  }
+
+  function draw() {
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = '#0a0a12';
+    ctx.fillRect(0, 0, W * CELL, H * CELL);
+
+    // faint grid
+    ctx.strokeStyle = 'rgba(255,255,255,0.045)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (var g = 0; g <= W; g++) { ctx.moveTo(g * CELL + 0.5, 0); ctx.lineTo(g * CELL + 0.5, H * CELL); }
+    for (g = 0; g <= H; g++) { ctx.moveTo(0, g * CELL + 0.5); ctx.lineTo(W * CELL, g * CELL + 0.5); }
+    ctx.stroke();
+
+    var pop = 0;
+    for (var y = 0; y < H; y++) {
+      for (var x = 0; x < W; x++) {
+        var i = y * W + x;
+        if (!cells[i]) continue;
+        pop++;
+        // newborns are cyan, elders drift through violet to pink
+        var a = Math.min(age[i], 40);
+        var hue = 185 + a * 3.6;
+        ctx.fillStyle = 'hsl(' + hue + ',95%,' + (68 - a * 0.25) + '%)';
+        ctx.fillRect(x * CELL + 1, y * CELL + 1, CELL - 1, CELL - 1);
+      }
+    }
+    genEl.textContent = generation;
+    popEl.textContent = pop;
+  }
+
+  // ---- auto-run ----
+  function schedule() {
+    clearInterval(timer);
+    if (playing) timer = setInterval(step, 1000 / Number(speedEl.value));
+  }
+  function setPlaying(p) {
+    playing = p;
+    playBtn.textContent = p ? '⏸ Pause' : '▶ Play';
+    playBtn.classList.toggle('on', p);
+    schedule();
+  }
+
+  document.getElementById('step').addEventListener('click', function () { step(); });
+  playBtn.addEventListener('click', function () { setPlaying(!playing); });
+  document.getElementById('random').addEventListener('click', randomize);
+  document.getElementById('clear').addEventListener('click', function () { clear(); });
+  speedEl.addEventListener('input', schedule);
+
+  // ---- patterns ----
+  var PATTERNS = {
+    glider: ['.O.', '..O', 'OOO'],
+    lwss: ['.O..O', 'O....', 'O...O', 'OOOO.'],
+    rpent: ['.OO', 'OO.', '.O.'],
+    pulsar: [
+      '..OOO...OOO..', '.............', 'O....O.O....O', 'O....O.O....O', 'O....O.O....O',
+      '..OOO...OOO..', '.............', '..OOO...OOO..', 'O....O.O....O', 'O....O.O....O',
+      'O....O.O....O', '.............', '..OOO...OOO..'
+    ],
+    gun: [
+      '........................O...........',
+      '......................O.O...........',
+      '............OO......OO............OO',
+      '...........O...O....OO............OO',
+      'OO........O.....O...OO..............',
+      'OO........O...O.OO....O.O...........',
+      '..........O.....O.......O...........',
+      '...........O...O....................',
+      '............OO......................'
+    ]
+  };
+  function stamp(name, ox, oy) {
+    var p = PATTERNS[name];
+    if (!p) return;
+    for (var y = 0; y < p.length; y++)
+      for (var x = 0; x < p[y].length; x++)
+        if (p[y][x] === 'O') setRaw(ox + x, oy + y, 1);
+    draw();
+  }
+  stampEl.addEventListener('change', function () {
+    var name = stampEl.value, p = PATTERNS[name];
+    if (p) {
+      var ox = name === 'gun' ? 2 : Math.floor((W - p[0].length) / 2);
+      var oy = name === 'gun' ? 2 : Math.floor((H - p.length) / 2);
+      stamp(name, ox, oy);
+    }
+    stampEl.value = '';
+  });
+
+  // ---- painting ----
+  var painting = false, paintValue = 1, lastX = -1, lastY = -1;
+
+  function cellAt(e) {
+    var r = canvas.getBoundingClientRect();
+    return {
+      x: Math.floor((e.clientX - r.left) / r.width * W),
+      y: Math.floor((e.clientY - r.top) / r.height * H)
+    };
+  }
+  function paintLine(x0, y0, x1, y1) {
+    var dx = Math.abs(x1 - x0), dy = Math.abs(y1 - y0);
+    var sx = x0 < x1 ? 1 : -1, sy = y0 < y1 ? 1 : -1, err = dx - dy;
+    for (;;) {
+      setRaw(x0, y0, paintValue);
+      if (x0 === x1 && y0 === y1) break;
+      var e2 = 2 * err;
+      if (e2 > -dy) { err -= dy; x0 += sx; }
+      if (e2 < dx) { err += dx; y0 += sy; }
+    }
+  }
+  canvas.addEventListener('pointerdown', function (e) {
+    var c = cellAt(e);
+    if (!inb(c.x, c.y)) return;
+    e.preventDefault();
+    painting = true;
+    paintValue = get(c.x, c.y) ? 0 : 1;   // first cell decides: paint alive or erase
+    setRaw(c.x, c.y, paintValue);
+    lastX = c.x; lastY = c.y;
+    try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
+    draw();
+  });
+  canvas.addEventListener('pointermove', function (e) {
+    if (!painting) return;
+    var c = cellAt(e);
+    c.x = Math.max(0, Math.min(W - 1, c.x));
+    c.y = Math.max(0, Math.min(H - 1, c.y));
+    if (c.x === lastX && c.y === lastY) return;
+    paintLine(lastX, lastY, c.x, c.y);
+    lastX = c.x; lastY = c.y;
+    draw();
+  });
+  function stopPaint() { painting = false; }
+  canvas.addEventListener('pointerup', stopPaint);
+  canvas.addEventListener('pointercancel', stopPaint);
+  window.addEventListener('blur', stopPaint);
+
+  // ---- keyboard ----
+  document.addEventListener('keydown', function (e) {
+    var t = e.target.tagName;
+    if (t === 'INPUT' || t === 'SELECT' || t === 'BUTTON') return;
+    if (e.code === 'Space') { e.preventDefault(); setPlaying(!playing); }
+    else if (e.key === 's' || e.key === 'S') step();
+    else if (e.key === 'r' || e.key === 'R') randomize();
+    else if (e.key === 'c' || e.key === 'C') clear();
+  });
+
+  // ---- public API ----
+  window.life = {
+    w: W,
+    h: H,
+    get: get,
+    set: set,
+    step: step,
+    clear: clear
+  };
+
+  draw();
+})();
+</script>
+</body>
+</html>

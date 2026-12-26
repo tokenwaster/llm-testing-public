@@ -120,7 +120,7 @@ def cmd_report(args) -> int:
         from .archive import render_dataset
         render_dataset(args.dataset)
         return 0
-    index = report.generate_all()
+    index = report.generate_all(rebuild=getattr(args, "rebuild", False))
     print(f"Reports regenerated: {index}")
     return 0
 
@@ -249,6 +249,7 @@ def main() -> int:
                          "into each score (mean) and give it a σ")
 
     pp = sub.add_parser("report", help="regenerate static HTML from runs/")
+    pp.add_argument("--rebuild", action="store_true", help="refresh the local index and all reports from JSON")
     pp.add_argument("--dataset",
                     help="render an ARCHIVED dataset by key, e.g. 0.2")
 

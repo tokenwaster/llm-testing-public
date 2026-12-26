@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Mini Spreadsheet</title>
+<style>
+body{font-family:sans-serif;margin:0;padding:10px}
+#app{min-width:620px;min-height:420px}
+table{border-collapse:collapse}
+th,td{border:1px solid #999;padding:0}
+th{background:#eee;width:36px;height:24px;text-align:center}
+td{padding:0}
+input{width:62px;height:24px;border:none;text-align:center;outline:none}
+#csv{width:100%;margin-top:8px;font-family:monospace}
+button{margin-top:8px}
+</style>
+</head>
+<body>
+<div id="app">
+<table id="grid">
+<thead><tr><th></th></tr></thead>
+<tbody id="grid-body"></tbody>
+</table>
+<button id="export">Export CSV</button>
+<textarea id="csv" rows="12"></textarea>
+</div>
+<script>
+const cols=['A','B','C','D','E','F','G','H','I','J'];
+const rows=[1,2,3,4,5,6,7,8,9,10];
+const raw={};
+const display={};
+const allRefs=[];
+const tbody=document.getElementById('grid-body');
+const theadRow=document.querySelector('#grid thead tr');
+theadRow.innerHTML='<th></th>'+cols.map(c=>`<th>${c}</th>`).join('');
+for(const r of rows){
+  const tr=document.createElement('tr');
+  const th=document.createElement('th');th.textContent=r;tr.appendChild(th);
+  for(const c of cols){
+    const ref=c+r;
+    allRefs.push(ref);
+    raw[ref]='';
+    const td=document.createElement('td');
+    const inp=document.createElement('input');
+    inp.id='cell-'+ref;
+    inp.dataset.ref=ref;
+    td.appendChild(inp);
+    tr.appendChild(td);
+  }
+  tbody.appendChild(tr);
+}
+let cycleNodes=new Set();
+let memo={};
+
+function getRefs(formula){
+  const m=formula.match(/[A-J]([1-9]|10)/g);
+  return m?[...new Set(m)]:[];
+}
+function isNumber(t){return /^[0-9]*\.?[0-9]+$/.test(t);}
+function isRef(t){return /^[A-J]([1-9]|10)$/.test(t);}
+function tokenize(expr){
+  const re=/([A-J]([1-9]|10))|([0-9]*\.?[0-9]+)|([\+\-\*\/\(\)])/g;
+  const out=[];
+  let m;
+  while(m=re.exec(expr)) out.push(m[0]);
+  return out;
+}
+function evaluateExpression(expr){
+  const tokens=tokenize(expr);
+  const prec={'+':1,'-':1,'*':2,'/':2};
+  const out=[],ops=[];
+  for(const t of tokens){
+    if(isNumber(t)||isRef(t)){out.push(t);}
+    else if(t==='('){ops.push(t);}
+    else if(t===')'){
+      while(ops.length&&ops[ops.length-1]!=='(') out.push(ops.pop());
+      ops.pop();
+    }else{
+      while(ops.length&&ops[ops.length-1]!=='('&&prec[ops[ops.length-1]]>=prec[t]) out.push(ops.pop());
+      ops.push(t);
+    }
+  }
+  while(ops.length) out.push(ops.pop());
+  const stack=[];
+  for(const t of out){
+    if(isNumber(t)){stack.push(Number(t));}
+    else if(isRef(t)){
+      const res=evalCell(t);
+      if(res.type==='cycle') throw new Error('cycle');
+      if(res.type==='error') throw new Error('error');
+      if(res.type==='text') throw new Error('nonnumeric');
+      stack.push(res.value);
+    }else{
+      const b=stack.pop(), a=stack.pop();
+      let r;
+      switch(t){
+        case '+':r=a+b;break;
+        case '-':r=a-b;break;
+        case '*':r=a*b;break;
+        case '/':r=b===0?NaN:a/b;break;
+      }
+      stack.push(r);
+    }
+  }
+  return {value:stack[0]};
+}
+function evalCell(ref){
+  if(cycleNodes.has(ref)) return {type:'cycle'};
+  if(memo[ref]!==undefined) return memo[ref];
+  const v=(raw[ref]||'').trim();
+  if(v.startsWith('=')){
+    try{
+      const res=evaluateExpression(v.slice(1));
+      memo[ref]={type:'number',value:res.value};
+    }catch(e){
+      memo[ref]={type:'error'};
+    }
+    return memo[ref];
+  }else{
+    if(v===''){memo[ref]={type:'number',value:0};return memo[ref];}
+    if(/^[0-9]*\.?[0-9]+$/.test(v)){memo[ref]={type:'number',value:Number(v)};return memo[ref];}
+    memo[ref]={type:'text',value:v};return memo[ref];
+  }
+}
+function recalcAll(){
+  cycleNodes=new Set();
+  const state={}; const path=[];
+  function visit(ref){
+    if(state[ref]===2) return;
+    if(state[ref]===1){
+      const idx=path.indexOf(ref);
+      if(idx!==-1) for(let i=idx;i<path.length;i++) cycleNodes.add(path[i]);
+      return;
+    }
+    state[ref]=1; path.push(ref);
+    const v=(raw[ref]||'');
+    if(v.startsWith('=')){
+      for(const d of getRefs(v)) visit(d);
+    }
+    state[ref]=2; path.pop();
+  }
+  for(const ref of allRefs) if(state[ref]===undefined) visit(ref);
+  memo={};
+  for(const ref of allRefs){
+    if(cycleNodes.has(ref)){display[ref]='#CYCLE';continue;}
+    const v=(raw[ref]||'').trim();
+    if(v.startsWith('=')){
+      const res=evalCell(ref);
+      if(res.type==='number' && isFinite(res.value)){
+        display[ref]=Number.isInteger(res.value)?String(res.value):String(res.value);
+      }else display[ref]='#ERR';
+    }else{
+      display[ref]=v;
+    }
+  }
+}
+function updateUIs(){
+  for(const ref of allRefs){
+    const inp=document.getElementById('cell-'+ref);
+    if(!inp) continue;
+    if(document.activeElement===inp) continue;
+    inp.value=display[ref]??'';
+  }
+}
+document.querySelectorAll('input').forEach(inp=>{
+  inp.addEventListener('focus',e=>{
+    const ref=e.target.dataset.ref;
+    e.target.value=raw[ref]??'';
+  });
+  inp.addEventListener('blur',e=>{
+    const ref=e.target.dataset.ref;
+    raw[ref]=e.target.value;
+    recalcAll(); updateUIs();
+  });
+  inp.addEventListener('keydown',e=>{
+    if(e.key==='Enter'){e.target.blur();}
+  });
+});
+recalcAll(); updateUIs();
+document.getElementById('export').addEventListener('click',()=>{
+  const lines=[];
+  for(let r=1;r<=10;r++){
+    const vals=[];
+    for(const c of cols){vals.push(display[c+r]??'');}
+    lines.push(vals.join(','));
+  }
+  document.getElementById('csv').value=lines.join('\n');
+});
+window.sheet={
+  set(ref,val){raw[ref]=val;recalcAll();updateUIs();},
+  get(ref){return display[ref]??'';},
+  raw(ref){return raw[ref]??'';}
+};
+</script>
+</body>
+</html>

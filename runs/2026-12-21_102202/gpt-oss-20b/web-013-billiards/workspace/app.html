@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Canvas Billiards</title>
+<style>
+  body{margin:0;background:#222;color:white;font-family:sans-serif;}
+  #controls{position:absolute;top:10px;left:10px;background:rgba(0,0,0,.6);padding:5px;border-radius:3px;}
+  button{margin-right:5px;padding:5px;}
+  canvas{display:block;margin:auto;background:#008000;}
+</style>
+</head>
+<body>
+
+<div id="controls">
+  <button id="resetBtn">Reset / Rack</button>
+  <span id="instr">Click cue ball → drag back to shoot.</span>
+</div>
+
+<canvas id="table"></canvas>
+
+<script>
+(() => {
+  const canvas = document.getElementById('table');
+  const ctx = canvas.getContext('2d');
+
+  // Table dimensions
+  const W = 800, H = 400;   // in pixels
+  const R = 10;              // ball radius
+  const pocketRadius = 15;
+  const railThickness = 20;
+
+  canvas.width = W;
+  canvas.height = H;
+
+  // Global sim object
+  window.sim = {
+    W, H, R,
+    reset: (balls) => { initBalls(balls); },
+    step: (dt) => { physicsStep(dt); draw(); },
+    state: () => balls.map(b=>({x:b.x,y:b.y,vx:b.vx,vy:b.vy,potted:b.potted,cue:b.cue})),
+    shoot: (vx, vy) => {
+      const cue = balls.find(b=>b.cue && !b.potted);
+      if(cue){ cue.vx=vx; cue.vy=vy; }
+    },
+    pause: () => { paused=true; cancelAnimationFrame(anim); },
+    resume: () => { if(paused){ paused=false; animate(); } }
+  };
+
+  // Internal state
+  let balls = [];
+  const friction = 0.4;   // per second speed reduction factor
+  const dtDefault = 1/60;
+  let anim, paused=false;
+
+  // Mouse handling for aiming
+  let dragging=false, dragStart=null, cueBall=null;
+  canvas.addEventListener('mousedown', e=>{
+    if(paused) return;
+    const pos=mousePos(e);
+    cueBall = balls.find(b=>!b.potted && b.cue && dist(pos,b)>=R?false:true);
+    if(cueBall){
+      dragging=true;
+      dragStart={x:pos.x,y:pos.y};
+    }
+  });
+  canvas.addEventListener('mousemove', e=>{
+    if(dragging){
+      const pos=mousePos(e);
+      draw(); // redraw to show aim line
+      ctx.strokeStyle='rgba(255,255,0,.7)';
+      ctx.lineWidth=2;
+      ctx.beginPath();
+      ctx.moveTo(cueBall.x,cueBall.y);
+      ctx.lineTo(pos.x,pos.y);
+      ctx.stroke();
+    }
+  });
+  canvas.addEventListener('mouseup', e=>{
+    if(dragging){
+      const pos=mousePos(e);
+      const dx = dragStart.x - pos.x;
+      const dy = dragStart.y - pos.y;
+      const speedScale = Math.min(Math.hypot(dx,dy)/200,1); // limit power
+      window.sim.shoot(dx*speedScale, dy*speedScale);
+    }
+    dragging=false; cueBall=null;
+  });
+
+  function mousePos(e){
+    const rect=canvas.getBoundingClientRect();
+    return {x:e.clientX-rect.left, y:e.clientY-rect.top};
+  }
+
+  // Physics
+  function physicsStep(dt){
+    // move balls
+    for(const b of balls){
+      if(b.potted) continue;
+      // friction
+      const speed=Math.hypot(b.vx,b.vy);
+      if(speed>0){
+        const dec = friction*dt;
+        const newSpeed = Math.max(0, speed - dec);
+        const scale = newSpeed/speed;
+        b.vx*=scale; b.vy*=scale;
+      }
+      // update position
+      b.x+=b.vx*dt;
+      b.y+=b.vy*dt;
+
+      // wall collision (rails)
+      if(b.x < R+railThickness){
+        b.x = R+railThickness;
+        b.vx=-b.vx*0.95; // slight energy loss
+      }
+      if(b.x > W-R-railThickness){
+        b.x = W-R-railThickness;
+        b.vx=-b.vx*0.95;
+      }
+      if(b.y < R+railThickness){
+        b.y = R+railThickness;
+        b.vy=-b.vy*0.95;
+      }
+      if(b.y > H-R-railThickness){
+        b.y = H-R-railThickness;
+        b.vy=-b.vy*0.95;
+      }
+
+      // pockets
+      for(const p of pockets){
+        if(dist({x:b.x,y:b.y},p)<=pocketRadius){
+          b.potted=true; break;
+        }
+      }
+    }
+
+    // ball-ball collisions
+    for(let i=0;i<balls.length;i++){
+      const a=balls[i];
+      if(a.potted) continue;
+      for(let j=i+1;j<balls.length;j++){
+        const b=balls[j];
+        if(b.potted) continue;
+        const dx=b.x-a.x, dy=b.y-a.y;
+        const d2=dx*dx+dy*dy;
+        const minD=(a.R+b.R)*2; // both radii 10
+        if(d2<minD){
+          const d=Math.sqrt(d2);
+          const nx=dx/d, ny=dy/d;
+          const dvx=a.vx-b.vx, dvy=a.vy-b.vy;
+          const relVel = dvx*nx + dvy*ny;
+          if(relVel>0) continue; // moving apart
+          const impulse = -2*relVel/(1+1); // equal mass
+          a.vx+=impulse*nx; a.vy+=impulse*ny;
+          b.vx-=impulse*nx; b.vy-=impulse*ny;
+        }
+      }
+    }
+  }
+
+  function initBalls(bConfig){
+    balls = bConfig.map(c=>({
+      x:c.x, y:c.y,
+      vx:c.vx||0, vy:c.vy||0,
+      cue:!!c.cue,
+      potted:false
+    }));
+  }
+
+  // Rendering
+  const pockets = [
+    {x:R+railThickness,y:R+railThickness},
+    {x:(W)/2,y:R+railThickness},
+    {x:W-R-railThickness,y:R+railThickness},
+    {x:R+railThickness,y:H-R-railThickness},
+    {x:(W)/2,y:H-R-railThickness},
+    {x:W-R-railThickness,y:H-R-railThickness}
+  ];
+
+  function draw(){
+    // table
+    ctx.fillStyle='#006400';
+    ctx.fillRect(0,0,W,H);
+    // rails
+    ctx.fillStyle='black';
+    ctx.fillRect(0,0,W,railThickness); // top
+    ctx.fillRect(0,H-railThickness,W,railThickness); // bottom
+    ctx.fillRect(0,railThickness,railThickness,H-2*railThickness); // left
+    ctx.fillRect(W-railThickness,railThickness,railThickness,H-2*railThickness); // right
+
+    // pockets
+    ctx.fillStyle='black';
+    for(const p of pockets){
+      ctx.beginPath();
+      ctx.arc(p.x,p.y,pocketRadius,0,Math.PI*2);
+      ctx.fill();
+    }
+
+    // balls
+    for(const b of balls){
+      if(b.potted) continue;
+      ctx.fillStyle=b.cue?'white':'red';
+      ctx.strokeStyle='black';
+      ctx.lineWidth=1;
+      ctx.beginPath();
+      ctx.arc(b.x,b.y,R,0,Math.PI*2);
+      ctx.fill(); ctx.stroke();
+    }
+  }
+
+  // Animation loop
+  function animate(){
+    if(paused) return;
+    physicsStep(dtDefault);
+    draw();
+    anim=requestAnimationFrame(animate);
+  }
+
+  // Controls
+  document.getElementById('resetBtn').addEventListener('click',()=>{
+    const startBalls = [
+      {x:W/4,y:H/2, cue:true},
+      {x:3*W/4-15,y:H/2-30},
+      {x:3*W/4-15,y:H/2+30}
+    ];
+    window.sim.reset(startBalls);
+  });
+
+  // Start
+  document.getElementById('resetBtn').click();
+  animate();
+
+})();
+</script>
+</body>
+</html>

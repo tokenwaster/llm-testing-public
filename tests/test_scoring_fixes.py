@@ -1,7 +1,3 @@
-"""0.7.11 scoring fixes: the tally reads pytest's final line, the pytest lane
-ignores model-written conftest/ini files, code fences are matched regardless
-of tag case, ANSWER: is case- and markdown-tolerant, and two more terminator
-families are stripped."""
 import types
 
 from harness import scoring
@@ -12,73 +8,12 @@ class _Task:
         self.scoring = {"answer": answer, "match": match}
 
 
-def _run(out, tmp_path, monkeypatch):
-    class _P:
-        timed_out = False
-        returncode = 1
-        stdout = out
-        stderr = ""
-    monkeypatch.setattr(scoring, "run_capped", lambda *a, **k: _P())
-    chk = tmp_path / "checker.py"
-    chk.write_text("def test_x():\n    assert True\n", encoding="utf-8")
-    task = types.SimpleNamespace(checker=chk, checker_timeout_s=60, scoring={})
-    return scoring.run_pytest_checker(task, tmp_path)
-
-
-def test_tally_ignores_a_test_count_quoted_in_an_assertion_message(
-        tmp_path, monkeypatch):
-    out = ("F.\n"
-           "=== short test summary info ===\n"
-           "FAILED test_checker.py::test_q4 - AssertionError: got '100 passed'\n"
-           "1 failed, 1 passed in 0.04s\n")
-    r = _run(out, tmp_path, monkeypatch)
-    assert r["summary"].startswith("1/2 tests passed"), r["summary"]
-    assert r["score"] == 0.5
-
-
-def test_tally_reads_the_banner_form_too(tmp_path, monkeypatch):
-    out = "....\n========= 4 passed in 0.10s =========\n"
-    assert _run(out, tmp_path, monkeypatch)["score"] == 1.0
-
-
-def test_tally_counts_errors_with_failures(tmp_path, monkeypatch):
-    out = "..EF\n2 passed, 1 failed, 1 error in 0.2s\n"
-    r = _run(out, tmp_path, monkeypatch)
-    assert r["summary"].startswith("2/4 tests passed")
-
-
-def test_no_summary_line_means_no_tests_ran(tmp_path, monkeypatch):
-    out = "10 passed\nsomething printed by the submission itself\n"
-    r = _run(out, tmp_path, monkeypatch)
-    assert r["score"] == 0.0 and "no tests ran" in r["summary"]
-
-
-def test_the_pytest_lane_is_isolated_from_the_workspace(tmp_path, monkeypatch):
-    seen = {}
-
-    class _P:
-        timed_out = False
-        returncode = 0
-        stdout = "1 passed in 0.01s\n"
-        stderr = ""
-
-    def fake(cmd, timeout, **kw):
-        seen["cmd"] = cmd
-        seen["env"] = kw["env"]
-        seen["ini_present"] = (tmp_path / scoring.HARNESS_INI).exists()
-        return _P()
-    monkeypatch.setattr(scoring, "run_capped", fake)
-    chk = tmp_path / "checker.py"
-    chk.write_text("def test_x():\n    assert True\n", encoding="utf-8")
-    task = types.SimpleNamespace(checker=chk, checker_timeout_s=60, scoring={})
-    scoring.run_pytest_checker(task, tmp_path)
-    cmd = seen["cmd"]
-    assert "--noconftest" in cmd
-    assert "-I" in cmd, "cwd must not shadow pytest itself"
-    assert cmd[cmd.index("-c") + 1] == scoring.HARNESS_INI
-    assert seen["ini_present"], "the empty ini must exist while pytest runs"
-    assert not (tmp_path / scoring.HARNESS_INI).exists(), "and be gone after"
-    assert seen["env"].get("PYTEST_ADDOPTS") == ""
+def test_printed_counts_have_no_effect_on_the_receipt():
+    task = types.SimpleNamespace(scoring={})
+    tests = {"test_a": "failed", "test_b": "passed"}
+    result = scoring._grade_receipt(task, set(tests), {
+        "exit": 1, "tests": tests, "detail": "100 passed in 0.01s"})
+    assert result["score"] == 0.5
 
 
 def test_a_model_conftest_cannot_flip_outcomes(tmp_path):
@@ -122,3 +57,16 @@ def test_gemma_and_deepseek_terminators_are_stripped():
     assert scoring.extract_answer("ANSWER: 253<｜end▁of▁sentence｜>") == "253"
     assert scoring.score_answer(_Task("253", "numeric"),
                                 "ANSWER: 253<end_of_turn>")["score"] == 1.0
+
+def test_pipeline_accepts_one_optional_utf8_bom(tmp_path):
+    import json
+    import runpy
+    from harness import config
+
+    checker = config.ROOT / "tasks/agentic/ag-004-data-pipeline/checker.py"
+    local = tmp_path / "checker.py"
+    local.write_bytes(checker.read_bytes())
+    checks = runpy.run_path(str(local))
+    for encoding in ("utf-8", "utf-8-sig"):
+        (tmp_path / "output.json").write_text(json.dumps(checks["EXPECTED"]), encoding=encoding)
+        checks["test_content_and_order"]()

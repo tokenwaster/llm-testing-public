@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Mini Spreadsheet</title>
+<style>
+  body { margin: 0; padding: 16px; font-family: system-ui, sans-serif; background: #f4f5f7; color: #222; }
+  #app { width: 860px; min-width: 600px; min-height: 400px; }
+  h1 { font-size: 18px; margin: 0 0 10px; }
+  table { border-collapse: collapse; background: #fff; table-layout: fixed; width: 860px; }
+  th, td { border: 1px solid #c8ccd2; padding: 0; height: 30px; }
+  th { background: #e6e9ee; font-weight: 600; font-size: 13px; text-align: center; }
+  th.corner, th.row { width: 40px; }
+  td input { box-sizing: border-box; width: 100%; height: 30px; border: 0; padding: 0 6px; font: inherit; font-size: 13px; background: transparent; }
+  td input:focus { outline: 2px solid #2563eb; outline-offset: -2px; background: #eef4ff; }
+  td input.error { color: #c0262d; font-weight: 600; }
+  .tools { margin-top: 12px; }
+  button { padding: 6px 14px; font: inherit; cursor: pointer; }
+  textarea { display: block; box-sizing: border-box; width: 100%; height: 150px; margin-top: 8px; font-family: monospace; }
+</style>
+</head>
+<body>
+<div id="app">
+  <h1>Mini Spreadsheet</h1>
+  <table id="grid"></table>
+  <div class="tools">
+    <button id="export" type="button">Export CSV</button>
+    <textarea id="csv" readonly aria-label="CSV output"></textarea>
+  </div>
+</div>
+<script>
+(function () {
+  "use strict";
+  const COLS = "ABCDEFGHIJ".split("");
+  const ROWS = 10;
+  const ids = [];
+  const raw = {};
+  const shown = {};
+  const inputs = {};
+  const table = document.getElementById("grid");
+
+  const head = table.insertRow();
+  head.innerHTML = '<th class="corner"></th>' + COLS.map(c => "<th>" + c + "</th>").join("");
+  for (let r = 1; r <= ROWS; r++) {
+    const tr = table.insertRow();
+    const th = document.createElement("th");
+    th.className = "row";
+    th.textContent = r;
+    tr.appendChild(th);
+    for (const c of COLS) {
+      const id = c + r;
+      const input = document.createElement("input");
+      input.id = "cell-" + id;
+      input.autocomplete = "off";
+      input.spellcheck = false;
+      tr.insertCell().appendChild(input);
+      ids.push(id);
+      raw[id] = shown[id] = "";
+      inputs[id] = input;
+
+      let editing = false;
+      input.addEventListener("focus", () => {
+        editing = true;
+        input.value = raw[id];
+      });
+      input.addEventListener("blur", () => {
+        if (!editing) return;
+        editing = false;
+        raw[id] = input.value;
+        recalc();
+      });
+      input.addEventListener("keydown", e => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          input.blur();
+        } else if (e.key === "Escape") {
+          input.value = raw[id];
+          input.blur();
+        }
+      });
+    }
+  }
+
+  // Parses a formula (without "=") into a tree; throws on invalid input.
+  function parse(src) {
+    const re = /\s*(?:((?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)|([A-Za-z]+\d+)|([-+*\/()]))/y;
+    const text = src.trimEnd();
+    const tokens = [];
+    const refs = [];
+    let pos = 0;
+    while (pos < text.length) {
+      re.lastIndex = pos;
+      const m = re.exec(text);
+      if (!m) throw new Error("syntax");
+      pos = re.lastIndex;
+      if (m[1] !== undefined) tokens.push({ num: Number(m[1]) });
+      else if (m[2] !== undefined) {
+        const ref = m[2].toUpperCase();
+        if (!/^[A-J]([1-9]|10)$/.test(ref)) throw new Error("ref");
+        tokens.push({ ref });
+        refs.push(ref);
+      } else tokens.push({ op: m[3] });
+    }
+    let i = 0;
+    const peek = () => tokens[i] && tokens[i].op;
+    function expr() {
+      let node = term();
+      while (peek() === "+" || peek() === "-") {
+        const op = tokens[i++].op;
+        node = { op, a: node, b: term() };
+      }
+      return node;
+    }
+    function term() {
+      let node = factor();
+      while (peek() === "*" || peek() === "/") {
+        const op = tokens[i++].op;
+        node = { op, a: node, b: factor() };
+      }
+      return node;
+    }
+    function factor() {
+      const t = tokens[i++];
+      if (!t) throw new Error("syntax");
+      if ("num" in t || "ref" in t) return t;
+      if (t.op === "-") return { op: "neg", a: factor() };
+      if (t.op === "+") return factor();
+      if (t.op === "(") {
+        const node = expr();
+        if (peek() !== ")") throw new Error("syntax");
+        i++;
+        return node;
+      }
+      throw new Error("syntax");
+    }
+    const tree = expr();
+    if (i !== tokens.length) throw new Error("syntax");
+    return { tree, refs };
+  }
+
+  function recalc() {
+    const parsed = {};
+    const result = {}; // id -> { num } or { err }
+
+    for (const id of ids) {
+      if (raw[id].startsWith("=")) {
+        try { parsed[id] = parse(raw[id].slice(1)); }
+        catch (e) { result[id] = { err: "#ERR" }; }
+      } else {
+        const s = raw[id].trim();
+        const numeric = /^[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/.test(s);
+        const n = Number(s);
+        result[id] = s === "" ? { num: 0 } : numeric && isFinite(n) ? { num: n } : { err: "#ERR" };
+      }
+    }
+
+    function evaluate(node) {
+      if ("num" in node) return node.num;
+      if ("ref" in node) {
+        const r = result[node.ref];
+        if (r.err) throw r.err;
+        return r.num;
+      }
+      if (node.op === "neg") return -evaluate(node.a);
+      const a = evaluate(node.a), b = evaluate(node.b);
+      if (node.op === "+") return a + b;
+      if (node.op === "-") return a - b;
+      if (node.op === "*") return a * b;
+      return a / b;
+    }
+
+    // Tarjan's strongly connected components: dependencies are finished first.
+    const index = {}, low = {}, onStack = {}, stack = [];
+    let counter = 0;
+    function visit(id) {
+      index[id] = low[id] = counter++;
+      stack.push(id);
+      onStack[id] = true;
+      const deps = parsed[id] ? parsed[id].refs : [];
+      for (const d of deps) {
+        if (!(d in index)) {
+          visit(d);
+          low[id] = Math.min(low[id], low[d]);
+        } else if (onStack[d]) {
+          low[id] = Math.min(low[id], index[d]);
+        }
+      }
+      if (low[id] !== index[id]) return;
+      const group = stack.splice(stack.indexOf(id));
+      group.forEach(g => onStack[g] = false);
+      if (group.length > 1 || deps.includes(id)) {
+        group.forEach(g => result[g] = { err: "#CYCLE" });
+      } else if (parsed[id]) {
+        try {
+          const v = evaluate(parsed[id].tree);
+          result[id] = isFinite(v) ? { num: v } : { err: "#ERR" };
+        } catch (e) {
+          result[id] = { err: e === "#CYCLE" ? "#CYCLE" : "#ERR" };
+        }
+      }
+    }
+    ids.forEach(id => { if (!(id in index)) visit(id); });
+
+    for (const id of ids) {
+      if (raw[id].startsWith("=")) {
+        const r = result[id];
+        shown[id] = r.err ? r.err : String(Number(r.num.toPrecision(15)) || 0);
+      } else {
+        shown[id] = raw[id];
+      }
+      const input = inputs[id];
+      input.classList.toggle("error", raw[id].startsWith("=") && !!result[id].err);
+      if (document.activeElement !== input) input.value = shown[id];
+    }
+  }
+
+  function key(id) {
+    const k = String(id).toUpperCase();
+    if (!(k in inputs)) throw new Error("Unknown cell: " + id);
+    return k;
+  }
+
+  window.sheet = {
+    set(id, text) {
+      const k = key(id);
+      raw[k] = text == null ? "" : String(text);
+      if (document.activeElement === inputs[k]) inputs[k].value = raw[k];
+      recalc();
+    },
+    get(id) { return shown[key(id)]; },
+    raw(id) { return raw[key(id)]; }
+  };
+
+  document.getElementById("export").addEventListener("click", () => {
+    const quote = v => /[",\r\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
+    const lines = [];
+    for (let r = 1; r <= ROWS; r++) {
+      lines.push(COLS.map(c => quote(shown[c + r])).join(","));
+    }
+    document.getElementById("csv").value = lines.join("\n");
+  });
+
+  recalc();
+})();
+</script>
+</body>
+</html>

@@ -95,7 +95,8 @@ def test_the_result_records_prediction_next_to_what_was_sent(tmp_path):
     assert "188,599 actual" in s and "max 131,072" in s and "[too-big]" in s
 
 
-def test_plan_runs_against_the_live_tree():
+def test_plan_runs_against_the_live_tree(monkeypatch):
+    monkeypatch.setattr(ctxfit, "_catalog", lambda: {})
     from harness.registry import load_models
     from harness.tasks import load_tasks
     models = load_models(include_disabled=True)[:3]
@@ -103,3 +104,55 @@ def test_plan_runs_against_the_live_tree():
     p = ctxfit.plan(models, tasks)
     for m in models:
         assert set(p[m.name]["tasks"]) == {t.id for t in tasks}
+
+
+def test_task_selection_does_not_change_calibration(tmp_path, monkeypatch):
+    from harness import config, tasks
+    from harness.util import write_json
+    monkeypatch.setattr(config, "RUNS_DIR", tmp_path)
+    suite = [SimpleNamespace(id=str(i), prompt="x" * size)
+             for i, size in enumerate([1000, 5000, 20000, 60000, 150000])]
+    monkeypatch.setattr(tasks, "load_tasks", lambda: suite)
+    for task in suite:
+        for model in ("peer", "m"):
+            if model == "m" and task is suite[-1]:
+                continue
+            folder = tmp_path / "run" / model / task.id
+            folder.mkdir(parents=True)
+            tokens = len(task.prompt) * (2 if model == "m" else 1)
+            write_json(folder / "metrics.json", {"turns": 1, "status": "ok",
+                                                 "attempts": [{"tokens_in": tokens}]})
+    for selected in (suite[-1:], suite[:1] + suite[-1:], suite):
+        plan = ctxfit.plan([_m(local=True, context_length=400000)], selected)["m"]
+        assert plan["tasks"]["4"]["input"] == 300000
+        assert set(plan["tasks"]) == {t.id for t in selected}
+
+
+def test_short_web_examples_cannot_predict_tiny_long_context():
+    peer = dict(a=1000, b=2000, c=3000, d=5000, big=183302)
+    mine = dict(a=480, b=485, c=490, d=500)
+    ev = _ev({"m": mine, "peer": peer}, {k: 3 * v for k, v in mine.items()})
+    estimate, basis = ctxfit.predict_input(_m(local=True), "big", 513322, ev, {})
+    assert basis == "largest comparable prompt" and estimate == 183302
+
+
+def test_cleared_rejection_is_prompt_specific_and_never_a_pass(tmp_path, monkeypatch):
+    from harness import config
+    from harness.util import write_json
+    monkeypatch.setattr(config, "ROOT", tmp_path)
+    monkeypatch.setattr(config, "RUNS_DIR", tmp_path / "runs")
+    monkeypatch.setattr(config, "PRIVATE_DIR", tmp_path / "private")
+    folder = config.PRIVATE_DIR / "cleared" / "fix" / "run" / "m" / "big"
+    folder.mkdir(parents=True)
+    write_json(folder.parents[2] / "MANIFEST.json", {"entries": []})
+    error = "request (188637 tokens) exceeds the available context size (180224 tokens)"
+    write_json(folder / "metrics.json", {"turns": 1, "attempts": [{"error": error}]})
+    (folder / "transcript.jsonl").write_text('{"messages":[{"content":"abc"}]}')
+    ev = ctxfit._evidence({"big": 3}, {"big": "abc"})
+    assert ev["proven"] == {} and ev["obs"] == {}
+    assert ctxfit.predict_input(_m(local=True), "big", 3, ev, {})[0] == 188637
+    assert not ctxfit._evidence({"big": 3}, {"big": "xyz"})["rejected"]
+    assert ctxfit.rejected_input([{"error": "maximum context length is 131072 tokens. "
+                                 "requested 195349 tokens (129813 of text input, 65536 in the output)"}]) == 129813
+    assert ctxfit.rejected_input([{"error": "Provider returned error: Input length (147868) "
+                                 "exceeds model's maximum context length (131072)."}]) == 147868

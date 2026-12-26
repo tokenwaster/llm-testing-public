@@ -1,0 +1,402 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>Grain Lab — Falling Sand Sandbox</title>
+<style>
+  :root {
+    font-family: system-ui, sans-serif;
+    color: #e8edf6;
+    background: #0b0e16;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background: radial-gradient(ellipse at 50% 0, #1b2234, transparent 650px), #0b0e16;
+  }
+  main {
+    width: clamp(400px, calc(100vw - 32px), 520px);
+    margin: 0 auto;
+    padding: 25px 0 22px;
+  }
+  header { margin-bottom: 16px; }
+  .eyebrow, .status {
+    font: 600 .68rem ui-monospace, monospace;
+    letter-spacing: .12em;
+    text-transform: uppercase;
+  }
+  .eyebrow { color: #f3c675; }
+  h1 { margin: 3px 0; font-size: 2rem; letter-spacing: -.05em; }
+  p { margin: 0; color: #a7b1c5; font-size: .85rem; }
+  .materials, .controls { display: flex; gap: 6px; }
+  .materials { margin-bottom: 10px; }
+  button {
+    appearance: none;
+    border: 1px solid #30394d;
+    border-radius: 8px;
+    background: #151b28;
+    color: inherit;
+    padding: 8px 10px;
+    font: 600 .8rem system-ui, sans-serif;
+    cursor: pointer;
+  }
+  button:hover { background: #222b3e; }
+  button:focus-visible, input:focus-visible {
+    outline: 2px solid #f3c675;
+    outline-offset: 2px;
+  }
+  .material {
+    flex: 1;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    padding-inline: 5px;
+  }
+  .material[aria-pressed="true"] {
+    background: #272b36;
+    border-color: var(--ink);
+  }
+  .swatch {
+    width: 9px;
+    height: 9px;
+    flex: 0 0 9px;
+    border-radius: 3px;
+    background: var(--ink);
+  }
+  #mat-empty .swatch { background: transparent; border: 1px dashed var(--ink); }
+  .stage {
+    position: relative;
+    border-radius: 12px;
+    overflow: hidden;
+    box-shadow: 0 0 0 1px #343e53, 0 14px 42px #0007;
+  }
+  #sand {
+    display: block;
+    width: 100%;
+    height: auto;
+    aspect-ratio: 1;
+    background: radial-gradient(circle, #283043 1px, transparent 1px) 0 0 / 16px 16px, #0e131f;
+    image-rendering: pixelated;
+    cursor: crosshair;
+    touch-action: none;
+  }
+  .controls { margin-top: 12px; align-items: center; }
+  .brush {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    margin-right: auto;
+    color: #b9c4d7;
+    font-size: .8rem;
+  }
+  input[type="range"] { width: clamp(65px, 18vw, 105px); accent-color: #f3c675; }
+  output { min-width: 2ch; font-variant-numeric: tabular-nums; }
+  .status { display: flex; justify-content: space-between; margin-top: 12px; color: #9aa8c0; }
+  #run-state { color: #9cdb9b; }
+  #run-state.paused { color: #f3c675; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div class="eyebrow">Cellular sandbox</div>
+    <h1>Grain Lab</h1>
+    <p>Drag to paint. Build a dam, pour a pool, or let acid chew through a wall.</p>
+  </header>
+
+  <div class="materials" role="group" aria-label="Materials">
+    <button type="button" class="material" id="mat-sand" data-material="sand" aria-pressed="true" style="--ink:#f3c675"><span class="swatch" aria-hidden="true"></span>Sand</button>
+    <button type="button" class="material" id="mat-water" data-material="water" aria-pressed="false" style="--ink:#58aaff"><span class="swatch" aria-hidden="true"></span>Water</button>
+    <button type="button" class="material" id="mat-wall" data-material="wall" aria-pressed="false" style="--ink:#a0aabd"><span class="swatch" aria-hidden="true"></span>Wall</button>
+    <button type="button" class="material" id="mat-acid" data-material="acid" aria-pressed="false" style="--ink:#a5ec60"><span class="swatch" aria-hidden="true"></span>Acid</button>
+    <button type="button" class="material" id="mat-empty" data-material="empty" aria-pressed="false" style="--ink:#a0aabd"><span class="swatch" aria-hidden="true"></span>Eraser</button>
+  </div>
+
+  <div class="stage">
+    <canvas id="sand" width="120" height="120" aria-label="Falling sand simulation canvas">Your browser does not support canvas.</canvas>
+  </div>
+
+  <div class="controls">
+    <label class="brush" for="brush">Brush <input id="brush" type="range" min="1" max="9" value="3"><output id="brush-size" for="brush">3</output></label>
+    <button type="button" id="pause">Pause</button>
+    <button type="button" id="clear">Clear</button>
+  </div>
+  <div class="status"><span>120 × 120 grid</span><span id="run-state">Running</span></div>
+</main>
+
+<script>
+(() => {
+  "use strict";
+
+  const canvas = document.querySelector("#sand");
+  const ctx = canvas.getContext("2d");
+  const w = canvas.width, h = canvas.height;
+  const names = ["empty", "sand", "water", "wall", "acid"];
+  const codes = new Map(names.map((name, code) => [name, code]));
+  const [EMPTY, SAND, WATER, WALL, ACID] = names.map((_, code) => code);
+
+  const grid = new Uint8Array(w * h);
+  const moved = new Uint8Array(w * h);
+  // Sideways motion preserves this flag. Only descending makes a liquid
+  // eligible to be lifted again, so repeated swaps cannot pump it upward.
+  const lifted = new Uint8Array(w * h);
+  const image = ctx.createImageData(w, h);
+  const palette = [[0, 0, 0], [236, 184, 94], [65, 150, 238], [126, 139, 161], [153, 225, 72]];
+  const grain = Int8Array.from(grid, (_, i) => (Math.imul(i ^ (i >>> 5), 0x45d9f3b) >>> 27) - 16);
+  const initialSeed = 0x74ad381f;
+  let seed = initialSeed;
+  let dirty = true;
+
+  function direction() {
+    seed ^= seed << 13;
+    seed ^= seed >>> 17;
+    seed ^= seed << 5;
+    return (seed & 1) ? 1 : -1;
+  }
+
+  function move(from, to, goesDown) {
+    grid[to] = grid[from];
+    lifted[to] = goesDown ? 0 : lifted[from];
+    grid[from] = EMPTY;
+    lifted[from] = 0;
+    moved[to] = 1;
+    dirty = true;
+  }
+
+  function descend(from, to, tx, material, dir) {
+    const target = grid[to];
+    if (target === EMPTY) {
+      move(from, to, true);
+      return true;
+    }
+    if (material !== SAND || (target !== WATER && target !== ACID) || moved[to]) {
+      return false;
+    }
+
+    if (!lifted[to]) {
+      grid[from] = target;
+      lifted[from] = 1;
+      grid[to] = SAND;
+      lifted[to] = 0;
+      moved[from] = moved[to] = 1;
+      dirty = true;
+      return true;
+    }
+
+    // A previously lifted liquid can yield sideways, but cannot be lifted
+    // another row. If there's no room, sand must try a different route.
+    for (const dx of [dir, -dir]) {
+      if (tx + dx >= 0 && tx + dx < w && grid[to + dx] === EMPTY) {
+        move(to, to + dx, false);
+        move(from, to, true);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function corrode(from, to) {
+    if (grid[to] !== WALL && grid[to] !== SAND) return false;
+    grid[from] = grid[to] = EMPTY;
+    lifted[from] = lifted[to] = 0;
+    dirty = true;
+    return true;
+  }
+
+  function step() {
+    moved.fill(0);
+    for (let y = h - 1; y >= 0; y--) {
+      const scan = direction();
+      for (let x = scan === 1 ? 0 : w - 1; x >= 0 && x < w; x += scan) {
+        const i = y * w + x;
+        const material = grid[i];
+        if (material === EMPTY || material === WALL || moved[i]) continue;
+
+        const dir = direction();
+        const first = x + dir >= 0 && x + dir < w;
+        const second = x - dir >= 0 && x - dir < w;
+        const below = i + w;
+
+        if (material === ACID && (
+          (y + 1 < h && corrode(i, below)) ||
+          (first && corrode(i, i + dir)) ||
+          (second && corrode(i, i - dir))
+        )) continue;
+
+        if (y + 1 < h && (
+          descend(i, below, x, material, dir) ||
+          (first && descend(i, below + dir, x + dir, material, dir)) ||
+          (second && descend(i, below - dir, x - dir, material, dir))
+        )) continue;
+
+        if (material !== SAND) {
+          if (first && grid[i + dir] === EMPTY) move(i, i + dir, false);
+          else if (second && grid[i - dir] === EMPTY) move(i, i - dir, false);
+        }
+      }
+    }
+  }
+
+  function render() {
+    if (!dirty) return;
+    const pixels = image.data;
+    for (let i = 0, p = 0; i < grid.length; i++, p += 4) {
+      const material = grid[i];
+      if (material === EMPTY) {
+        pixels[p + 3] = 0;
+      } else {
+        const rgb = palette[material];
+        const shade = grain[i] * (material === SAND ? 1 : 0.55);
+        pixels[p] = rgb[0] + shade;
+        pixels[p + 1] = rgb[1] + shade;
+        pixels[p + 2] = rgb[2] + shade;
+        pixels[p + 3] = 255;
+      }
+    }
+    ctx.putImageData(image, 0, 0);
+    dirty = false;
+  }
+
+  function inside(x, y) {
+    return Number.isInteger(x) && Number.isInteger(y) && x >= 0 && x < w && y >= 0 && y < h;
+  }
+
+  function place(x, y, material) {
+    const i = y * w + x;
+    grid[i] = material;
+    lifted[i] = 0;
+    dirty = true;
+  }
+
+  function clear() {
+    grid.fill(EMPTY);
+    lifted.fill(0);
+    moved.fill(0);
+    seed = initialSeed;
+    dirty = true;
+    render();
+  }
+
+  window.sim = {
+    w, h,
+    tick(n = 1) {
+      if (!Number.isFinite(n)) return;
+      for (let i = 0, steps = Math.floor(n); i < steps; i++) step();
+      render();
+    },
+    get(x, y) {
+      return inside(x, y) ? names[grid[y * w + x]] : "empty";
+    },
+    set(x, y, material) {
+      if (inside(x, y) && codes.has(material)) place(x, y, codes.get(material));
+    },
+    clear
+  };
+
+  const buttons = document.querySelectorAll(".material");
+  let selected = SAND;
+  for (const button of buttons) {
+    button.addEventListener("click", () => {
+      selected = codes.get(button.dataset.material);
+      for (const other of buttons) other.setAttribute("aria-pressed", String(other === button));
+    });
+  }
+  document.querySelector("#clear").addEventListener("click", clear);
+
+  const brush = document.querySelector("#brush");
+  const brushSize = document.querySelector("#brush-size");
+  brush.addEventListener("input", () => { brushSize.value = brush.value; });
+
+  function stamp(x, y) {
+    const radius = (Number(brush.value) - 1) / 2;
+    const reach = Math.floor(radius);
+    for (let dy = -reach; dy <= reach; dy++) {
+      for (let dx = -reach; dx <= reach; dx++) {
+        if (dx * dx + dy * dy <= radius * radius && inside(x + dx, y + dy)) {
+          place(x + dx, y + dy, selected);
+        }
+      }
+    }
+  }
+
+  function pointerCell(event) {
+    const rect = canvas.getBoundingClientRect();
+    return [
+      Math.max(0, Math.min(w - 1, Math.floor((event.clientX - rect.left) * w / rect.width))),
+      Math.max(0, Math.min(h - 1, Math.floor((event.clientY - rect.top) * h / rect.height)))
+    ];
+  }
+
+  let pointer = null;
+  let last = null;
+
+  function stroke(event) {
+    const [x, y] = pointerCell(event);
+    const [x0, y0] = last || [x, y];
+    const count = Math.max(1, Math.abs(x - x0), Math.abs(y - y0));
+    for (let i = 0; i <= count; i++) {
+      stamp(Math.round(x0 + (x - x0) * i / count), Math.round(y0 + (y - y0) * i / count));
+    }
+    last = [x, y];
+    render();
+  }
+
+  canvas.addEventListener("pointerdown", event => {
+    if (pointer !== null || event.button !== 0) return;
+    pointer = event.pointerId;
+    canvas.setPointerCapture(pointer);
+    stroke(event);
+  });
+  canvas.addEventListener("pointermove", event => {
+    if (event.pointerId === pointer) stroke(event);
+  });
+  function endStroke(event) {
+    if (event.pointerId !== pointer) return;
+    pointer = null;
+    last = null;
+  }
+  canvas.addEventListener("pointerup", event => {
+    if (event.pointerId === pointer) stroke(event);
+    endStroke(event);
+  });
+  canvas.addEventListener("pointercancel", endStroke);
+  canvas.addEventListener("lostpointercapture", endStroke);
+
+  const pause = document.querySelector("#pause");
+  const runState = document.querySelector("#run-state");
+  let running = true;
+  let previous = null;
+  let accumulated = 0;
+  const interval = 1000 / 50;
+
+  pause.addEventListener("click", () => {
+    running = !running;
+    accumulated = 0;
+    previous = null;
+    pause.textContent = running ? "Pause" : "Resume";
+    runState.textContent = running ? "Running" : "Paused";
+    runState.classList.toggle("paused", !running);
+  });
+
+  function animate(now) {
+    if (running && previous !== null) {
+      accumulated += Math.min(now - previous, 80);
+      while (accumulated >= interval) {
+        step();
+        accumulated -= interval;
+      }
+    }
+    previous = now;
+    render();
+    requestAnimationFrame(animate);
+  }
+  requestAnimationFrame(animate);
+})();
+</script>
+</body>
+</html>

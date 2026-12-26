@@ -1,0 +1,226 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Maze Observatory</title>
+<style>
+  * { box-sizing: border-box }
+  body {
+    margin: 0; min-height: 100vh; padding: 30px 16px;
+    background: #081418; color: #e5f3ed;
+    font: 16px/1.4 system-ui, sans-serif;
+  }
+  main { width: min(100%, 720px); min-width: 400px; margin: auto }
+  header, .controls, footer { display: flex; align-items: center; gap: 18px }
+  header, footer { justify-content: space-between }
+  h1 { margin: 0; font-size: clamp(26px, 5vw, 44px); letter-spacing: -.055em }
+  button {
+    background: #c0facb; color: #112b22; border: 0; border-radius: 7px;
+    padding: 10px 16px; font: inherit; font-weight: 650; cursor: pointer;
+  }
+  button:hover { background: #e2ffe8 }
+  button:focus-visible { outline: 3px solid white; outline-offset: 3px }
+  .controls { margin: 18px 0 12px; gap: 30px }
+  .label { display: block; color: #96b6b6; font-size: 12px; letter-spacing: .07em }
+  strong { font: 600 21px/1.5 ui-monospace, monospace }
+  #maze {
+    width: 100%; min-width: 400px; aspect-ratio: 1; background: #102227;
+    border-radius: 8px; overflow: hidden;
+  }
+  canvas { display: block; width: 100%; height: 100% }
+  footer { margin-top: 12px; font-size: 13px; color: #aac5c4 }
+  .key { color: #acfac4 }
+</style>
+</head>
+<body>
+<main>
+  <header><h1>Maze Observatory</h1><button id="reset" type="button">Reset maze</button></header>
+  <div class="controls">
+    <div><span class="label">ARRIVED</span><strong><span id="completed">0</span> / 24</strong></div>
+    <div><span class="label">ELAPSED TICKS</span><strong id="timer">0</strong></div>
+  </div>
+  <div id="maze"><canvas width="800" height="800" aria-label="Maze with 24 exploring bots and a diamond marking the exit"></canvas></div>
+  <footer><span id="status" role="status">Exploring</span><span class="key">◇ Exit</span></footer>
+</main>
+<script>
+(() => {
+  'use strict';
+  const rows = 17, cols = 17, count = 24, period = 105;
+  const keys = ['n', 'e', 's', 'w'];
+  const dr = [-1, 0, 1, 0], dc = [0, 1, 0, -1];
+  const canvas = document.querySelector('canvas'), ctx = canvas.getContext('2d');
+  const timer = document.querySelector('#timer'), completed = document.querySelector('#completed');
+  const status = document.querySelector('#status');
+  const background = document.createElement('canvas');
+  background.width = canvas.width;
+  background.height = canvas.height;
+  const unit = 46, pad = (canvas.width - cols * unit) / 2;
+  const cell = id => ({r: Math.floor(id / cols), c: id % cols});
+  const number = p => p.r * cols + p.c;
+  const neighbor = (id, d) => id + dr[d] * cols + dc[d];
+  const colors = Array.from({length: count}, (_, i) => `hsl(${i * 137.508 % 360} 90% 69%)`);
+  let grid, minds, arrived, lastMove, nextTick;
+
+  function generator(seed) {
+    let state = seed >>> 0;
+    return () => {
+      state = (state + 0x6D2B79F5) >>> 0;
+      let t = Math.imul(state ^ state >>> 15, 1 | state);
+      t ^= t + Math.imul(t ^ t >>> 7, 61 | t);
+      return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
+  }
+  function shuffle(a, random) {
+    for (let i = a.length - 1; i > 0; i--) {
+      const j = Math.floor(random() * (i + 1));
+      [a[i], a[j]] = [a[j], a[i]];
+    }
+    return a;
+  }
+  // Randomized Kruskal joins separate trees until the grid is one tree.
+  function carve(random) {
+    grid = new Uint8Array(rows * cols).fill(15);
+    const parent = Array.from(grid, (_, i) => i);
+    const edges = [];
+    function root(i) {
+      while (parent[i] !== i) i = parent[i] = parent[parent[i]];
+      return i;
+    }
+    for (let i = 0; i < grid.length; i++) {
+      if (i % cols < cols - 1) edges.push([i, 1]);
+      if (i < grid.length - cols) edges.push([i, 2]);
+    }
+    for (const [a, d] of shuffle(edges, random)) {
+      const b = neighbor(a, d), x = root(a), y = root(b);
+      if (x === y) continue;
+      parent[x] = y;
+      grid[a] &= ~(1 << d);
+      grid[b] &= ~(1 << ((d + 2) % 4));
+    }
+  }
+
+  // Each stack frame contains only passages sensed at an entered cell.
+  function sense(mind, p) {
+    const walls = game.walls(p.r, p.c);
+    const choices = shuffle([0, 1, 2, 3], mind.random).filter(d => !walls[keys[d]]);
+    mind.seen.add(number(p));
+    mind.stack.push({id: number(p), choices});
+  }
+  function move(bot, mind) {
+    const frame = mind.stack[mind.stack.length - 1];
+    let destination;
+    while (frame.choices.length) {
+      const id = neighbor(frame.id, frame.choices.pop());
+      if (mind.seen.has(id)) continue;
+      destination = cell(id);
+      sense(mind, destination);
+      break;
+    }
+    if (!destination) {
+      bot.deadEnds.push(cell(mind.stack.pop().id));
+      destination = cell(mind.stack[mind.stack.length - 1].id);
+    }
+    bot.path.push(destination);
+    if (destination.r === game.exit.r && destination.c === game.exit.c) {
+      bot.finishTick = game.elapsed;
+      arrived++;
+    }
+  }
+  function updateLabels() {
+    timer.textContent = game.elapsed;
+    completed.textContent = arrived;
+    status.textContent = arrived === count ? 'Exploration complete' : 'Exploring';
+  }
+  function tick(n = 1) {
+    if (!Number.isFinite(n) || n < 1 || arrived === count) return;
+    for (let k = 0; k < Math.floor(n) && arrived < count; k++) {
+      game.elapsed++;
+      game.bots.forEach((bot, i) => {
+        if (bot.finishTick === null) move(bot, minds[i]);
+      });
+    }
+    lastMove = performance.now();
+    nextTick = lastMove + period;
+    updateLabels();
+  }
+  function reset(seed) {
+    const random = generator(typeof seed === 'number' ? seed : Math.floor(Math.random() * 4294967296));
+    carve(random);
+    game.spawn = {r: rows >> 1, c: cols >> 1};
+    const side = Math.floor(random() * 4), offset = Math.floor(random() * cols);
+    game.exit = side === 0 ? {r: 0, c: offset} : side === 1 ? {r: offset, c: cols - 1}
+      : side === 2 ? {r: rows - 1, c: offset} : {r: offset, c: 0};
+    arrived = game.elapsed = 0;
+    minds = [];
+    game.bots = Array.from({length: count}, () => {
+      const mind = {random: generator(Math.floor(random() * 4294967296)), seen: new Set(), stack: []};
+      sense(mind, game.spawn);
+      minds.push(mind);
+      return {path: [{...game.spawn}], deadEnds: [], finishTick: null};
+    });
+    lastMove = performance.now();
+    nextTick = lastMove + period;
+    paintMaze();
+    updateLabels();
+    render(lastMove);
+  }
+
+  function paintMaze() {
+    const g = background.getContext('2d');
+    g.fillStyle = '#102227';
+    g.fillRect(0, 0, background.width, background.height);
+    g.strokeStyle = '#80a2a3';
+    g.lineWidth = 3;
+    g.lineCap = 'round';
+    g.beginPath();
+    function line(x, y, xx, yy) { g.moveTo(x, y); g.lineTo(xx, yy); }
+    grid.forEach((mask, i) => {
+      const {r, c} = cell(i), x = pad + c * unit, y = pad + r * unit;
+      if (mask & 1) line(x, y, x + unit, y);
+      if (mask & 8) line(x, y, x, y + unit);
+      if (c === cols - 1) line(x + unit, y, x + unit, y + unit);
+      if (r === rows - 1) line(x, y + unit, x + unit, y + unit);
+    });
+    g.stroke();
+    const x = pad + (game.exit.c + .5) * unit, y = pad + (game.exit.r + .5) * unit;
+    g.beginPath();
+    g.moveTo(x, y - 19); g.lineTo(x + 19, y); g.lineTo(x, y + 19); g.lineTo(x - 19, y);
+    g.closePath();
+    g.fillStyle = '#264d41'; g.fill();
+    g.strokeStyle = '#acfac4'; g.stroke();
+  }
+  function render(now) {
+    ctx.drawImage(background, 0, 0);
+    const progress = Math.max(0, Math.min(1, (now - lastMove) / period));
+    game.bots.forEach((bot, i) => {
+      const j = bot.path.length - 1, end = bot.path[j], start = bot.path[Math.max(0, j - 1)];
+      const t = bot.finishTick !== null && bot.finishTick < game.elapsed ? 1 : progress;
+      // Small fixed offsets keep overlapping explorers visible within the corridor.
+      const angle = i * 2.399963, radius = 12 * Math.sqrt(i / count);
+      const x = pad + (.5 + start.c + (end.c - start.c) * t) * unit + Math.cos(angle) * radius;
+      const y = pad + (.5 + start.r + (end.r - start.r) * t) * unit + Math.sin(angle) * radius;
+      ctx.beginPath(); ctx.arc(x, y, 4.1, 0, Math.PI * 2);
+      ctx.fillStyle = colors[i]; ctx.fill();
+      ctx.lineWidth = 1.1; ctx.strokeStyle = '#0a171b'; ctx.stroke();
+    });
+  }
+  const game = window.game = {
+    tick, reset, size: {rows, cols}, elapsed: 0, bots: [],
+    walls(r, c) {
+      const mask = grid[r * cols + c];
+      return {n: !!(mask & 1), e: !!(mask & 2), s: !!(mask & 4), w: !!(mask & 8)};
+    }
+  };
+  document.querySelector('#reset').addEventListener('click', () => reset());
+  function animate(now) {
+    if (arrived < count && now >= nextTick) tick(1);
+    render(now);
+    requestAnimationFrame(animate);
+  }
+  reset();
+  requestAnimationFrame(animate);
+})();
+</script>
+</body>
+</html>

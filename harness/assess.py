@@ -180,7 +180,8 @@ def classify(result: dict, tdef, cfg: dict, suspect: dict | None = None) -> dict
         return pack("pass")
 
     kinds = {a.get("error_kind") for a in attempts if a.get("error_kind")}
-    errs = " ".join(str(a.get("error") or "") for a in attempts).lower()
+    errs = " ".join(str(a.get("error") or "") for a in attempts
+                    if not a.get("reservation_retry_tokens")).lower()
     if any(p in errs for p in (
             "context window", "context length", "context size",
             "maximum context", "available context", "exceeds the context")):
@@ -201,7 +202,7 @@ def classify(result: dict, tdef, cfg: dict, suspect: dict | None = None) -> dict
         return pack("transport-drop")
     if errored and ("429" in errs or ("rate" in errs and "limit" in errs)):
         return pack("rate-limit")
-    if "request_rejected" in kinds or "auth" in kinds:
+    if any(k in kinds for k in ("request_rejected", "tools_rejected", "auth")):
         return pack("request-rejected", str(last.get("error") or "")[:120])
     if errored and "think_timeout" in kinds:
         stream = next((a.get("stream") for a in reversed(attempts)

@@ -1,0 +1,298 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Mini Spreadsheet</title>
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { font-family: Arial, sans-serif; padding: 10px; background: #f0f0f0; }
+#app { min-width: 600px; min-height: 400px; }
+table { border-collapse: collapse; }
+th { background: #ddd; padding: 4px 8px; border: 1px solid #999; min-width: 60px; font-size: 13px; }
+td { padding: 0; border: 1px solid #999; }
+td input { width: 80px; height: 26px; border: none; padding: 2px 4px; font-size: 13px; outline: none; background: #fff; }
+td input:focus { background: #e8f0fe; }
+.row-header { background: #ddd; text-align: center; font-weight: bold; font-size: 13px; width: 30px; min-width: 30px; }
+#controls { margin-top: 10px; }
+#export { padding: 6px 16px; font-size: 14px; cursor: pointer; }
+#csv { width: 600px; height: 120px; margin-top: 8px; font-family: monospace; font-size: 12px; display: block; }
+</style>
+</head>
+<body>
+<div id="app">
+<table id="grid"></table>
+<div id="controls">
+<button id="export">Export CSV</button>
+<textarea id="csv"></textarea>
+</div>
+</div>
+<script>
+(function() {
+const COLS = 'ABCDEFGHIJ'.split('');
+const ROWS = 10;
+const raw = {};
+const computed = {};
+const deps = {};
+
+function cellId(c, r) { return c + r; }
+
+function buildGrid() {
+  const table = document.getElementById('grid');
+  const thead = document.createElement('thead');
+  const hr = document.createElement('tr');
+  hr.appendChild(document.createElement('th'));
+  COLS.forEach(c => { const th = document.createElement('th'); th.textContent = c; hr.appendChild(th); });
+  thead.appendChild(hr);
+  table.appendChild(thead);
+  const tbody = document.createElement('tbody');
+  for (let r = 1; r <= ROWS; r++) {
+    const tr = document.createElement('tr');
+    const rh = document.createElement('td'); rh.className = 'row-header'; rh.textContent = r; tr.appendChild(rh);
+    COLS.forEach(c => {
+      const td = document.createElement('td');
+      const inp = document.createElement('input');
+      const id = cellId(c, r);
+      inp.id = 'cell-' + id;
+      inp.addEventListener('focus', () => { inp.value = raw[id] || ''; });
+      inp.addEventListener('blur', () => { setCell(id, inp.value); });
+      inp.addEventListener('keydown', e => { if (e.key === 'Enter') inp.blur(); });
+      td.appendChild(inp);
+      tr.appendChild(td);
+    });
+    tbody.appendChild(tr);
+  }
+  table.appendChild(tbody);
+}
+
+function isValidRef(ref) {
+  const m = ref.match(/^([A-J])(\d+)$/);
+  return m && +m[2] >= 1 && +m[2] <= 10;
+}
+
+// Tokenizer
+function tokenize(expr) {
+  const tokens = [];
+  let i = 0;
+  while (i < expr.length) {
+    if (expr[i] === ' ') { i++; continue; }
+    if ('+-*/()'.includes(expr[i])) { tokens.push({ type: 'op', value: expr[i] }); i++; continue; }
+    if (/[A-Ja-j]/.test(expr[i]) && i + 1 < expr.length && /\d/.test(expr[i+1])) {
+      let ref = expr[i].toUpperCase();
+      i++;
+      while (i < expr.length && /\d/.test(expr[i])) { ref += expr[i]; i++; }
+      if (!isValidRef(ref)) throw new Error('bad ref');
+      tokens.push({ type: 'ref', value: ref });
+      continue;
+    }
+    if (/[\d.]/.test(expr[i])) {
+      let num = '';
+      while (i < expr.length && /[\d.]/.test(expr[i])) { num += expr[i]; i++; }
+      if (isNaN(+num)) throw new Error('bad num');
+      tokens.push({ type: 'num', value: +num });
+      continue;
+    }
+    throw new Error('unexpected char');
+  }
+  return tokens;
+}
+
+// Recursive descent parser
+function parse(tokens) {
+  let pos = 0;
+  function peek() { return pos < tokens.length ? tokens[pos] : null; }
+  function consume() { return tokens[pos++]; }
+
+  function expr() {
+    let node = term();
+    while (peek() && (peek().value === '+' || peek().value === '-')) {
+      const op = consume().value;
+      node = { type: 'bin', op, left: node, right: term() };
+    }
+    return node;
+  }
+  function term() {
+    let node = factor();
+    while (peek() && (peek().value === '*' || peek().value === '/')) {
+      const op = consume().value;
+      node = { type: 'bin', op, left: node, right: factor() };
+    }
+    return node;
+  }
+  function factor() {
+    const t = peek();
+    if (!t) throw new Error('unexpected end');
+    if (t.value === '(') { consume(); const n = expr(); if (!peek() || peek().value !== ')') throw new Error('missing )'); consume(); return n; }
+    if (t.value === '-') { consume(); return { type: 'neg', child: factor() }; }
+    if (t.value === '+') { consume(); return factor(); }
+    if (t.type === 'num') { consume(); return { type: 'num', value: t.value }; }
+    if (t.type === 'ref') { consume(); return { type: 'ref', value: t.value }; }
+    throw new Error('unexpected token');
+  }
+  const result = expr();
+  if (pos < tokens.length) throw new Error('trailing tokens');
+  return result;
+}
+
+function getRefs(ast) {
+  if (!ast) return [];
+  if (ast.type === 'ref') return [ast.value];
+  if (ast.type === 'bin') return getRefs(ast.left).concat(getRefs(ast.right));
+  if (ast.type === 'neg') return getRefs(ast.child);
+  return [];
+}
+
+function evaluate(ast) {
+  if (ast.type === 'num') return ast.value;
+  if (ast.type === 'ref') {
+    const v = computed[ast.value];
+    if (v === '#CYCLE' || v === '#ERR') throw new Error('dep error');
+    if (v === undefined || v === '') return 0;
+    const n = +v;
+    if (isNaN(n)) throw new Error('non-numeric ref');
+    return n;
+  }
+  if (ast.type === 'neg') return -evaluate(ast.child);
+  if (ast.type === 'bin') {
+    const l = evaluate(ast.left), r = evaluate(ast.right);
+    switch (ast.op) {
+      case '+': return l + r;
+      case '-': return l - r;
+      case '*': return l * r;
+      case '/': return l / r;
+    }
+  }
+  throw new Error('bad node');
+}
+
+function computeCell(id) {
+  const text = raw[id];
+  if (text === undefined || text === '') { computed[id] = ''; return; }
+  if (!text.startsWith('=')) { computed[id] = text; return; }
+  try {
+    const tokens = tokenize(text.slice(1));
+    if (tokens.length === 0) { computed[id] = '#ERR'; return; }
+    const ast = parse(tokens);
+    deps[id] = getRefs(ast);
+    const val = evaluate(ast);
+    computed[id] = String(val);
+  } catch(e) {
+    computed[id] = '#ERR';
+  }
+}
+
+function getDependents(id) {
+  const result = [];
+  for (const key in raw) {
+    if (deps[key] && deps[key].includes(id)) result.push(key);
+  }
+  return result;
+}
+
+function detectCycles() {
+  const visited = {}, inStack = {}, cycleNodes = new Set();
+  function dfs(id, path) {
+    if (inStack[id]) {
+      const ci = path.indexOf(id);
+      for (let i = ci; i < path.length; i++) cycleNodes.add(path[i]);
+      return true;
+    }
+    if (visited[id]) return false;
+    visited[id] = true;
+    inStack[id] = true;
+    path.push(id);
+    const d = deps[id] || [];
+    for (const dep of d) {
+      if (dfs(dep, path)) { /* continue to find all cycle members */ }
+    }
+    path.pop();
+    inStack[id] = false;
+    return false;
+  }
+  for (const id in raw) { if (!visited[id]) dfs(id, []); }
+  return cycleNodes;
+}
+
+function recalcAll() {
+  // First pass: parse all formulas and collect deps
+  for (const id in raw) {
+    const text = raw[id];
+    deps[id] = [];
+    if (text && text.startsWith('=')) {
+      try {
+        const tokens = tokenize(text.slice(1));
+        if (tokens.length === 0) { computed[id] = '#ERR'; continue; }
+        const ast = parse(tokens);
+        deps[id] = getRefs(ast);
+      } catch(e) {
+        computed[id] = '#ERR';
+      }
+    }
+  }
+
+  const cycles = detectCycles();
+
+  // Topological sort
+  const order = [];
+  const visited = {};
+  function visit(id) {
+    if (visited[id]) return;
+    visited[id] = true;
+    (deps[id] || []).forEach(d => visit(d));
+    order.push(id);
+  }
+  for (const id in raw) { if (!cycles.has(id)) visit(id); }
+
+  // Evaluate in order
+  for (const id of order) computeCell(id);
+  for (const id of cycles) computed[id] = '#CYCLE';
+
+  // Update display
+  COLS.forEach(c => {
+    for (let r = 1; r <= ROWS; r++) {
+      const id = cellId(c, r);
+      const inp = document.getElementById('cell-' + id);
+      if (document.activeElement !== inp) {
+        inp.value = computed[id] !== undefined ? computed[id] : '';
+      }
+    }
+  });
+}
+
+function setCell(id, text) {
+  if (text === '') { delete raw[id]; delete deps[id]; }
+  else raw[id] = text;
+  recalcAll();
+}
+
+buildGrid();
+
+document.getElementById('export').addEventListener('click', () => {
+  const lines = [];
+  for (let r = 1; r <= ROWS; r++) {
+    const row = [];
+    COLS.forEach(c => {
+      const v = computed[cellId(c, r)];
+      row.push(v !== undefined ? v : '');
+    });
+    lines.push(row.join(','));
+  }
+  document.getElementById('csv').value = lines.join('\n');
+});
+
+window.sheet = {
+  set(id, text) {
+    raw[id] = text;
+    recalcAll();
+  },
+  get(id) {
+    const v = computed[id];
+    return v !== undefined ? v : '';
+  },
+  raw(id) {
+    return raw[id] !== undefined ? raw[id] : '';
+  }
+};
+})();
+</script>
+</body>
+</html>

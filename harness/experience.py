@@ -11,7 +11,18 @@ from . import config
 from .security import isolated_preview, json_for_script, preview_hashes
 
 
+def model_label(name: str) -> str:
+    return {
+        "muse-glimmer": "Muse Glimmer (Original)",
+        "muse-glimmer-1.5": "Muse Glimmer 1.5 (OpenRouter)",
+        "muse-glimmer-1.5-local": "Muse Glimmer 1.5 (Local)",
+    }.get(name, name)
+
+
 def model_name(name: str) -> str:
+    label = model_label(name)
+    if label != name:
+        return label
     transport = ''
     for prefix, label in (('claude-cli-', 'CLI'), ('codex-cli-', 'CLI'), ('claude-api-', 'API')):
         if name.startswith(prefix):
@@ -39,7 +50,7 @@ def report_version(runs) -> str:
 
 
 def dataset(runs, tdefs):
-    from . import report
+    from . import report, profiles
     td = report.collect_task_data(runs)
     manifests = {r['run_id']: r['manifest'] for r in runs}
     _, hidden = report._model_prefs()
@@ -56,7 +67,7 @@ def dataset(runs, tdefs):
             for h in history:
                 manifest = manifests[h['run_id']]
                 spec = (manifest.get('model_sampling') or {}).get(model) or {}
-                effort = h.get('effort_used')
+                effort = h.get('effort_used') or h.get('effort_request')
                 if not spec.get('max_tokens') or effort == 'inherited':
                     signatures.add(None)
                     continue
@@ -70,11 +81,19 @@ def dataset(runs, tdefs):
             condition = next(iter(signatures)) if len(signatures) == 1 and None not in signatures else None
             if not history or any(h.get('task_hash') != tdefs[tid].content_hash for h in history):
                 condition = None
-            cost = None if report._is_subscription([e]) else e.get('cost_usd')
+            local = (e.get("model_meta") or {}).get("local")
+            cli = report._is_subscription([e])
+            estimate = report._cli_estimate([e]) if cli else None
+            cost = None if cli or local else e.get("cost_usd")
             if any(h.get('cost_usd') is None for h in history):
                 cost = None
-            cells[tid] = {'score': _score(e), 'n': len(history), 'sigma': e.get('score_sigma'),
+            delivered = profiles.completion(history)
+            cells[tid] = {'effort': profiles.effort_summary(history),
+                          'submitted': delivered['done'], 'known': delivered['total'],
+                          'completed_score': delivered['score'], 'score': _score(e), 'n': len(history), 'sigma': e.get('score_sigma'),
                           'wall': e.get('wall_ms'), 'cost': cost, 'condition': condition,
+                          'api_estimate': estimate['usd'] if estimate and not estimate['missing'] else None,
+                          'energy_usd': (report._energy_usd(e.get('_energy_wh')) or None) if local else None,
                           'run': e['run_id'], 'hash': e.get('task_hash'),
                           'receipt': report._receipt_url(e['run_id'], model, tid)}
         entries = [td[t]['agg'][model] for t in cells]
@@ -82,11 +101,17 @@ def dataset(runs, tdefs):
             continue
         meta = entries[-1].get('model_meta') or {}
         local = bool(meta.get('local'))
-        peaks = [e.get('model_meta', {}).get('gpu', {}).get('vram_peak_mb') for e in entries]
+        peaks = [e.get('_peak_mib') or (e.get('model_meta', {}).get('gpu') or {}).get('vram_peak_mb')
+                 for e in entries]
         peak = max((v for v in peaks if v is not None), default=None)
-        data[model] = {'name': model_name(model), 'slug': report._slug_name(model),
+        from .quantization import base_name, describe, recorded
+        base = base_name(model, recorded(entries[-1])) if local else model
+        label = model_name(base) + (" · " + describe(entries) if local else "")
+        data[model] = {'name': label, 'slug': report._slug_name(model),
+                       'weights': describe(entries) if local else '',
                        'kind': 'local' if local else ('cli' if report._is_subscription(entries) else 'api'),
-                       'vram': round(peak / 1024, 1) if peak else None, 'cells': cells}
+                       'required': report.vram.required_gib(report._hardware_fp(runs, report._registry().get(model)), 32768) if local else None,
+                       'vram': round(peak / 1024, 2) if peak else None, 'cells': cells}
     return {'models': data,
             'tasks': {tid: {'name': t.title, 'category': t.category, 'hash': t.content_hash} for tid, t in tdefs.items()},
             'version': report_version(runs),
@@ -95,6 +120,24 @@ def dataset(runs, tdefs):
 
 
 STORIES = [
+    {'id': 'snake-controls', 'task': 'web-008-snake', 'focus': 'mistral-5-flash',
+     'kind': 'Game controls', 'title': 'Snake passed the layout check. What about the controls?',
+     'question': 'Can the checker reset the game and advance the snake one move at a time?',
+     'expected': 'The page must expose window.game so the checker can reset the board, steer the snake and test collisions.',
+     'lesson': 'A missing control at runtime can block several checks at once. The score alone cannot tell us how many separate bugs caused them.',
+     'checks': 'test_api_shape, test_reset_state, test_moves_in_direction'},
+    {'id': 'sort-step', 'task': 'web-011-sort', 'focus': 'gemini-4-neon',
+     'kind': 'Sorting steps', 'title': 'The array ended up sorted. Why did the checker reject it?',
+     'question': 'How much work did a single call to sortStep() perform?',
+     'expected': 'Each call advances the sort by one comparison or step. The checker allows at most three array positions to change.',
+     'lesson': 'An animation needs the intermediate states. A correct final array can still hide skipped steps.',
+     'checks': 'test_sortstep_is_one_step, test_sortstep_sorts_the_array'},
+    {'id': 'ants-repeat', 'task': 'rs-010-ants-rod', 'focus': 'codex-cli-gpt-6-luna-high',
+     'kind': 'Repeated puzzle', 'title': 'One puzzle, different answers',
+     'question': 'How often did the same model find the exact time when the last ant fell off the rod?',
+     'expected': 'Track three ants at different speeds. Each reverses direction when it collides with another ant.',
+     'lesson': 'A single correct answer can hide variation. Compare the answers and check the mean across repeated runs.',
+     'checks': 'Exact numeric answer', 'repeat': True},
     {'id': 'maze-memory', 'task': 'web-002-maze', 'title': 'A moving bot can still be stuck',
      'question': 'Does the maze explorer remember where it has already been?',
      'expected': 'All 24 bots must reach the exit, follow connected passages and stop revisiting exhausted paths. Animation alone is not success.',
@@ -113,6 +156,41 @@ STORIES = [
 ]
 
 
+def story_highlight(story, entries, tdef):
+    """Select a specific saved example only when the current evidence supports it."""
+    model = story.get("focus")
+    if not model:
+        return None
+    rows = sorted((e for e in entries if e["model"] == model and _score(e) is not None
+                   and e.get("task_hash") == tdef.content_hash
+                   and e["score"].get("graded_task_hash", e["task_hash"]) == tdef.content_hash),
+                  key=lambda e: e["run_id"])
+    name = model_name(model)
+    if story.get("repeat"):
+        rows = [e for e in rows if e.get("effort_used") == "high" and e.get("status") == "ok"]
+        wins = [e for e in rows if _score(e) == 1]
+        misses = [e for e in rows if _score(e) == 0]
+        if len(rows) < 3 or not wins or not misses:
+            return None
+        return dict(body=f"{name} got the exact answer in {len(wins)} of {len(rows)} runs at high effort.",
+                    receipt=f"Mean {fmean(map(_score, rows)):.3f} · same task version",
+                    first=wins[-1]["run_id"], second=misses[-1]["run_id"])
+    if not rows:
+        return None
+    last = rows[-1]
+    detail = last["score"].get("detail") or ""
+    if (story["id"] == "snake-controls" and "reading 'reset'" in detail
+            and "1/9 tests passed" in (last["score"].get("summary") or "") and _score(last) == .1111):
+        body = f"{name} passed one of nine Snake checks. The checker could not access the reset control."
+    elif (story["id"] == "sort-step" and "sortStep() moved 4 elements" in detail
+          and "steps': 28" in detail and _score(last) == 0):
+        body = f"{name} finished the sort in 28 steps. One step moved four elements, exceeding the limit of three."
+    else:
+        return None
+    return dict(body=body, receipt=f"{story['task']} · {_score(last):.3f} · {last['run_id']}",
+                first=None, second=last["run_id"])
+
+
 def story_cases(info, tdef, base: Path):
     """Every card is ONE actual attempt, never an aggregate dressed as an app."""
     from . import report
@@ -121,13 +199,18 @@ def story_cases(info, tdef, base: Path):
         graded_hash = (e.get('score') or {}).get('graded_task_hash', e.get('task_hash'))
         if _score(e) is None or graded_hash != tdef.content_hash:
             continue
-        folder = base / e['run_id'] / e['model'] / tdef.id
+        folder = base / e['run_id'] / e.get('receipt_model', e['model']) / tdef.id
         app = folder / 'workspace' / 'app.html'
         detail = (e.get('score') or {}).get('detail') or ''
         failures = list(dict.fromkeys(line.strip() for line in detail.splitlines()
                                      if line.startswith(('E ', 'FAILED '))))[:8]
-        cases.append({'model': e['model'], 'name': model_name(e['model']), 'run': e['run_id'],
+        from .quantization import describe
+        label = model_name(e['model'])
+        if (e.get('model_meta') or {}).get('local'):
+            label += " · " + describe([e])
+        cases.append({'model': e['model'], 'name': label, 'run': e['run_id'],
                       'score': _score(e), 'hash': graded_hash,
+                      'estimate': report._task_cost(e) if report._is_subscription([e]) else '',
                       'summary': (e.get('score') or {}).get('summary') or 'Scored attempt',
                       'failures': failures,
                       'output': report.last_response_text(e['run_id'], e['model'], tdef.id, 8000),
@@ -168,7 +251,7 @@ def fable_story(runs):
             'audit_url': attempts[-1]['receipt'].rstrip('/') + '/cli-delivery.audit.json'}
 
 
-def write_experience(out: Path, runs, tdefs, key, label, write):
+def write_choices(out: Path, runs, tdefs, key, label, write, save, comparison):
     from . import report
     d = dataset(runs, tdefs)
     common = {'nav': report._nav(), 'brand': report._brand(), 'css': report.BASE_CSS,
@@ -178,15 +261,37 @@ def write_experience(out: Path, runs, tdefs, key, label, write):
     write(out / 'choose.html', report._compiled(report._asset('choose.html')).render(**common))
     downloads = out / 'downloads'
     downloads.mkdir(exist_ok=True)
-    (downloads / 'results.json').write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding='utf-8')
+    save(downloads / 'results.json', json.dumps(d, ensure_ascii=False, indent=2), encoding='utf-8')
     table = io.StringIO(newline='')
     writer = csv.writer(table)
-    writer.writerow(['dataset', 'as_of', 'model', 'task', 'score', 'scored_runs', 'wall_ms', 'cost_usd', 'task_hash', 'receipt'])
+    writer.writerow(['dataset', 'as_of', 'model', 'task', 'score', 'scored_runs', 'wall_ms', 'cost_usd', 'task_hash', 'receipt', 'weights', 'reasoning_effort'])
     for m, entry in d['models'].items():
         for tid, c in entry['cells'].items():
-            row = [d['version'], d['asof'], m, tid, c['score'], c['n'], c['wall'], c['cost'], c['hash'], c['receipt']]
+            row = [d['version'], d['asof'], m, tid, c['score'], c['n'], c['wall'], c['cost'], c['hash'], c['receipt'], entry.get('weights', ''), c['effort']]
             writer.writerow(["'" + v if isinstance(v, str) and v.startswith(('=', '+', '-', '@', '\t', '\r')) else v for v in row])
-    (downloads / 'results.csv').write_text(table.getvalue(), encoding='utf-8-sig')
+    save(downloads / 'results.csv', table.getvalue(), encoding='utf-8-sig')
+    import itertools
+    import html
+    complete = [(m, fmean(c['score'] for c in entry['cells'].values()))
+                for m, entry in d['models'].items()
+                if len(entry['cells']) == len(tdefs) and all(c['score'] is not None for c in entry['cells'].values())]
+    leaders = [m for m, score in sorted(complete, key=lambda x: (-x[1], x[0]))[:3]]
+    if len(leaders) > 1:
+        comparison = comparison or report.build_compare_page(runs, tdefs, label, key)
+        for a, b in itertools.combinations(leaders, 2):
+            title = model_name(a) + ' vs ' + model_name(b)
+            page = comparison.replace('<title>Compare · LLM Testing</title>', '<title>' + html.escape(title) + ' · Token Waster</title>')
+            page = page.replace('</head>', '<meta name="comparison-a" content="' + html.escape(a, quote=True) + '"><meta name="comparison-b" content="' + html.escape(b, quote=True) + '"></head>', 1)
+            write(out / f'compare--{report._slug_name(a)}--{report._slug_name(b)}.html', page)
+
+
+def write_stories(out, runs, tdefs, label, write, save):
+    from . import report
+    common = {'nav': report._nav(), 'brand': report._brand(), 'css': report.BASE_CSS,
+              'experience_css': report._asset('experience.css'),
+              'shared_js': report._asset('experience.js'), 'version': report_version(runs),
+              'asof': max((r['manifest'].get('finished') or r['manifest'].get('started')
+                           or '' for r in runs), default='')[:10], 'label': label}
     td = report.collect_task_data(runs)
     stories = []
     story_dir = out / 'stories'
@@ -197,8 +302,6 @@ def write_experience(out: Path, runs, tdefs, key, label, write):
         nested = dict(common, nav=report._nav('../'), brand=report._brand('../'))
         write(story_dir / 'fable-no-answer.html', report._compiled(report._asset('fable-story.html')).render(
             **nested, story=editorial))
-    else:
-        (story_dir / 'fable-no-answer.html').unlink(missing_ok=True)
     for story in STORIES:
         tid = story['task']
         if tid not in tdefs or tid not in td:
@@ -206,6 +309,15 @@ def write_experience(out: Path, runs, tdefs, key, label, write):
         cases = story_cases(td[tid], tdefs[tid], report._RUNS_BASE)
         if not cases:
             continue
+        highlight = story_highlight(story, td[tid]["history"], tdefs[tid])
+        if story.get("focus") and not highlight:
+            continue
+        if highlight:
+            story = dict(story, highlight=highlight)
+            for case in cases:
+                if case["model"] == story["focus"]:
+                    case["preferred"] = ("b" if case["run"] == highlight["second"] else
+                                         "a" if case["run"] == highlight["first"] else "")
         stories.append(story)
         hashes = set()
         artifact_dir = out / 'assets' / 'artifacts'
@@ -218,25 +330,12 @@ def write_experience(out: Path, runs, tdefs, key, label, write):
                     case['app'] = _scrub(case['app'].encode('utf-8'))[0].decode('utf-8')
                 hashes.update(preview_hashes(case['app']))
                 digest = hashlib.sha256(case['app'].encode()).hexdigest()
-                (artifact_dir / (digest + '.txt')).write_text(case['app'], encoding='utf-8')
+                save(artifact_dir / (digest + '.txt'), case['app'], encoding='utf-8')
                 case['app'] = '../assets/artifacts/' + digest + '.txt'
         nested = dict(common, nav=report._nav('../'), brand=report._brand('../'))
         write(story_dir / (story['id'] + '.html'), report._compiled(report._asset('story.html')).render(
             **nested, story=story, cases_json=json_for_script(cases), title=story['title'], preview_hashes=' '.join(sorted(hashes))))
     write(out / 'stories.html', report._compiled(report._asset('stories.html')).render(**common, stories=stories))
-    import itertools
-    import html
-    complete = [(m, fmean(c['score'] for c in entry['cells'].values()))
-                for m, entry in d['models'].items()
-                if len(entry['cells']) == len(tdefs) and all(c['score'] is not None for c in entry['cells'].values())]
-    leaders = [m for m, score in sorted(complete, key=lambda x: (-x[1], x[0]))[:3]]
-    if len(leaders) > 1:
-        comparison = report.build_compare_page(runs, tdefs, label, key)
-        for a, b in itertools.combinations(leaders, 2):
-            title = model_name(a) + ' vs ' + model_name(b)
-            page = comparison.replace('<title>Compare · LLM Testing</title>', '<title>' + html.escape(title) + ' · Token Waster</title>')
-            page = page.replace('</head>', '<meta name="comparison-a" content="' + html.escape(a, quote=True) + '"><meta name="comparison-b" content="' + html.escape(b, quote=True) + '"></head>', 1)
-            write(out / f'compare--{report._slug_name(a)}--{report._slug_name(b)}.html', page)
 
 
 def paired_inputs(runs, tdefs):

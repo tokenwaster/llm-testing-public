@@ -80,7 +80,7 @@ def test_overview_marks_exactly_the_hardened_tasks(tmp_path):
     import re
 
     report.generate_all(out_dir=tmp_path / "reports")
-    idx = (tmp_path / "reports" / "index.html").read_text(encoding="utf-8")
+    idx = (tmp_path / "reports" / "tasks.html").read_text(encoding="utf-8")
     body = idx[idx.find("Task</th>"):idx.find("</table>", idx.find("Task</th>"))]
     marked = [m.group(1) for m in re.finditer(
         r'<tr><td class="nowrap"><a href="tasks/([^"]+)\.html">.*?</tr>',

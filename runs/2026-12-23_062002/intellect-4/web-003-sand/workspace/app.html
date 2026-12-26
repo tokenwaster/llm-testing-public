@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Falling Sand</title>
+<style>
+  * { box-sizing: border-box; margin:0; padding:0; }
+  html,body { height:100%; }
+  body {
+    background:#14161a; color:#e8e8e8; font-family:system-ui,sans-serif;
+    display:flex; flex-direction:column; align-items:center; min-height:100vh;
+  }
+  h1 { margin:14px 0 6px; font-size:22px; letter-spacing:1px; color:#f0c060; }
+  #toolbar { display:flex; gap:8px; flex-wrap:wrap; justify-content:center; margin-bottom:10px; }
+  .matbtn {
+    background:#2a2d35; color:#ddd; border:1px solid #444; border-radius:8px;
+    padding:7px 12px; font-size:13px; cursor:pointer; user-select:none;
+    transition:background .15s, transform .05s;
+  }
+  .matbtn:hover { background:#3a3f4a; }
+  .matbtn.active { background:#f0c060; color:#1a1208; border-color:#f0c060; font-weight:600; }
+  .matbtn:active { transform:scale(.95); }
+  #canvaswrap {
+    background:#000; padding:8px; border-radius:10px; box-shadow:0 8px 30px rgba(0,0,0,.6);
+  }
+  #sand { display:block; cursor:crosshair; touch-action:none; width:640px; height:640px; }
+  #controls { margin:10px 0 14px; }
+  #clear {
+    background:#3a2a2a; color:#f0a080; border:1px solid #754; border-radius:8px;
+    padding:8px 22px; font-size:14px; cursor:pointer;
+  }
+  #clear:hover { background:#4a3028; }
+  #status { font-size:12px; color:#888; margin-bottom:10px; }
+</style>
+</head>
+<body>
+<h1>FALLING SAND</h1>
+<div id="toolbar">
+  <button class="matbtn active" id="mat-sand" data-mat="sand">Sand</button>
+  <button class="matbtn" id="mat-water" data-mat="water">Water</button>
+  <button class="matbtn" id="mat-wall" data-mat="wall">Wall</button>
+  <button class="matbtn" id="mat-acid" data-mat="acid">Acid</button>
+  <button class="matbtn" id="mat-empty" data-mat="empty">Erase</button>
+</div>
+<div id="canvaswrap">
+  <canvas id="sand" width="1280" height="1280"></canvas>
+</div>
+<div id="controls">
+  <button id="clear">Clear Grid</button>
+</div>
+<div id="status">drag on the canvas to paint · simulation animates while you play</div>
+
+<script>
+(function(){
+  'use strict';
+
+  /* ---------- constants ---------- */
+  var EMPTY=0, SAND=1, WATER=2, WALL=3, ACID=4;
+  var NAMES=["empty","sand","water","wall","acid"];
+  var W=128, H=128;
+  var CELL=10; // canvas logical px per cell (canvas attr 1280 = W*10)
+
+  /* ---------- grid ---------- */
+  var grid=new Uint8Array(W*H);
+  var mv=new Uint32Array(W*H);   // "moved this step" stamps
+  var curStep=0;
+  var stepCounter=0;
+  var rngState=0;
+
+  function idx(x,y){ return y*W+x; }
+  function seedRng(){
+    stepCounter=(stepCounter+1)|0;
+    rngState=(stepCounter*2654435761 + 1013904223)>>>0;
+    if(rngState===0) rngState=12345;
+  }
+  function rnd(n){
+    rngState=(rngState*1664525 + 1013904223)>>>0;
+    return (rngState>>>8)%n;
+  }
+  function val(x,y){
+    if(x<0||x>=W||y>=H) return WALL; // solid bottom & sides
+    if(y<0) return EMPTY;
+    return grid[idx(x,y)];
+  }
+  function isEmptyCell(x,y){
+    if(x<0||x>=W||y<0||y>=H) return false;
+    return grid[idx(x,y)]===EMPTY;
+  }
+  function isLiquid(v){ return v===WATER||v===ACID; }
+  function mark(x,y){ mv[idx(x,y)]=curStep; }
+  function moved(x,y){ return mv[idx(x,y)]===curStep; }
+
+  /* ---------- chain displacement: push liquid(s) sideways so sand can sink ----------
+     liquid at (x,y) is pushed along `dir` until an empty cell is found;
+     every liquid in between shifts exactly one cell. Never pushes upward. */
+  function tryChain(x,y,dir){
+    var row=y;
+    var nx=x+dir;
+    while(true){
+      if(nx<0||nx>=W) return false;
+      var v=grid[idx(nx,row)];
+      if(v===EMPTY) break;
+      if(isLiquid(v)){
+        if(moved(nx,row)) return false;
+        nx+=dir;
+        continue;
+      }
+      return false; // sand / wall blocks the chain
+    }
+    // shift liquids one cell towards dir, farthest first
+    for(var k=nx-dir; k!==x-dir; k-=dir){
+      if(k<0||k>=W) return false;
+      var src=grid[idx(k,row)];
+      if(src===EMPTY) continue;
+      grid[idx(k+dir,row)]=src;
+      mark(k+dir,row);
+      grid[idx(k,row)]=EMPTY;
+    }
+    // the liquid at (x,y) itself moves one step
+    var liq=grid[idx(x,row)];
+    grid[idx(x+dir,row)]=liq;
+    mark(x+dir,row);
+    grid[idx(x,row)]=EMPTY;
+    mark(x,row);
+    return true;
+  }
+  function displaceSideways(x,y){
+    if(moved(x,y)) return false;
+    if(!isLiquid(grid[idx(x,y)])) return false;
+    var first = rnd(2)===0 ? -1 : 1;
+    var second = -first;
+    if(tryChain(x,y,first)) return true;
+    if(tryChain(x,y,second)) return true;
+    return false;
+  }
+
+  /* ---------- movement ---------- */
+  function putSand(x,y){
+    var i=idx(x,y);
+    var by=y+1;
+    if(by<H){
+      var bi=idx(x,by);
+      var b=grid[bi];
+      if(b===EMPTY){
+        grid[i]=EMPTY; grid[bi]=SAND; mark(x,y); mark(x,by); return true;
+      }
+      if(isLiquid(b)){
+        if(displaceSideways(x,by)){
+          grid[i]=EMPTY; grid[bi]=SAND; mark(x,y); mark(x,by); return true;
+        }
+      }
+    }
+    // slide diagonally (randomize which side is checked first)
+    var d1, d2;
+    if(rnd(2)===0){ d1=-1; d2=1; } else { d1=1; d2=-1; }
+    var ny=y+1;
+    if(ny<H){
+      var dirs=[d1,d2];
+      for(var q=0;q<2;q++){
+        var dx=dirs[q];
+        var nx=x+dx;
+        if(nx<0||nx>=W) continue;
+        var ni=idx(nx,ny);
+        var t=grid[ni];
+        if(t===EMPTY){
+          grid[idx(x,y)]=EMPTY; grid[ni]=SAND; mark(x,y); mark(nx,ny); return true;
+        }
+        if(isLiquid(t)){
+          if(displaceSideways(nx,ny)){
+            grid[idx(x,y)]=EMPTY; grid[ni]=SAND; mark(x,y); mark(nx,ny); return true;
+          }
+        }
+      }
+    }
+    return false; // rests
+  }
+
+  function liquidFall(x,y,m){
+    var i=idx(x,y);
+    var by=y+1;
+    if(by<H){
+      var bi=idx(x,by);
+      if(grid[bi]===EMPTY){
+        grid[i]=EMPTY; grid[bi]=m; mark(x,y); mark(x,by); return true;
+      }
+    }
+    // slide diagonally like sand (random order)
+    var d1,d2;
+    if(rnd(2)===0){ d1=-1; d2=1; } else { d1=1; d2=-1; }
+    var ny=y+1;
+    if(ny<H){
+      var dirs=[d1,d2];
+      for(var q=0;q<2;q++){
+        var dx=dirs[q];
+        var nx=x+dx;
+        if(nx<0||nx>=W) continue;
+        var ni=idx(nx,ny);
+        if(grid[ni]===EMPTY){
+          grid[i]=EMPTY; grid[ni]=m; mark(x,y); mark(nx,ny); return true;
+        }
+      }
+    }
+    // cannot fall -> spread horizontally into empty cells (random direction)
+    var s1,s2;
+    if(rnd(2)===0){ s1=-1; s2=1; } else { s1=1; s2=-1; }
+    var sdirs=[s1,s2];
+    for(var p=0;p<2;p++){
+      var sx=x+sdirs[p];
+      if(sx<0||sx>=W) continue;
+      var si=idx(sx,y);
+      if(grid[si]===EMPTY){
+        grid[i]=EMPTY; grid[si]=m; mark(x,y); mark(sx,y); return true;
+      }
+    }
+    return false;
+  }
+
+  function stepCell(x,y){
+    var i=idx(x,y);
+    var m=grid[i];
+    if(m===EMPTY||m===WALL) return;
+    if(moved(x,y)) return;
+    if(m===SAND){ putSand(x,y); return; }
+    if(m===WATER){ liquidFall(x,y,WATER); return; }
+    if(m===ACID){
+      // dissolve sand/wall below or beside (target disappears; acid persists)
+      var nb=[[x,y+1],[x-1,y],[x+1,y]];
+      for(var k=0;k<nb.length;k++){
+        var nx=nb[k][0], ny=nb[k][1];
+        if(nx<0||nx>=W||ny<0||ny>=H) continue;
+        var ni=idx(nx,ny);
+        if(grid[ni]===SAND||grid[ni]===WALL){ grid[ni]=EMPTY; }
+      }
+      liquidFall(x,y,ACID);
+    }
+  }
+
+  function simulateStep(){
+    curStep=(curStep+1)|0;
+    seedRng();
+    for(var y=H-1;y>=0;y--){        // bottom row up
+      for(var x=0;x<W;x++){        // left to right
+        stepCell(x,y);
+      }
+    }
+  }
+
+  /* ---------- public API ---------- */
+  function clearGrid(){
+    for(var i=0;i<W*H;i++) grid[i]=EMPTY;
+    mv.fill(0);
+  }
+  var sim={
+    w:W, h:H,
+    tick:function(n){
+      n=Math.floor(n)||0;
+      for(var i=0;i<n;i++) simulateStep();
+      return n;
+    },
+    get:function(x,y){
+      if(x<0||x>=W||y<0||y>=H) return "empty";
+      return NAMES[grid[idx(x,y)]];
+    },
+    set:function(x,y,material){
+      if(x<0||x>=W||y<0||y>=H) return;
+      var v=NAMES.indexOf(material);
+      if(v<0) return;
+      grid[idx(x,y)]=v;
+    },
+    clear:clearGrid
+  };
+  window.sim=sim;
+
+  /* ---------- rendering ---------- */
+  var canvas=document.getElementById('sand');
+  var ctx=canvas.getContext('2d');
+  var COLORS=[null,"#e8b04b","#4aa8ff","#8a8a8a","#9dff4d"];
+  function render(){
+    ctx.fillStyle='#050505';
+    ctx.fillRect(0,0,canvas.width,canvas.height);
+    var data=ctx.createImageData(canvas.width,canvas.height);
+    // simple: draw per cell with rect (fast enough)
+    ctx.fillStyle='#050505'; ctx.fillRect(0,0,canvas.width,canvas.height);
+    for(var y=0;y<H;y++){
+      for(var x=0;x<W;x++){
+        var m=grid[idx(x,y)];
+        if(m===EMPTY) continue;
+        ctx.fillStyle=COLORS[m];
+        ctx.fillRect(x*CELL,y*CELL,CELL-1,CELL-1);
+      }
+    }
+  }
+
+  /* ---------- painting ---------- */
+  var current="sand";
+  var painting=false;
+  function pickMaterial(name){ current=name; }
+  var btns=document.querySelectorAll('.matbtn');
+  for(var i=0;i<btns.length;i++){
+    btns[i].addEventListener('click',function(e){
+      var b=e.currentTarget;
+      var mat=b.getAttribute('data-mat');
+      pickMaterial(mat);
+      for(var j=0;j<btns.length;j++) btns[j].classList.remove('active');
+      b.classList.add('active');
+    });
+  }
+  document.getElementById('clear').addEventListener('click',function(){
+    clearGrid(); render();
+  });
+
+  function cellFromEvent(e){
+    var r=canvas.getBoundingClientRect();
+    var sx=(e.clientX-r.left)/r.width;
+    var sy=(e.clientY-r.top)/r.height;
+    var x=Math.floor(sx*W); var y=Math.floor(sy*H);
+    if(x<0)x=0; if(x>=W)x=W-1; if(y<0)y=0; if(y>=H)y=H-1;
+    return [x,y];
+  }
+  function paintAt(x,y){
+    var v=NAMES.indexOf(current);
+    if(v<0) v=EMPTY;
+    grid[idx(x,y)]=v;
+    render();
+  }
+  var animating=false;
+  function startAnim(){
+    if(animating) return;
+    animating=true;
+    function frame(){
+      simulateStep();
+      render();
+      requestAnimationFrame(frame);
+    }
+    requestAnimationFrame(frame);
+  }
+  canvas.addEventListener('pointerdown',function(e){
+    painting=true;
+    canvas.setPointerCapture(e.pointerId);
+    var c=cellFromEvent(e);
+    paintAt(c[0],c[1]);
+    startAnim();
+    e.preventDefault();
+  });
+  canvas.addEventListener('pointermove',function(e){
+    if(!painting) return;
+    var c=cellFromEvent(e);
+    paintAt(c[0],c[1]);
+  });
+  canvas.addEventListener('pointerup',function(){ painting=false; });
+  canvas.addEventListener('pointercancel',function(){ painting=false; });
+
+  render();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,382 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Billiards</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #0f0f1a;
+    display: flex; flex-direction: column; align-items: center;
+    justify-content: center; min-height: 100vh; font-family: Arial, sans-serif;
+    color: #eee; overflow: hidden;
+  }
+  #game {
+    border: 8px solid #5a3a1a; border-radius: 6px;
+    box-shadow: 0 0 40px rgba(0,0,0,.6), inset 0 0 60px rgba(0,0,0,.3);
+  }
+  #controls { margin-top: 14px; text-align: center; }
+  button {
+    padding: 7px 22px; font-size: 14px; cursor: pointer;
+    background: #4a90d9; border: none; border-radius: 4px; color: #fff;
+  }
+  button:hover { background: #3d7ab5; }
+  #instructions {
+    margin-top: 10px; font-size: 13px; color: #999; max-width: 600px;
+    text-align: center; line-height: 1.5;
+  }
+  #power-bar {
+    width: 220px; height: 10px; background: #222; border-radius: 5px;
+    margin-top: 10px; overflow: hidden;
+  }
+  #power-fill {
+    height: 100%; width: 0%;
+    background: linear-gradient(90deg, #4a90d9, #e87a3a);
+    border-radius: 5px;
+  }
+</style>
+</head>
+<body>
+  <canvas id="game"></canvas>
+  <div id="controls"><button id="reset-btn">Reset / Rack</button></div>
+  <div id="power-bar"><div id="power-fill"></div></div>
+  <div id="instructions">
+    <strong>How to play:</strong> Click and drag on the white cue ball to aim and power up.<br>
+    Drag longer = harder shot. Release to shoot. Use "Reset / Rack" to return balls to starting position.
+  </div>
+  <script>
+  (() => {
+    const canvas = document.getElementById('game');
+    const ctx = canvas.getContext('2d');
+
+    // --- Table constants ---
+    const W = 900, H = 450, R = 12;
+
+    const FRICTION = 0.5;
+    const MAX_POWER = 15;
+
+    const POCKETS = [
+      {x: R, y: R},
+      {x: W - R, y: R},
+      {x: W / 2, y: R},
+      {x: R, y: H - R},
+      {x: W - R, y: H - R},
+      {x: W / 2, y: H - R},
+    ];
+
+    const BALL_COLORS = [
+      '#f1c40f','#3498db','#e74c3c','#9b59b6','#e67e22',
+      '#2ecc71','#c0392b','#2c3e50','#f1c40f','#3498db',
+      '#e74c3c','#9b59b6','#e67e22','#2ecc71','#c0392b',
+    ];
+
+    // --- Game state ---
+    let balls = [];
+    let isDragging = false;
+    let dragStart = { x: 0, y: 0 };
+    let shootVx = 0, shootVy = 0;
+    let paused = false;
+    let lastTime = 0;
+
+    // --- Sim object (window.sim) ---
+    window.sim = {
+      W, H, R,
+      reset,
+      step,
+      state,
+      shoot,
+      pause,
+      resume,
+    };
+
+    // --- Reset / Rack ---
+    function reset() {
+      balls = [];
+      const rackCx = W / 2;
+      const rackCy = H / 2 + R;
+      const rowSpacing = R * Math.SQRT3;
+
+      let num = 1;
+      for (let row = 0; row < 5; row++) {
+        for (let col = 0; col <= row; col++) {
+          const x = rackCx - row * R + col * 2 * R;
+          const y = rackCy + row * rowSpacing;
+          balls.push({ x, y, vx: 0, vy: 0, cue: false, number: num++ });
+        }
+      }
+      const cueX = rackCx;
+      const cueY = rackCy + 5 * rowSpacing + R;
+      balls.push({ x: cueX, y: cueY, vx: 0, vy: 0, cue: true, number: 0 });
+
+      shootVx = 0; shootVy = 0;
+      isDragging = false;
+    }
+
+    // --- Physics step ---
+    function step(dt) {
+      // 1. Move
+      for (const b of balls) {
+        if (b.potted) continue;
+        b.x += b.vx * dt;
+        b.y += b.vy * dt;
+      }
+
+      // 2. Separate overlaps
+      for (let i = 0; i < balls.length; i++) {
+        for (let j = i + 1; j < balls.length; j++) {
+          const a = balls[i], b = balls[j];
+          if (a.potted || b.potted) continue;
+          const dx = b.x - a.x, dy = b.y - a.y;
+          const dist = Math.hypot(dx, dy);
+          if (dist < 2 * R && dist > 0) {
+            const overlap = 2 * R - dist;
+            const nx = dx / dist, ny = dy / dist;
+            a.x -= nx * overlap * 0.5; a.y -= ny * overlap * 0.5;
+            b.x += nx * overlap * 0.5; b.y += ny * overlap * 0.5;
+          }
+        }
+      }
+
+      // 3. Wall collisions
+      for (const b of balls) {
+        if (b.potted) continue;
+        if (b.x - R < 0) { b.x = R; b.vx = -b.vx; }
+        if (b.x + R > W) { b.x = W - R; b.vx = -b.vx; }
+        if (b.y - R < 0) { b.y = R; b.vy = -b.vy; }
+        if (b.y + R > H) { b.y = H - R; b.vy = -b.vy; }
+      }
+
+      // 4. Ball-to-ball elastic collisions (equal mass)
+      for (let i = 0; i < balls.length; i++) {
+        for (let j = i + 1; j < balls.length; j++) {
+          const a = balls[i], b = balls[j];
+          if (a.potted || b.potted) continue;
+          const dx = b.x - a.x, dy = b.y - a.y;
+          const dist = Math.hypot(dx, dy);
+          if (dist < 2 * R && dist > 0) {
+            const nx = dx / dist, ny = dy / dist;
+            const dvx = a.vx - b.vx, dvy = a.vy - b.vy;
+            const dot = dvx * nx + dvy * ny;
+            if (dot > 0) {
+              a.vx -= dot * nx; a.vy -= dot * ny;
+              b.vx += dot * nx; b.vy += dot * ny;
+            }
+          }
+        }
+      }
+
+      // 5. Pocket detection
+      for (const b of balls) {
+        if (b.potted) continue;
+        for (const p of POCKETS) {
+          if (Math.hypot(b.x - p.x, b.y - p.y) < R) {
+            b.potted = true; b.vx = 0; b.vy = 0;
+          }
+        }
+      }
+
+      // 6. Friction
+      for (const b of balls) {
+        if (b.potted) continue;
+        b.vx *= (1 - FRICTION * dt);
+        b.vy *= (1 - FRICTION * dt);
+      }
+
+      // Update aim / power while aiming
+      if (isDragging) {
+        const cb = balls.find(b => b.cue);
+        if (cb) {
+          const dx = dragStart.x - cb.x, dy = dragStart.y - cb.y;
+          const dist = Math.hypot(dx, dy);
+          shootVx = (dx / dist) * Math.min(dist, MAX_POWER);
+          shootVy = (dy / dist) * Math.min(dist, MAX_POWER);
+        }
+      }
+    }
+
+    // --- State query ---
+    function state() {
+      return balls.map(b => ({
+        x: Math.round(b.x * 100) / 100,
+        y: Math.round(b.y * 100) / 100,
+        vx: Math.round(b.vx * 100) / 100,
+        vy: Math.round(b.vy * 100) / 100,
+        potted: b.potted,
+        cue: b.cue,
+      }));
+    }
+
+    // --- Pause / Resume ---
+    window.sim.pause = function () { paused = true; };
+    window.sim.resume = function () { paused = false; };
+
+    // --- Drawing ---
+    function draw() {
+      // Background
+      ctx.fillStyle = '#0f0f1a';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      // Rails
+      ctx.fillStyle = '#5a3a1a';
+      ctx.fillRect(0, 0, W, H);
+
+      // Felt
+      ctx.fillStyle = '#2d8a2d';
+      ctx.fillRect(R, R, W - 2 * R, H - 2 * R);
+
+      // Subtle felt texture
+      ctx.fillStyle = 'rgba(0,0,0,0.04)';
+      for (let i = 0; i < 40; i++) {
+        const x = Math.random() * (W - 2 * R);
+        const y = Math.random() * (H - 2 * R);
+        ctx.fillRect(x, y, 1, 1);
+      }
+
+      // Pockets
+      ctx.fillStyle = '#0a0a0a';
+      for (const p of POCKETS) {
+        ctx.beginPath();
+        ctx.arc(p.x, p.y, R * 0.7, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = '#222';
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
+
+      // Balls
+      for (const b of balls) {
+        if (b.potted) continue;
+        const color = b.cue ? '#ffffff' : BALL_COLORS[b.number - 1];
+
+        // Shadow
+        ctx.beginPath();
+        ctx.arc(b.x + 1, b.y + 1, R, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(0,0,0,0.25)';
+        ctx.fill();
+
+        // Body
+        ctx.beginPath();
+        ctx.arc(b.x, b.y, R, 0, Math.PI * 2);
+        ctx.fillStyle = color;
+        ctx.fill();
+
+        // Specular highlight
+        ctx.beginPath();
+        ctx.arc(b.x - R * 0.3, b.y - R * 0.3, R * 0.35, 0, Math.PI * 2);
+        ctx.fillStyle = 'rgba(255,255,255,0.35)';
+        ctx.fill();
+
+        // Number for object balls
+        if (!b.cue) {
+          ctx.fillStyle = '#fff';
+          ctx.font = 'bold 10px Arial';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(b.number, b.x, b.y);
+        }
+      }
+
+      // Aim line
+      drawAimLine();
+
+      // Power bar
+      if (isDragging) {
+        const cb = balls.find(b => b.cue);
+        if (cb) {
+          const dx = dragStart.x - cb.x, dy = dragStart.y - cb.y;
+          const dist = Math.hypot(dx, dy);
+          const power = Math.min(dist, MAX_POWER);
+          document.getElementById('power-fill').style.width = (power / MAX_POWER * 100) + '%';
+        }
+      }
+    }
+
+    function drawAimLine() {
+      if (!isDragging) return;
+      const cb = balls.find(b => b.cue);
+      if (!cb) return;
+
+      const dx = dragStart.x - cb.x;
+      const dy = dragStart.y - cb.y;
+      const dist = Math.hypot(dx, dy);
+      const power = Math.min(dist, MAX_POWER);
+
+      // Aim direction (dashed)
+      ctx.save();
+      ctx.strokeStyle = 'rgba(255,255,255,0.6)';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([6, 6]);
+      ctx.beginPath();
+      ctx.moveTo(cb.x, cb.y);
+      ctx.lineTo(cb.x + dx * (power / dist), cb.y + dy * (power / dist));
+      ctx.stroke();
+      ctx.restore();
+
+      // Power indicator (solid, thicker)
+      ctx.save();
+      ctx.strokeStyle = '#e87a3a';
+      ctx.lineWidth = 4;
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      ctx.moveTo(cb.x, cb.y);
+      ctx.lineTo(cb.x + dx * (power / dist), cb.y + dy * (power / dist));
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // --- Mouse interaction ---
+    canvas.addEventListener('mousedown', (e) => {
+      if (paused) return;
+      const rect = canvas.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+      const cb = balls.find(b => b.cue && !b.potted);
+      if (!cb) return;
+      if (Math.hypot(mx - cb.x, my - cb.y) > R * 2) return;
+      if (Math.hypot(cb.vx, cb.vy) > 0.15) return;
+
+      isDragging = true;
+      dragStart = { x: mx, y: my };
+      shootVx = 0; shootVy = 0;
+    });
+
+    canvas.addEventListener('mousemove', (e) => {
+      if (!isDragging || paused) return;
+      const rect = canvas.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+      dragStart = { x: mx, y: my };
+    });
+
+    canvas.addEventListener('mouseup', (e) => {
+      if (!isDragging || paused) return;
+      shoot();
+    });
+
+    canvas.addEventListener('mouseleave', () => {
+      if (isDragging) shoot();
+    });
+
+    document.getElementById('reset-btn').addEventListener('click', () => {
+      reset();
+    });
+
+    // --- Game loop ---
+    function gameLoop(time) {
+      if (!lastTime) lastTime = time;
+      const dt = Math.min((time - lastTime) / 1000, 0.05);
+      lastTime = time;
+      if (!paused) sim.step(dt);
+      draw();
+      requestAnimationFrame(gameLoop);
+    }
+
+    // --- Init ---
+    canvas.width = W;
+    canvas.height = H;
+    reset();
+    requestAnimationFrame(gameLoop);
+  })();
+  </script>
+</body>
+</html>

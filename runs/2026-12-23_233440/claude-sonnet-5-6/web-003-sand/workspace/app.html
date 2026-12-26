@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Falling Sand Sandbox</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; background: radial-gradient(circle at 50% 0, #1d2233, #0b0d13 70%);
+    color: #dde2ee; font: 14px system-ui, sans-serif;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 14px;
+  }
+  h1 { margin: 0; font-size: 18px; letter-spacing: 4px; text-transform: uppercase; color: #f1d48a; }
+  .bar { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; align-items: center; }
+  button {
+    background: #1b2030; color: #dde2ee; border: 2px solid #2d3448; border-radius: 8px;
+    padding: 8px 14px; cursor: pointer; font: inherit; display: flex; align-items: center; gap: 7px;
+  }
+  button:hover { background: #252c40; }
+  button.active { border-color: var(--c); box-shadow: 0 0 12px var(--c); }
+  i { width: 11px; height: 11px; border-radius: 3px; background: var(--c); }
+  #sand {
+    width: max(400px, min(92vw, calc(100vh - 170px), 720px));
+    height: max(400px, min(92vw, calc(100vh - 170px), 720px));
+    flex-shrink: 0; image-rendering: pixelated; background: #10121a;
+    border-radius: 6px; outline: 1px solid #333b52; box-shadow: 0 10px 40px #000a;
+    cursor: crosshair; touch-action: none;
+  }
+</style>
+</head>
+<body>
+<h1>Falling Sand</h1>
+<div class="bar">
+  <button id="mat-sand" class="active" style="--c:#e8c468"><i></i>Sand</button>
+  <button id="mat-water" style="--c:#3d8bfd"><i></i>Water</button>
+  <button id="mat-wall" style="--c:#8b8f9c"><i></i>Wall</button>
+  <button id="mat-acid" style="--c:#7dff4a"><i></i>Acid</button>
+  <button id="mat-empty" style="--c:#ff7a90"><i></i>Eraser</button>
+  <label>Brush <input id="brush" type="range" min="0" max="10" value="3"></label>
+  <button id="pause">Pause</button>
+  <button id="clear">Clear</button>
+</div>
+<canvas id="sand" width="160" height="160"></canvas>
+
+<script>
+(() => {
+  const W = 160, H = 160;
+  const EMPTY = 0, SAND = 1, WATER = 2, WALL = 3, ACID = 4;
+  const NAMES = ['empty', 'sand', 'water', 'wall', 'acid'];
+  const grid = new Uint8Array(W * H);
+  const moved = new Uint32Array(W * H);   // particle already moved this step
+  const lifted = new Uint32Array(W * H);  // liquid displaced upward this step
+  let step = 0, seed = 123456789;
+
+  function rand() {
+    seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5;
+    return (seed >>> 0) / 4294967296;
+  }
+  const inside = (x, y) => x >= 0 && x < W && y >= 0 && y < H;
+  const isLiquid = m => m === WATER || m === ACID;
+
+  function move(from, to) {
+    grid[to] = grid[from];
+    grid[from] = EMPTY;
+    moved[to] = step;
+  }
+
+  // Is this grain part of a falling stream (more sand close above)?
+  function inStream(x, y) {
+    for (let k = 1; k <= 4 && y - k >= 0; k++) {
+      const m = grid[(y - k) * W + x];
+      if (m === SAND) return true;
+      if (m === WALL) break;
+    }
+    return false;
+  }
+
+  // Nearest empty cell sideways from column x, at the grain's level or one below.
+  function findEscape(x, y, ny) {
+    const first = rand() < 0.5 ? -1 : 1;
+    const rays = [[ny, first], [ny, -first], [y, first], [y, -first]];
+    const open = [true, true, true, true];
+    for (let d = 1; d < W; d++) {
+      for (let r = 0; r < 4; r++) {
+        if (!open[r]) continue;
+        const row = rays[r][0], cx = x + rays[r][1] * d;
+        if (cx < 0 || cx >= W || grid[row * W + cx] === WALL) { open[r] = false; continue; }
+        if (grid[row * W + cx] === EMPTY) return row * W + cx;
+      }
+    }
+    return -1;
+  }
+
+  // Returns true if the grain moved (or must wait) at this target.
+  function trySand(x, y, nx) {
+    const ny = y + 1;
+    if (nx < 0 || nx >= W || ny >= H) return false;
+    const i = y * W + x, j = ny * W + nx, t = grid[j];
+    if (t === EMPTY) { move(i, j); return true; }
+    if (!isLiquid(t)) return false;
+    if (lifted[j] === step) return true; // never carry a liquid up twice in one step
+    if (inStream(x, y)) {
+      const e = findEscape(x, y, ny);
+      if (e >= 0) {
+        grid[e] = t; moved[e] = step; lifted[e] = step;
+        grid[j] = SAND; moved[j] = step;
+        grid[i] = EMPTY;
+        return true;
+      }
+    }
+    grid[j] = SAND; grid[i] = t;
+    moved[i] = moved[j] = lifted[i] = step;
+    return true;
+  }
+
+  function tryEmpty(i, nx, ny) {
+    if (!inside(nx, ny) || grid[ny * W + nx] !== EMPTY) return false;
+    move(i, ny * W + nx);
+    return true;
+  }
+
+  function dissolve(x, y) {
+    const dir = rand() < 0.5 ? -1 : 1;
+    for (const [dx, dy] of [[0, 1], [dir, 0], [-dir, 0]]) {
+      const nx = x + dx, ny = y + dy;
+      if (!inside(nx, ny)) continue;
+      const j = ny * W + nx;
+      if (grid[j] === SAND || grid[j] === WALL) {
+        grid[j] = EMPTY;
+        if (rand() < 0.5) grid[y * W + x] = EMPTY;
+        else moved[y * W + x] = step;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function stepOnce() {
+    step++;
+    for (let y = H - 1; y >= 0; y--) {
+      const ltr = rand() < 0.5;
+      for (let k = 0; k < W; k++) {
+        const x = ltr ? k : W - 1 - k;
+        const i = y * W + x, m = grid[i];
+        if (m === EMPTY || m === WALL || moved[i] === step) continue;
+        const dir = rand() < 0.5 ? -1 : 1;
+        if (m === SAND) {
+          trySand(x, y, x) || trySand(x, y, x + dir) || trySand(x, y, x - dir);
+        } else {
+          if (m === ACID && dissolve(x, y)) continue;
+          tryEmpty(i, x, y + 1) || tryEmpty(i, x + dir, y + 1) || tryEmpty(i, x - dir, y + 1) ||
+          tryEmpty(i, x + dir, y) || tryEmpty(i, x - dir, y);
+        }
+      }
+    }
+  }
+
+  // Rendering
+  const canvas = document.getElementById('sand');
+  const ctx = canvas.getContext('2d');
+  const image = ctx.createImageData(W, H);
+  const COLORS = [[16,18,26], [228,190,98], [52,126,235], [128,132,146], [118,240,66]];
+  const noise = Array.from({ length: W * H }, () => Math.random() * 2 - 1);
+  let frame = 0;
+
+  function render() {
+    const d = image.data;
+    for (let i = 0; i < W * H; i++) {
+      const m = grid[i], c = COLORS[m];
+      let s = 0;
+      if (m === SAND) s = noise[i] * 22;
+      else if (m === WALL) s = noise[i] * 12;
+      else if (isLiquid(m)) s = Math.sin(frame * 0.08 + noise[i] * 6) * (m === ACID ? 22 : 11);
+      d[i * 4] = c[0] + s; d[i * 4 + 1] = c[1] + s; d[i * 4 + 2] = c[2] + s; d[i * 4 + 3] = 255;
+    }
+    ctx.putImageData(image, 0, 0);
+  }
+
+  function clear() { grid.fill(EMPTY); render(); }
+
+  window.sim = {
+    w: W, h: H,
+    tick(n = 1) { for (let i = 0; i < n; i++) stepOnce(); render(); },
+    get(x, y) { return inside(x, y) ? NAMES[grid[(y | 0) * W + (x | 0)]] : 'wall'; },
+    set(x, y, material) {
+      const m = NAMES.indexOf(material);
+      if (m < 0 || !inside(x, y)) return;
+      grid[(y | 0) * W + (x | 0)] = m;
+      render();
+    },
+    clear
+  };
+
+  // Controls and painting
+  let selected = SAND, painting = false, last = null, paused = false;
+  const brush = document.getElementById('brush');
+
+  NAMES.forEach((name, m) => {
+    const btn = document.getElementById('mat-' + name);
+    btn.onclick = () => {
+      selected = m;
+      document.querySelectorAll('[id^="mat-"]').forEach(b => b.classList.toggle('active', b === btn));
+    };
+  });
+  document.getElementById('clear').onclick = clear;
+  document.getElementById('pause').onclick = e => {
+    paused = !paused;
+    e.target.textContent = paused ? 'Play' : 'Pause';
+  };
+
+  function dab(cx, cy) {
+    const r = +brush.value;
+    for (let dy = -r; dy <= r; dy++)
+      for (let dx = -r; dx <= r; dx++)
+        if (dx * dx + dy * dy <= r * r + r && inside(cx + dx, cy + dy))
+          grid[(cy + dy) * W + cx + dx] = selected;
+  }
+  function stroke(a, b) {
+    const n = Math.max(Math.abs(b.x - a.x), Math.abs(b.y - a.y), 1);
+    for (let k = 0; k <= n; k++)
+      dab(Math.round(a.x + (b.x - a.x) * k / n), Math.round(a.y + (b.y - a.y) * k / n));
+    render();
+  }
+  function cellAt(e) {
+    const r = canvas.getBoundingClientRect();
+    return {
+      x: Math.floor((e.clientX - r.left) / r.width * W),
+      y: Math.floor((e.clientY - r.top) / r.height * H)
+    };
+  }
+  function start(e) {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    painting = true;
+    last = cellAt(e);
+    stroke(last, last);
+  }
+  function drag(e) {
+    if (!painting) return;
+    const p = cellAt(e);
+    stroke(last, p);
+    last = p;
+  }
+  const stop = () => { painting = false; };
+  canvas.addEventListener('mousedown', start);
+  window.addEventListener('mousemove', drag);
+  window.addEventListener('mouseup', stop);
+  window.addEventListener('blur', stop);
+  const touch = fn => e => { e.preventDefault(); fn({ button: 0, clientX: e.touches[0].clientX, clientY: e.touches[0].clientY, preventDefault() {} }); };
+  canvas.addEventListener('touchstart', touch(start), { passive: false });
+  canvas.addEventListener('touchmove', touch(drag), { passive: false });
+  canvas.addEventListener('touchend', stop);
+  canvas.addEventListener('touchcancel', stop);
+
+  function loop() {
+    frame++;
+    if (painting) dab(last.x, last.y);
+    if (!paused) { stepOnce(); stepOnce(); }
+    render();
+    requestAnimationFrame(loop);
+  }
+  render();
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>

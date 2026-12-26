@@ -1,0 +1,494 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Corner Pocket — Billiards</title>
+<style>
+  :root{color-scheme:dark;--paper:#f6ecd9;--muted:#c7c9b9;--gold:#edbc76}
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;display:grid;place-items:center;padding:clamp(16px,4vw,44px);background:radial-gradient(ellipse at 50% 5%,#29342d,#121916 75%);color:var(--paper);font:15px/1.5 system-ui,sans-serif}
+  main{width:min(100%,1008px)}
+  header,.footer,.actions,.power{display:flex;align-items:center;gap:14px}
+  header,.footer{justify-content:space-between;flex-wrap:wrap}
+  .eyebrow{color:var(--gold);font-size:.7rem;letter-spacing:.22em;text-transform:uppercase;font-weight:700}
+  h1{font:normal clamp(2rem,5vw,3.4rem)/1.05 Georgia,serif;margin:.2rem 0 .4rem}
+  p{margin:0;color:var(--muted)}
+  button{border:1px solid #cda56a;border-radius:7px;background:var(--gold);color:#281a10;padding:8px 14px;font:inherit;font-weight:700;cursor:pointer}
+  button.secondary{background:transparent;color:var(--gold)}
+  button:hover{filter:brightness(1.12)}
+  button:focus-visible{outline:2px solid white;outline-offset:3px}
+  .table{position:relative;margin:20px 0 13px;padding:clamp(9px,2.2vw,24px);border-radius:clamp(12px,2.6vw,27px);border:1px solid #8f5c37;background:repeating-linear-gradient(3deg,#f7c28d0c 0 1px,transparent 2px 6px),linear-gradient(#6d3b24,#381e15 49%,#754228);box-shadow:0 16px 32px #0008,inset 0 2px 2px #f6b87955,inset 0 -3px 4px #120803aa}
+  .bed{overflow:hidden;border-radius:5px;background:#145c43;box-shadow:0 0 0 2px #24140e,0 0 0 4px #a46a3d66}
+  canvas{display:block;width:100%;height:auto;touch-action:none;cursor:crosshair}
+  canvas.aiming{cursor:grabbing}
+  .sights{position:absolute;inset:0;pointer-events:none}
+  .sights i{position:absolute;width:4px;height:4px;transform:translate(-50%,-50%) rotate(45deg);background:#e7c99c;box-shadow:0 0 2px #130b05}
+  .footer{font-size:.82rem}
+  .power{gap:8px;color:var(--muted)}
+  .track{width:clamp(64px,15vw,135px);height:6px;background:#ffffff1c;border-radius:10px;overflow:hidden}
+  #power{height:100%;width:100%;transform:scaleX(0);transform-origin:left;background:linear-gradient(90deg,#97d1a3,#f5ba66,#ff8067)}
+  #count{color:var(--gold);font-variant-numeric:tabular-nums}
+  [hidden]{display:none}
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <div class="eyebrow">Free play · 15 balls</div>
+      <h1>The Corner Pocket</h1>
+    </div>
+    <div class="actions">
+      <button id="spot" class="secondary" type="button" hidden>Spot cue ball</button>
+      <button id="rack" type="button">Reset / rack</button>
+    </div>
+  </header>
+  <p id="instructions">Press the white cue ball, drag back to aim and set power, then release to shoot. A longer drag makes a harder shot.</p>
+  <div class="table">
+    <div class="bed"><canvas id="table" width="960" height="480" aria-label="Top-down billiards table" aria-describedby="instructions"></canvas></div>
+    <div class="sights" id="sights" aria-hidden="true"></div>
+  </div>
+  <div class="footer">
+    <p id="status" role="status">Ready to shoot</p>
+    <div class="power" aria-hidden="true">Power <div class="track"><div id="power"></div></div></div>
+    <span id="count">0 / 15 potted</span>
+  </div>
+</main>
+<script>
+(() => {
+  'use strict';
+
+  const W = 960, H = 480, R = 12, D = 2 * R;
+  const DRAG = 0.56, STOP = 4, RAIL = 0.96;
+  const canvas = document.getElementById('table');
+  const ctx = canvas.getContext('2d');
+  const status = document.getElementById('status');
+  const count = document.getElementById('count');
+  const power = document.getElementById('power');
+  const spot = document.getElementById('spot');
+  const pockets = [
+    {x:0,y:0,r:25}, {x:W/2,y:0,r:24}, {x:W,y:0,r:25},
+    {x:0,y:H,r:25}, {x:W/2,y:H,r:24}, {x:W,y:H,r:25}
+  ];
+  const colors = ['#eab92e','#3477d6','#dc4239','#884eb6','#f3892e','#258e64','#9b303c','#202429'];
+  let balls = [], aim = null, running = false, frameId = 0, last = null;
+
+  const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+  const finite = n => Number.isFinite(n) ? n : 0;
+  const cueBall = () => balls.find(b => b.cue && !b.potted);
+  const moving = b => !b.potted && (b.vx !== 0 || b.vy !== 0);
+
+  function cancelAim() {
+    const old = aim;
+    aim = null;
+    canvas.classList.remove('aiming');
+    if (old && canvas.hasPointerCapture(old.id)) canvas.releasePointerCapture(old.id);
+  }
+
+  function reset(layout) {
+    cancelAim();
+    let number = 0;
+    balls = layout.map(b => ({
+      x:finite(b.x), y:finite(b.y), vx:finite(b.vx), vy:finite(b.vy),
+      potted:false, cue:b.cue === true, number:b.cue === true ? 0 : ++number
+    }));
+    draw();
+  }
+
+  function state() {
+    return balls.map(({x,y,vx,vy,potted,cue}) => ({x,y,vx,vy,potted,cue}));
+  }
+
+  function shoot(vx, vy) {
+    const b = cueBall();
+    if (b) { b.vx = finite(vx); b.vy = finite(vy); }
+    draw();
+  }
+
+  function pot(b) {
+    b.potted = true;
+    b.vx = b.vy = 0;
+  }
+
+  function checkPockets(b) {
+    for (const p of pockets) {
+      const dx = b.x - p.x, dy = b.y - p.y;
+      if (dx*dx + dy*dy <= p.r*p.r) { pot(b); return; }
+    }
+  }
+
+  function contain(b) {
+    b.x = clamp(b.x, R, W-R);
+    b.y = clamp(b.y, R, H-R);
+  }
+
+  // Repair any overlaps supplied by reset, without injecting velocity.
+  function separate(active) {
+    for (let pass = 0; pass < 12; pass++) {
+      let changed = false;
+      for (let i = 0; i < active.length; i++) {
+        const a = active[i];
+        for (let j = i+1; j < active.length; j++) {
+          const b = active[j], dx = b.x-a.x, dy = b.y-a.y;
+          const d2 = dx*dx + dy*dy;
+          if (d2 >= (D-1e-7)**2) continue;
+          const d = Math.sqrt(d2), nx = d ? dx/d : 1, ny = d ? dy/d : 0;
+          const push = (D-d)/2 + 1e-7;
+          a.x -= nx*push; a.y -= ny*push;
+          b.x += nx*push; b.y += ny*push;
+          contain(a); contain(b);
+          changed = true;
+        }
+      }
+      if (!changed) break;
+    }
+  }
+
+  // Entry time of a moving point into a circle in relative coordinates.
+  function entry(dx, dy, vx, vy, r, capture) {
+    const c = dx*dx + dy*dy - r*r;
+    if (capture && c <= 0) return 0;
+    const b = dx*vx + dy*vy;
+    if (b >= 0) return Infinity;
+    if (c <= 0) return 0;
+    const a = vx*vx + vy*vy, disc = b*b - a*c;
+    if (disc < 0 || (!capture && disc === 0)) return Infinity;
+    return c / (-b + Math.sqrt(disc));
+  }
+
+  function advance(dt) {
+    for (const b of balls) {
+      if (!b.potted) {
+        checkPockets(b);
+        if (!b.potted) contain(b);
+      }
+    }
+    const active = balls.filter(b => !b.potted);
+    separate(active);
+
+    // Uniform exponential drag lets us sweep at constant velocity in the
+    // integrated travel clock. Impulses are homogeneous in velocity, so
+    // damping can be applied once after all contacts in this interval.
+    const decay = Math.exp(-DRAG*dt);
+    let left = -Math.expm1(-DRAG*dt) / DRAG;
+    for (let iteration = 0; left > 0 && iteration < 768; iteration++) {
+      let time = left, kind = 0, first, second, edge;
+      function candidate(t, type, a, b, wall) {
+        if (t >= 0 && (t < time || (t === time && kind === 0))) {
+          time = t; kind = type; first = a; second = b; edge = wall;
+        }
+      }
+      for (const b of active) {
+        if (b.potted) continue;
+        for (const p of pockets) {
+          candidate(entry(b.x-p.x,b.y-p.y,b.vx,b.vy,p.r,true),1,b);
+        }
+      }
+      for (const b of active) {
+        if (b.potted) continue;
+        if (b.vx < 0) candidate(Math.max(0,(R-b.x)/b.vx),2,b,null,0);
+        if (b.vx > 0) candidate(Math.max(0,(W-R-b.x)/b.vx),2,b,null,1);
+        if (b.vy < 0) candidate(Math.max(0,(R-b.y)/b.vy),2,b,null,2);
+        if (b.vy > 0) candidate(Math.max(0,(H-R-b.y)/b.vy),2,b,null,3);
+      }
+      for (let i = 0; i < active.length; i++) {
+        const a = active[i];
+        if (a.potted) continue;
+        for (let j = i+1; j < active.length; j++) {
+          const b = active[j];
+          if (b.potted) continue;
+          candidate(entry(b.x-a.x,b.y-a.y,b.vx-a.vx,b.vy-a.vy,D,false),3,a,b);
+        }
+      }
+      for (const b of active) {
+        if (!b.potted) { b.x += b.vx*time; b.y += b.vy*time; }
+      }
+      left -= time;
+      if (kind === 0) break;
+      if (kind === 1) {
+        pot(first);
+      } else if (kind === 2) {
+        if (edge < 2) {
+          first.x = edge === 0 ? R : W-R;
+          first.vx *= -RAIL;
+        } else {
+          first.y = edge === 2 ? R : H-R;
+          first.vy *= -RAIL;
+        }
+      } else {
+        const dx = second.x-first.x, dy = second.y-first.y;
+        const d = Math.hypot(dx,dy);
+        const nx = d ? dx/d : 1, ny = d ? dy/d : 0;
+        const normalSpeed = (first.vx-second.vx)*nx + (first.vy-second.vy)*ny;
+        if (normalSpeed > 0) {
+          first.vx -= normalSpeed*nx; first.vy -= normalSpeed*ny;
+          second.vx += normalSpeed*nx; second.vy += normalSpeed*ny;
+        }
+      }
+    }
+    for (const b of active) {
+      if (b.potted) continue;
+      contain(b);
+      checkPockets(b);
+      if (b.potted) continue;
+      b.vx *= decay; b.vy *= decay;
+      if (b.vx*b.vx + b.vy*b.vy < STOP*STOP) b.vx = b.vy = 0;
+    }
+  }
+
+  function step(dt) {
+    if (Number.isFinite(dt) && dt > 0) advance(dt);
+    draw();
+  }
+
+  function tick(now) {
+    if (!running) return;
+    if (last !== null) step(Math.min((now-last)/1000, 0.05));
+    last = now;
+    frameId = requestAnimationFrame(tick);
+  }
+
+  function pause() {
+    running = false;
+    cancelAnimationFrame(frameId);
+    last = null;
+  }
+
+  function resume() {
+    if (running) return;
+    running = true;
+    last = null;
+    frameId = requestAnimationFrame(tick);
+  }
+
+  window.sim = {W,H,R,reset,step,state,shoot,pause,resume};
+
+  // Paint the static cloth, cushion lips, markings and pocket mouths once.
+  const cloth = document.createElement('canvas');
+  cloth.width = W; cloth.height = H;
+  const bg = cloth.getContext('2d');
+  const felt = bg.createRadialGradient(W*.43,H*.37,35,W*.5,H*.5,W*.65);
+  felt.addColorStop(0,'#257c58');
+  felt.addColorStop(1,'#114834');
+  bg.fillStyle = felt;
+  bg.fillRect(0,0,W,H);
+  let seed = 971;
+  for (let i=0; i<33000; i++) {
+    seed = (Math.imul(seed,1664525)+1013904223) >>> 0;
+    const x = seed % W;
+    seed = (Math.imul(seed,1664525)+1013904223) >>> 0;
+    const y = (seed >>> 8) % H;
+    bg.fillStyle = i%2 ? '#f4ffe20c' : '#001b1319';
+    bg.fillRect(x,y,2,1);
+  }
+  bg.strokeStyle = '#092a2099';
+  bg.lineWidth = 10;
+  bg.strokeRect(0,0,W,H);
+  bg.strokeStyle = '#85b68b45';
+  bg.lineWidth = 1;
+  bg.strokeRect(5.5,5.5,W-11,H-11);
+  bg.strokeStyle = '#cef0cd29';
+  bg.beginPath();
+  bg.moveTo(W*.25,9); bg.lineTo(W*.25,H-9);
+  bg.stroke();
+  for (const x of [W*.25,W*.70]) {
+    bg.fillStyle = '#dff1ce81';
+    bg.beginPath(); bg.arc(x,H/2,2.5,0,Math.PI*2); bg.fill();
+  }
+  for (const p of pockets) {
+    bg.beginPath(); bg.arc(p.x,p.y,p.r+4,0,Math.PI*2);
+    bg.fillStyle = '#092d24'; bg.fill();
+    const hole = bg.createRadialGradient(p.x,p.y,0,p.x,p.y,p.r);
+    hole.addColorStop(0,'#030706'); hole.addColorStop(1,'#101b17');
+    bg.beginPath(); bg.arc(p.x,p.y,p.r,0,Math.PI*2);
+    bg.fillStyle = hole; bg.fill();
+    bg.strokeStyle = '#000a'; bg.lineWidth = 1; bg.stroke();
+  }
+
+  function ballColor(n) {
+    return colors[n <= 8 ? n-1 : (n-9)%7];
+  }
+
+  function drawBall(b) {
+    const {x,y,number:n} = b;
+    ctx.beginPath(); ctx.ellipse(x+2,y+4,R+2,R,0,0,Math.PI*2);
+    ctx.fillStyle = '#05271c75'; ctx.fill();
+
+    ctx.save();
+    ctx.beginPath(); ctx.arc(x,y,R,0,Math.PI*2); ctx.clip();
+    ctx.fillStyle = b.cue || n>8 ? '#f6efdc' : ballColor(n);
+    ctx.fillRect(x-R,y-R,D,D);
+    if (n > 8) {
+      ctx.fillStyle = ballColor(n);
+      ctx.fillRect(x-R,y-6.8,D,13.6);
+    }
+    if (n) {
+      ctx.beginPath(); ctx.arc(x+.4,y+.5,5.6,0,Math.PI*2);
+      ctx.fillStyle = '#fff6df'; ctx.fill();
+      ctx.fillStyle = '#20231d';
+      ctx.font = 'bold 8px system-ui,sans-serif';
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(n,x+.4,y+.65);
+    }
+    const shade = ctx.createRadialGradient(x-4,y-5,.5,x,y,R);
+    shade.addColorStop(0,'#ffffff88');
+    shade.addColorStop(.46,'#ffffff08');
+    shade.addColorStop(.72,'#0000000c');
+    shade.addColorStop(1,'#06151277');
+    ctx.fillStyle = shade;
+    ctx.fillRect(x-R,y-R,D,D);
+    ctx.restore();
+  }
+
+  function aimingVector() {
+    if (!aim) return null;
+    const dx = aim.startX-aim.x, dy = aim.startY-aim.y;
+    const length = Math.hypot(dx,dy);
+    return length < 3 ? null : {x:dx/length,y:dy/length,p:Math.min(length/155,1)};
+  }
+
+  function drawAim(b, v) {
+    const {x,y} = b;
+    let reach = Math.min(
+      v.x > 0 ? (W-R-x)/v.x : v.x < 0 ? (R-x)/v.x : Infinity,
+      v.y > 0 ? (H-R-y)/v.y : v.y < 0 ? (R-y)/v.y : Infinity
+    );
+    for (const other of balls) {
+      if (other === b || other.potted) continue;
+      reach = Math.min(reach,entry(x-other.x,y-other.y,v.x,v.y,D,false));
+    }
+    reach = Math.max(0,reach);
+    ctx.save();
+    ctx.setLineDash([7,7]);
+    ctx.strokeStyle = '#fff5cbba'; ctx.lineWidth = 1.4;
+    if (reach > R) {
+      ctx.beginPath();
+      ctx.moveTo(x+v.x*R,y+v.y*R);
+      ctx.lineTo(x+v.x*reach,y+v.y*reach);
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+    ctx.beginPath(); ctx.arc(x+v.x*reach,y+v.y*reach,R,0,Math.PI*2);
+    ctx.strokeStyle = '#fff5cb60'; ctx.stroke();
+    ctx.translate(x,y); ctx.rotate(Math.atan2(v.y,v.x));
+    const tip = -R-5-82*v.p;
+    ctx.beginPath();
+    ctx.moveTo(tip,-2); ctx.lineTo(tip-175,-4);
+    ctx.lineTo(tip-175,4); ctx.lineTo(tip,2); ctx.closePath();
+    ctx.fillStyle = '#d9ab72'; ctx.fill();
+    ctx.fillStyle = '#6f3e26'; ctx.fillRect(tip-175,-3.9,54,7.8);
+    ctx.fillStyle = '#ede4cb'; ctx.fillRect(tip-8,-2,7,4);
+    ctx.fillStyle = '#7ab9c6'; ctx.fillRect(tip-2,-2,2,4);
+    ctx.restore();
+  }
+
+  function draw() {
+    ctx.drawImage(cloth,0,0);
+    const cue = cueBall(), v = aimingVector();
+    if (cue && v) drawAim(cue,v);
+    for (const b of balls) if (!b.potted) drawBall(b);
+
+    const total = balls.filter(b => !b.cue).length;
+    const down = balls.filter(b => !b.cue && b.potted).length;
+    const scratch = !cue && balls.some(b => b.cue);
+    const rolling = balls.some(moving);
+    const text = scratch ? (rolling ? 'Scratch · wait for the balls to stop' : 'Scratch · spot the cue ball to continue')
+      : aim ? 'Release to shoot'
+      : rolling ? 'Balls in motion'
+      : total && down === total ? 'Table cleared · rack to play again'
+      : cue ? 'Ready to shoot' : 'No cue ball';
+    if (status.textContent !== text) status.textContent = text;
+    const tally = `${down} / ${total} potted`;
+    if (count.textContent !== tally) count.textContent = tally;
+    spot.hidden = !scratch || rolling;
+    power.style.transform = `scaleX(${v ? v.p : 0})`;
+  }
+
+  function rack() {
+    const layout = [{x:W*.25,y:H*.5,cue:true}];
+    const spacing = D+.35;
+    for (let row=0; row<5; row++) {
+      for (let col=0; col<=row; col++) {
+        layout.push({x:W*.70+row*spacing*Math.sqrt(3)/2,y:H/2+(col-row/2)*spacing});
+      }
+    }
+    reset(layout);
+    const order = [1,10,2,11,8,3,4,12,5,13,14,6,15,7,9];
+    balls.slice(1).forEach((b,i) => { b.number = order[i]; });
+    draw();
+  }
+
+  function point(e) {
+    const rect = canvas.getBoundingClientRect();
+    return {x:(e.clientX-rect.left)*W/rect.width,y:(e.clientY-rect.top)*H/rect.height};
+  }
+
+  canvas.addEventListener('pointerdown', e => {
+    if (e.button !== 0 || aim || balls.some(moving)) return;
+    const b = cueBall(), p = point(e);
+    if (!b || Math.hypot(p.x-b.x,p.y-b.y) > R+3) return;
+    e.preventDefault();
+    aim = {id:e.pointerId,startX:p.x,startY:p.y,x:p.x,y:p.y};
+    canvas.setPointerCapture(e.pointerId);
+    canvas.classList.add('aiming');
+    draw();
+  });
+
+  canvas.addEventListener('pointermove', e => {
+    if (!aim || aim.id !== e.pointerId) return;
+    Object.assign(aim,point(e));
+    draw();
+  });
+
+  canvas.addEventListener('pointerup', e => {
+    if (!aim || aim.id !== e.pointerId) return;
+    Object.assign(aim,point(e));
+    const v = aimingVector();
+    cancelAim();
+    if (v && cueBall() && !balls.some(moving)) shoot(v.x*v.p*1150,v.y*v.p*1150);
+    else draw();
+  });
+
+  for (const type of ['pointercancel','lostpointercapture']) {
+    canvas.addEventListener(type,e => {
+      if (aim && aim.id === e.pointerId) { cancelAim(); draw(); }
+    });
+  }
+
+  document.getElementById('rack').addEventListener('click',rack);
+  spot.addEventListener('click',() => {
+    const b = balls.find(ball => ball.cue && ball.potted);
+    if (!b || balls.some(moving)) return;
+    const xs = [W/4], ys = [H/2];
+    for (let x=2*D; x<W-2*D; x+=D) xs.push(x);
+    for (let y=2*D; y<H-2*D; y+=D) ys.push(y);
+    for (const x of xs) {
+      for (const y of ys) {
+        if (balls.some(other => !other.potted && Math.hypot(other.x-x,other.y-y)<D+1)) continue;
+        Object.assign(b,{x,y,vx:0,vy:0,potted:false});
+        draw();
+        return;
+      }
+    }
+  });
+
+  const sights = document.getElementById('sights');
+  function diamond(x,y) {
+    const el = document.createElement('i');
+    el.style.left = `${x}%`; el.style.top = `${y}%`;
+    sights.appendChild(el);
+  }
+  for (const x of [14,26,38,62,74,86]) {
+    diamond(x,2.3); diamond(x,97.7);
+  }
+  for (const y of [26,50,74]) {
+    diamond(1.2,y); diamond(98.8,y);
+  }
+
+  rack();
+  resume();
+})();
+</script>
+</body>
+</html>

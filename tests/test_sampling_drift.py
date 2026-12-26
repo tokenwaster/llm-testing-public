@@ -89,3 +89,24 @@ def test_tasks_never_run_are_not_counted(tmp_path, monkeypatch):
 def test_claude_cli_sampling_is_not_settable(tmp_path, monkeypatch):
     assert _model(provider="claude-cli").sampling_settable is False
     assert _model(provider="openai").sampling_settable is True
+
+
+def test_missing_openrouter_capabilities_are_unverified_not_mismatched(tmp_path, monkeypatch):
+    from harness import catalog
+    monkeypatch.setattr(config, "RUNS_DIR", tmp_path)
+    monkeypatch.setattr(catalog, "load", lambda fetch=True: {})
+    task = load_tasks()[0]
+    _cell(tmp_path, "2026-01-01_000000", task.id,
+          {"temperature": 0.2, "top_p": 0.95, "top_k": 20})
+    model = _model(base_url="https://openrouter.ai/api/v1")
+    row = runner.sampling_drift([model])["m1"]
+    assert row["unverified"] == 1
+    assert row["mismatch"] == 0
+    assert row["current"] == 0
+
+    monkeypatch.setattr(catalog, "load", lambda fetch=True: {
+        "x": {"params": ["temperature"]}})
+    restored = runner.sampling_drift([model])["m1"]
+    assert restored["current"] == 1
+    assert restored["unverified"] == 0
+    assert restored["mismatch"] == 0

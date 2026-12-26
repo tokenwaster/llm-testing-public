@@ -136,11 +136,9 @@ def test_the_shared_shell_carries_its_own_narrow_override():
 
 
 def test_the_mobile_block_does_not_restate_the_body_padding():
-    base = ((config.ROOT / "harness" / "report.py").read_text(encoding="utf-8") + "\n" + "\n".join(p.read_text(encoding="utf-8") for p in sorted((config.ROOT / "harness" / "presentation").glob("*"))))
-    j = base.index(".topbar { flex-direction:column")
-    window = base[max(0, j - 400):j]
-    assert "body { padding:20px 15px 56px; }" not in window, (
-        "two declarations of the narrow body padding; HEADER_CSS owns it")
+    from harness import report
+    assert report.BASE_CSS.count("body { padding:20px 15px 56px; }") == 1
+    assert ".topbar {" not in report.BASE_CSS.replace(report.HEADER_CSS, "")
 
 
 def test_the_social_rail_links_only_confirmed_accounts():
@@ -259,9 +257,13 @@ def test_the_value_section_filters_both_charts_from_one_control():
 def test_the_links_page_is_generated_for_the_live_dataset_only():
     assert '_w(out_dir / "links.html", build_links_page(runs, tdefs))' in SRC
     i = SRC.index('_w(out_dir / "links.html"')
-    guard = SRC[max(0, i - 400):i]
-    assert 'if dataset_key == "live":' in guard, (
-        "an archived copy of a links page would go stale")
+    import ast
+    source = (config.ROOT / "harness" / "report.py").read_text(encoding="utf8")
+    tree = ast.parse(source)
+    line = source.count("\n", 0, i) + 1
+    assert any(isinstance(node, ast.If) and ast.unparse(node.test) == "dataset_key == 'live'"
+               and any(child.lineno <= line <= child.end_lineno for child in node.body)
+               for node in ast.walk(tree)), "Archive pages must not include the live links page"
 
 
 def test_the_links_page_lists_every_account_with_its_handle():
@@ -452,7 +454,7 @@ def test_editorial_evidence_surfaces_render_from_live_data():
     runs = rp.load_all_runs()
     tdefs = rp._task_defs()
     td = rp.collect_task_data(runs)
-    idx = rp.build_index(runs)
+    idx = "".join(rp.build_index(runs, sections=["index", "matrix"]).values())
     for hook in ("Live finding", "Current field notes", "Portrait receipt",
                  "What changed", "Evidence receipt", "evdata"):
         assert hook in idx, hook

@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html>
+<head>
+<style>
+  body { margin: 0; display: flex; justify-content: center; align-items: center; height: 100vh; background: #222; }
+  #container { text-align: center; }
+  canvas { border: 2px solid #000; background: #009; }
+  #instructions { color: #fff; margin-top: 10px; font-family: sans-serif; }
+  button { margin-top: 10px; padding: 10px 20px; }
+</style>
+</head>
+<body>
+<div id="container">
+  <canvas id="gameCanvas" width="800" height="600"></canvas>
+  <div id="instructions">Click and drag on the cue ball to aim. Release to shoot. Longer drag = harder shot. Press R to reset.</div>
+  <button id="resetBtn">Reset</button>
+</div>
+<script>
+let W = 800;
+let H = 600;
+let R = 15;
+let canvas = document.getElementById('gameCanvas');
+let ctx = canvas.getContext('2d');
+let balls = [];
+let running = true;
+let lastTime = 0;
+let animationId = null;
+let dragging = false;
+let dragStart = null;
+let mousePos = null;
+
+const BALL_COLORS = ['#fff', '#ff0000', '#00ff00', '#0000ff', '#ffff00', '#ff00ff', '#00ffff'];
+
+function getPockets() {
+  const pockets = [];
+  pockets.push({x: R, y: R});
+  pockets.push({x: W - R, y: R});
+  pockets.push({x: R, y: H - R});
+  pockets.push({x: W - R, y: H - R});
+  if (W >= H) {
+    pockets.push({x: W / 2, y: R});
+    pockets.push({x: W / 2, y: H - R});
+  } else {
+    pockets.push({x: R, y: H / 2});
+    pockets.push({x: W - R, y: H / 2});
+  }
+  return pockets;
+}
+
+function createInitialBalls() {
+  const balls = [];
+  balls.push({x: W/2, y: H/2, vx: 0, vy: 0, cue: true});
+  const positions = [
+    {x: W/2 - 2*R, y: H/2},
+    {x: W/2 + 2*R, y: H/2},
+    {x: W/2, y: H/2 - 2*R},
+    {x: W/2, y: H/2 + 2*R}
+  ];
+  for (let i=0; i<positions.length; i++) {
+    balls.push({x: positions[i].x, y: positions[i].y, vx: 0, vy: 0});
+  }
+  return balls;
+}
+
+function reset(ballsIn) {
+  balls = ballsIn.map(b => ({
+    x: b.x,
+    y: b.y,
+    vx: b.vx || 0,
+    vy: b.vy || 0,
+    potted: false,
+    cue: !!b.cue
+  }));
+  draw();
+}
+
+function step(dt) {
+  // integrate
+  for (let b of balls) {
+    if (b.potted) continue;
+    b.x += b.vx * dt;
+    b.y += b.vy * dt;
+    // friction
+    const speed = Math.hypot(b.vx, b.vy);
+    if (speed > 0) {
+      const damping = Math.exp(-0.5 * dt);
+      b.vx *= damping;
+      b.vy *= damping;
+      if (Math.hypot(b.vx, b.vy) < 1e-6) {
+        b.vx = 0;
+        b.vy = 0;
+      }
+    }
+  }
+  // walls
+  for (let b of balls) {
+    if (b.potted) continue;
+    if (b.x < R) { b.x = R; if (b.vx < 0) b.vx = -b.vx; }
+    else if (b.x > W - R) { b.x = W - R; if (b.vx > 0) b.vx = -b.vx; }
+    if (b.y < R) { b.y = R; if (b.vy < 0) b.vy = -b.vy; }
+    else if (b.y > H - R) { b.y = H - R; if (b.vy > 0) b.vy = -b.vy; }
+  }
+  // ball-ball collisions
+  for (let i = 0; i < balls.length; i++) {
+    for (let j = i+1; j < balls.length; j++) {
+      const a = balls[i], b = balls[j];
+      if (a.potted || b.potted) continue;
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist < 2*R && dist > 0) {
+        const nx = dx / dist;
+        const ny = dy / dist;
+        const d = (a.vx - b.vx) * nx + (a.vy - b.vy) * ny;
+        a.vx -= d * nx;
+        a.vy -= d * ny;
+        b.vx += d * nx;
+        b.vy += d * ny;
+        const overlap = 2*R - dist;
+        const move = overlap / 2;
+        a.x -= nx * move;
+        a.y -= ny * move;
+        b.x += nx * move;
+        b.y += ny * move;
+      }
+    }
+  }
+  // pockets
+  const pockets = getPockets();
+  for (let b of balls) {
+    if (b.potted) continue;
+    for (let p of pockets) {
+      if (Math.hypot(b.x - p.x, b.y - p.y) < 1e-6) {
+        b.potted = true;
+        b.vx = 0;
+        b.vy = 0;
+        break;
+      }
+    }
+  }
+  draw();
+}
+
+function state() {
+  return balls.map(b => ({
+    x: b.x,
+    y: b.y,
+    vx: b.vx,
+    vy: b.vy,
+    potted: b.potted,
+    cue: b.cue
+  }));
+}
+
+function shoot(vx, vy) {
+  for (let b of balls) {
+    if (b.cue) {
+      b.vx = vx;
+      b.vy = vy;
+      break;
+    }
+  }
+}
+
+function loop(timestamp) {
+  if (!running) return;
+  let dt = (timestamp - lastTime) / 1000;
+  if (dt > 0.1) dt = 0.1;
+  if (dt > 0) {
+    step(dt);
+  }
+  lastTime = timestamp;
+  animationId = requestAnimationFrame(loop);
+}
+
+function pause() {
+  running = false;
+  if (animationId) cancelAnimationFrame(animationId);
+}
+
+function resume() {
+  if (!running) {
+    running = true;
+    lastTime = performance.now();
+    animationId = requestAnimationFrame(loop);
+  }
+}
+
+function draw() {
+  // felt
+  ctx.fillStyle = '#009';
+  ctx.fillRect(0, 0, W, H);
+  // rails
+  ctx.strokeStyle = '#000';
+  ctx.lineWidth = 5;
+  ctx.strokeRect(R, R, W - 2*R, H - 2*R);
+  // pockets
+  const pockets = getPockets();
+  for (let p of pockets) {
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, 5, 0, Math.PI*2);
+    ctx.fillStyle = '#000';
+    ctx.fill();
+  }
+  // balls
+  for (let i=0; i<balls.length; i++) {
+    const b = balls[i];
+    if (b.potted) continue;
+    ctx.beginPath();
+    ctx.arc(b.x, b.y, R, 0, Math.PI*2);
+    ctx.fillStyle = BALL_COLORS[i % BALL_COLORS.length];
+    ctx.fill();
+    ctx.strokeStyle = '#000';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+  // aim line
+  if (dragging && mousePos) {
+    const cueBall = balls.find(b => b.cue && !b.potted);
+    if (cueBall) {
+      ctx.beginPath();
+      ctx.setLineDash([5,5]);
+      ctx.moveTo(cueBall.x, cueBall.y);
+      ctx.lineTo(mousePos.x, mousePos.y);
+      ctx.strokeStyle = '#ff0';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.beginPath();
+      ctx.arc(mousePos.x, mousePos.y, 5, 0, Math.PI*2);
+      ctx.fillStyle = '#ff0';
+      ctx.fill();
+    }
+  }
+}
+
+canvas.addEventListener('mousedown', function(e) {
+  const rect = canvas.getBoundingClientRect();
+  const mx = e.clientX - rect.left;
+  const my = e.clientY - rect.top;
+  const cueBall = balls.find(b => b.cue && !b.potted);
+  if (cueBall) {
+    const dx = mx - cueBall.x;
+    const dy = my - cueBall.y;
+    if (Math.hypot(dx, dy) <= R) {
+      dragging = true;
+      dragStart = {x: mx, y: my};
+      mousePos = {x: mx, y: my};
+      return;
+    }
+  }
+});
+
+canvas.addEventListener('mousemove', function(e) {
+  const rect = canvas.getBoundingClientRect();
+  const mx = e.clientX - rect.left;
+  const my = e.clientY - rect.top;
+  mousePos = {x: mx, y: my};
+});
+
+canvas.addEventListener('mouseup', function(e) {
+  if (dragging) {
+    if (dragStart && mousePos) {
+      const dx = mousePos.x - dragStart.x;
+      const dy = mousePos.y - dragStart.y;
+      if (dx !== 0 || dy !== 0) {
+        const k = 500;
+        const vx = dx * k;
+        const vy = dy * k;
+        shoot(vx, vy);
+      }
+    }
+    dragging = false;
+  }
+});
+
+document.getElementById('resetBtn').addEventListener('click', function() {
+  reset(createInitialBalls());
+});
+
+document.addEventListener('keydown', function(e) {
+  if (e.key === 'r' || e.key === 'R') {
+    reset(createInitialBalls());
+  }
+});
+
+const sim = {
+  W: W,
+  H: H,
+  R: R,
+  reset: reset,
+  step: step,
+  state: state,
+  shoot: shoot,
+  pause: pause,
+  resume: resume
+};
+window.sim = sim;
+
+// initial reset
+reset(createInitialBalls());
+
+// start animation loop
+resume();
+</script>
+</body>
+</html>

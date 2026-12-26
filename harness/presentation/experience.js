@@ -22,5 +22,12 @@ const Experience = (() => {
     samples.sort((x,y)=>x-y);const lo=samples[49],hi=samples[1949],delta=differences.reduce((x,y)=>x+y,0)/n;
     return `Paired task bootstrap: A − B ${delta.toFixed(3)}, 95% interval ${lo.toFixed(3)} to ${hi.toFixed(3)} across ${n} matching tasks. ${excluded} excluded; ${once} pairs contain a single measurement. ${lo>0?'A leads on the matched subset.':hi<0?'B leads on the matched subset.':'The interval includes zero; that is not proof of equivalence.'} Conditional on this task set and recorded conditions; not a repeatability interval or adjusted for multiple comparisons.`;
   }
-  return {el,link,copy,download,csv,citation,paired};
+  function completion(cells) {
+    const total=cells.reduce((s,c)=>s+(c.known||0),0);
+    const done=cells.reduce((s,c)=>s+(c.submitted||0),0);
+    const scored=cells.filter(c=>c.completed_score!=null);
+    return {completion:total?done/total:null,submitted:done,known:total,
+      completedScore:scored.length?scored.reduce((s,c)=>s+c.completed_score,0)/scored.length:null};
+  }
+  return {el,link,copy,download,csv,citation,paired,completion};
 })();

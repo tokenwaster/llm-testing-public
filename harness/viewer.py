@@ -1,5 +1,6 @@
 
 import json
+import re
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import config, report
@@ -21,6 +22,10 @@ the raw run data — is available and reproducible: clone the harness, add your
 own models, and run the same tasks.</p>
 <p><a style="color:#3987e5" href="/">&larr; back to results</a></p></body>"""
                  ).encode("utf-8")
+
+
+def archived_quant_asset(path):
+    return re.fullmatch(r"/datasets/v[0-9]+[.][0-9]+/assets/quant/[a-f0-9]{64}[.]json", path)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -49,7 +54,10 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, b"not found")
             return
         import mimetypes
-        self._send(200, target.read_bytes(), mimetypes.guess_type(target.name)[0] or "application/octet-stream")
+        data = target.read_bytes()
+        if rel.endswith(".html"):
+            data = report.served_navigation(data, rel, operator=False)
+        self._send(200, data, mimetypes.guess_type(target.name)[0] or "application/octet-stream")
 
     CTYPES = {".html": "text/plain; charset=utf-8",
               ".svg": "text/plain; charset=utf-8",
@@ -112,6 +120,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send_file("discriminate.html")
         elif path in ("/family", "/family/", "/families", "/family.html"):
             self._send_file("family.html")
+        elif path.lstrip("/") in report.REPORT_FILES:
+            self._send_file(path.lstrip("/"))
         elif path in ("/compare", "/compare/", "/compare.html"):
             self._send_file("compare.html")
         elif path.startswith('/compare--') and path.endswith('.html'):
@@ -120,10 +130,14 @@ class Handler(BaseHTTPRequestHandler):
             self._send_file("choose.html")
         elif path in ("/stories", "/stories/", "/stories.html"):
             self._send_file("stories.html")
+        elif archived_quant_asset(path):
+            self._send_file(path.lstrip("/"))
         elif path.startswith(("/assets/", "/downloads/", "/stories/", "/comparisons/")):
             self._send_file(path.lstrip("/"))
         elif path in ("/special", "/special/", "/special.html"):
             self._send_file("special.html")
+        elif path == "/links.html":
+            self._send_file("links.html")
         elif path == "/feed.xml":
             p = config.REPORTS_DIR / "feed.xml"
             if p.is_file():
@@ -141,7 +155,7 @@ class Handler(BaseHTTPRequestHandler):
                 if m:
                     try:
                         from .archive import render_dataset
-                        render_dataset(m.group(1), progress=lambda *_: None)
+                        render_dataset(m.group(1), progress=lambda *_: None, public_nav=True)
                     except FileNotFoundError:
                         pass
             self._send_file(rel)

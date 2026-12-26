@@ -1,0 +1,388 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Maze Scouts</title>
+<style>
+  :root {
+    color-scheme: dark;
+    font-family: system-ui, sans-serif;
+    background: #10151e;
+    color: #eef4ff;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; }
+  main {
+    width: clamp(420px, 92vw, 630px);
+    margin: 28px auto;
+  }
+  h1 { margin: 0 0 6px; font-size: 2rem; }
+  p { margin: 0; color: #b9c7da; line-height: 1.5; }
+  .toolbar {
+    display: flex;
+    align-items: center;
+    gap: 24px;
+    margin: 18px 0 12px;
+  }
+  .metric { color: #b9c7da; font-size: .85rem; }
+  .metric strong {
+    display: block;
+    color: #fff;
+    font-size: 1.25rem;
+    font-variant-numeric: tabular-nums;
+  }
+  button {
+    margin-left: auto;
+    padding: 9px 16px;
+    border: 1px solid #647b99;
+    border-radius: 8px;
+    background: #22334a;
+    color: #fff;
+    font: inherit;
+    cursor: pointer;
+  }
+  button:hover { background: #304969; }
+  button:focus-visible { outline: 3px solid #8adcf0; outline-offset: 3px; }
+  #maze {
+    overflow: hidden;
+    border-radius: 10px;
+    box-shadow: 0 0 0 1px #4b5f78;
+  }
+  canvas { display: block; width: 100%; height: auto; }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 18px;
+    margin-top: 12px;
+    font-size: .85rem;
+    color: #b9c7da;
+  }
+  .swatch {
+    display: inline-block;
+    width: .75em;
+    height: .75em;
+    margin-right: .35em;
+    border-radius: 50%;
+    background: #8adcf0;
+  }
+  .swatch.exit { background: #98e58c; }
+  #status { margin-top: 8px; font-size: .85rem; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Maze Scouts</h1>
+  <p>24 scouts, one exit. Each scout learns the maze as it goes.</p>
+  <div class="toolbar">
+    <div class="metric"><strong><span id="completed">0</span> / 24</strong>Finished</div>
+    <div class="metric"><strong id="timer">0</strong>Ticks elapsed</div>
+    <button id="reset" type="button">New maze</button>
+  </div>
+  <div id="maze">
+    <canvas id="board" width="630" height="630" role="img"
+      aria-label="Maze with colored scouts exploring from the blue spawn tile toward the green exit tile"></canvas>
+  </div>
+  <div class="legend">
+    <span><i class="swatch"></i>Spawn</span>
+    <span><i class="swatch exit"></i>Exit</span>
+  </div>
+  <p id="status" role="status">Scouts are searching.</p>
+</main>
+<script>
+(() => {
+  "use strict";
+
+  const ROWS = 21, COLS = 21, COUNT = 24, STEP_MS = 58;
+  const DIRS = [
+    { dr: -1, dc: 0, bit: 1, opposite: 4 },
+    { dr: 0, dc: 1, bit: 2, opposite: 8 },
+    { dr: 1, dc: 0, bit: 4, opposite: 1 },
+    { dr: 0, dc: -1, bit: 8, opposite: 2 }
+  ];
+  const canvas = document.getElementById("board");
+  const ctx = canvas.getContext("2d");
+  const backdrop = document.createElement("canvas");
+  backdrop.width = canvas.width;
+  backdrop.height = canvas.height;
+  const bg = backdrop.getContext("2d");
+  const inset = 8;
+  const tile = (canvas.width - 2 * inset) / COLS;
+  const timer = document.getElementById("timer");
+  const completed = document.getElementById("completed");
+  const status = document.getElementById("status");
+  const colors = Array.from({ length: COUNT }, (_, i) =>
+    `hsl(${(i * 137.508 + 12) % 360}, 88%, ${i % 2 ? 75 : 60}%)`);
+  const index = (r, c) => r * COLS + c;
+  const key = ({ r, c }) => `${r},${c}`;
+
+  let layout, spawn, exit, explorers, bots;
+  let elapsed = 0, finished = 0;
+  let pending = null, started = 0, frameId = 0;
+
+  function randomFor(seed) {
+    let state = 2166136261;
+    for (const ch of String(seed)) {
+      state = Math.imul(state ^ ch.charCodeAt(0), 16777619);
+    }
+    return () => {
+      state = (state + 0x6D2B79F5) | 0;
+      let t = Math.imul(state ^ (state >>> 15), state | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function buildMaze(random) {
+    const walls = new Uint8Array(ROWS * COLS).fill(15);
+    const visited = new Uint8Array(walls.length);
+    const active = [spawn];
+    visited[index(spawn.r, spawn.c)] = 1;
+    while (active.length) {
+      const i = random() < .65 ? active.length - 1 : Math.floor(random() * active.length);
+      const { r, c } = active[i];
+      const choices = [];
+      for (const d of DIRS) {
+        const nr = r + d.dr, nc = c + d.dc;
+        if (nr >= 0 && nr < ROWS && nc >= 0 && nc < COLS && !visited[index(nr, nc)]) {
+          choices.push({ r: nr, c: nc, d });
+        }
+      }
+      if (!choices.length) {
+        active.splice(i, 1);
+      } else {
+        const next = choices[Math.floor(random() * choices.length)];
+        const j = index(next.r, next.c);
+        walls[index(r, c)] &= ~next.d.bit;
+        walls[j] &= ~next.d.opposite;
+        visited[j] = 1;
+        active.push({ r: next.r, c: next.c });
+      }
+    }
+    return walls;
+  }
+
+  function directionOrders(random) {
+    const orders = [];
+    function permute(prefix, rest) {
+      if (!rest.length) orders.push(prefix);
+      rest.forEach((d, i) => permute([...prefix, d], rest.filter((_, j) => i !== j)));
+    }
+    permute([], DIRS);
+    for (let i = orders.length - 1; i > 0; i--) {
+      const j = Math.floor(random() * (i + 1));
+      [orders[i], orders[j]] = [orders[j], orders[i]];
+    }
+    return orders;
+  }
+
+  // An explorer gets only its spawn, its direction order, and a current-cell
+  // wall reading. The simulator alone knows where the exit is.
+  function makeExplorer(start, order) {
+    const bot = { path: [start], deadEnds: [], finishTick: null };
+    const stack = [start];
+    const memory = new Map([[key(start), { walls: null, dead: false }]]);
+    return {
+      bot,
+      plan(localWalls) {
+        const from = stack[stack.length - 1];
+        const walls = memory.get(key(from)).walls ?? localWalls;
+        for (const d of order) {
+          if (walls & d.bit) continue;
+          const to = { r: from.r + d.dr, c: from.c + d.dc };
+          if (!memory.has(key(to))) return { from, to, walls, back: false };
+        }
+        // Exhausting the root is impossible before finding the exit in a
+        // connected maze: every reachable cell would already have been visited.
+        if (stack.length === 1) throw new Error("Search exhausted before reaching exit");
+        return { from, to: stack[stack.length - 2], walls, back: true };
+      },
+      commit(move) {
+        const record = memory.get(key(move.from));
+        record.walls = move.walls;
+        if (move.back) {
+          record.dead = true;
+          bot.deadEnds.push(stack.pop());
+        } else {
+          stack.push(move.to);
+          memory.set(key(move.to), { walls: null, dead: false });
+        }
+        bot.path.push(move.to);
+      }
+    };
+  }
+
+  function planTick() {
+    return explorers.map(explorer => {
+      const bot = explorer.bot;
+      if (bot.finishTick !== null) return null;
+      const here = bot.path[bot.path.length - 1];
+      return explorer.plan(layout[index(here.r, here.c)]);
+    });
+  }
+
+  function commitTick(moves) {
+    elapsed++;
+    moves.forEach((move, i) => {
+      if (!move) return;
+      explorers[i].commit(move);
+      if (move.to.r === exit.r && move.to.c === exit.c) {
+        bots[i].finishTick = elapsed;
+        finished++;
+      }
+    });
+  }
+
+  function updateReadout() {
+    timer.textContent = elapsed;
+    completed.textContent = finished;
+    const message = finished === COUNT ? "All scouts have found the exit." : "Scouts are searching.";
+    if (status.textContent !== message) status.textContent = message;
+  }
+
+  function drawBackdrop() {
+    bg.fillStyle = "#192535";
+    bg.fillRect(0, 0, backdrop.width, backdrop.height);
+    function marker(cell, fill, stroke) {
+      const x = inset + cell.c * tile, y = inset + cell.r * tile;
+      bg.fillStyle = fill;
+      bg.fillRect(x + 2, y + 2, tile - 4, tile - 4);
+      bg.strokeStyle = stroke;
+      bg.lineWidth = 1.5;
+      bg.beginPath();
+      bg.arc(x + tile / 2, y + tile / 2, tile * .37, 0, Math.PI * 2);
+      bg.stroke();
+    }
+    marker(spawn, "#204757", "#8adcf0");
+    marker(exit, "#284936", "#98e58c");
+
+    bg.beginPath();
+    const line = (x1, y1, x2, y2) => { bg.moveTo(x1, y1); bg.lineTo(x2, y2); };
+    for (let r = 0; r < ROWS; r++) {
+      for (let c = 0; c < COLS; c++) {
+        const w = layout[index(r, c)];
+        const x = inset + c * tile, y = inset + r * tile;
+        if (w & 1) line(x, y, x + tile, y);
+        if (w & 8) line(x, y, x, y + tile);
+        if (r === ROWS - 1 && (w & 4)) line(x, y + tile, x + tile, y + tile);
+        if (c === COLS - 1 && (w & 2)) line(x + tile, y, x + tile, y + tile);
+      }
+    }
+    bg.lineWidth = 2.2;
+    bg.lineCap = "round";
+    bg.strokeStyle = "#b5c8dd";
+    bg.stroke();
+  }
+
+  function paint(moves = null, fraction = 0) {
+    ctx.drawImage(backdrop, 0, 0);
+    const groups = new Map();
+    bots.forEach((bot, i) => {
+      const from = bot.path[bot.path.length - 1];
+      const to = moves?.[i]?.to ?? from;
+      const r = from.r + (to.r - from.r) * fraction;
+      const c = from.c + (to.c - from.c) * fraction;
+      const id = key({ r, c });
+      if (!groups.has(id)) groups.set(id, { r, c, scouts: [] });
+      groups.get(id).scouts.push(i);
+    });
+    for (const { r, c, scouts } of groups.values()) {
+      const x = inset + (c + .5) * tile, y = inset + (r + .5) * tile;
+      const radius = scouts.length === 1 ? 5 : 7.5;
+      ctx.beginPath();
+      ctx.arc(x, y, radius + 1.5, 0, Math.PI * 2);
+      ctx.fillStyle = "#0f1722";
+      ctx.fill();
+      // When scouts share a position, keep the marker centered and show
+      // everyone's color as a slice rather than offsetting them into walls.
+      scouts.forEach((scout, i) => {
+        const full = Math.PI * 2;
+        ctx.beginPath();
+        if (scouts.length > 1) ctx.moveTo(x, y);
+        ctx.arc(x, y, radius, full * i / scouts.length, full * (i + 1) / scouts.length);
+        ctx.closePath();
+        ctx.fillStyle = colors[scout];
+        ctx.fill();
+      });
+    }
+  }
+
+  function wake() {
+    if (!frameId && finished < COUNT) frameId = requestAnimationFrame(animate);
+  }
+
+  function animate(now) {
+    frameId = 0;
+    if (finished === COUNT) return;
+    if (pending && now - started >= STEP_MS) {
+      commitTick(pending);
+      pending = null;
+      updateReadout();
+    }
+    if (finished === COUNT) {
+      paint();
+      return;
+    }
+    if (!pending) {
+      pending = planTick();
+      started = now;
+    }
+    paint(pending, (now - started) / STEP_MS);
+    wake();
+  }
+
+  function tick(n = 1) {
+    if (!Number.isFinite(n) || n < 1 || finished === COUNT) return;
+    // Scripted ticks commit synchronously; an animation preview changes no
+    // exploration state and can safely be discarded.
+    pending = null;
+    for (let i = 0, total = Math.floor(n); i < total && finished < COUNT; i++) {
+      commitTick(planTick());
+    }
+    updateReadout();
+    paint();
+    wake();
+  }
+
+  function reset(seed) {
+    const random = randomFor(seed === undefined ? Math.random() : seed);
+    spawn = { r: Math.floor(ROWS / 2), c: Math.floor(COLS / 2) };
+    layout = buildMaze(random);
+    const rim = [];
+    for (let r = 0; r < ROWS; r++) {
+      for (let c = 0; c < COLS; c++) {
+        if (r === 0 || c === 0 || r === ROWS - 1 || c === COLS - 1) rim.push({ r, c });
+      }
+    }
+    exit = rim[Math.floor(random() * rim.length)];
+    explorers = directionOrders(random).map(order => makeExplorer({ ...spawn }, order));
+    bots = explorers.map(explorer => explorer.bot);
+    elapsed = 0;
+    finished = 0;
+    pending = null;
+    drawBackdrop();
+    updateReadout();
+    paint();
+    wake();
+  }
+
+  window.game = {
+    tick,
+    reset,
+    get elapsed() { return elapsed; },
+    get size() { return { rows: ROWS, cols: COLS }; },
+    get spawn() { return { ...spawn }; },
+    get exit() { return { ...exit }; },
+    get bots() { return bots; },
+    walls(r, c) {
+      const mask = layout[index(r, c)];
+      return { n: !!(mask & 1), e: !!(mask & 2), s: !!(mask & 4), w: !!(mask & 8) };
+    }
+  };
+
+  document.getElementById("reset").addEventListener("click", () => reset());
+  reset();
+})();
+</script>
+</body>
+</html>

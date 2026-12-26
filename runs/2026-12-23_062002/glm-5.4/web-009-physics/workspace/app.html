@@ -1,0 +1,429 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bounce Lab — physics playground</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #070b14;
+    background-image: radial-gradient(1100px 700px at 50% -10%, #182038 0%, #070b14 62%);
+    color: #e7eefb;
+    font-family: ui-sans-serif, system-ui, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }
+  .app {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 18px;
+    padding: 30px 16px;
+  }
+  header { text-align: center; }
+  h1 {
+    margin: 0;
+    font-size: 19px;
+    font-weight: 700;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: #cfe0ff;
+  }
+  .sub {
+    margin: 6px 0 0;
+    font-size: 12.5px;
+    color: #7f8db1;
+    letter-spacing: 0.02em;
+  }
+  #sim {
+    display: block;
+    width: 520px;
+    height: 520px;
+    border-radius: 16px;
+    background: #0a1020;
+    border: 1px solid #22304f;
+    box-shadow: 0 24px 70px rgba(0,0,0,.55), inset 0 0 0 1px rgba(255,255,255,.02);
+    cursor: crosshair;
+    touch-action: manipulation;
+  }
+  .controls { display: flex; gap: 10px; align-items: center; }
+  button {
+    font: inherit;
+    font-size: 14px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    color: #dce6fb;
+    background: linear-gradient(180deg, #232f4c, #182138);
+    border: 1px solid #33415f;
+    padding: 10px 20px;
+    border-radius: 10px;
+    cursor: pointer;
+    box-shadow: 0 4px 14px rgba(0,0,0,.35);
+    transition: transform .12s ease, border-color .12s ease, filter .12s ease;
+  }
+  button:hover { border-color: #5a6ea3; filter: brightness(1.12); transform: translateY(-1px); }
+  button:active { transform: translateY(1px); }
+  #drop {
+    background: linear-gradient(180deg, #134e4a, #0b3634);
+    border-color: #1f7a72;
+  }
+  #drop:hover { border-color: #38b2a6; }
+  .count {
+    font-size: 13px;
+    color: #8fa1c9;
+    min-width: 72px;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <h1>Bounce Lab</h1>
+    <p class="sub">Click the canvas to toss in a ball &middot; Space toggles play</p>
+  </header>
+  <canvas id="sim" width="520" height="520" aria-label="Bouncing ball simulation canvas"></canvas>
+  <div class="controls">
+    <button id="drop" type="button">Drop ball</button>
+    <button id="play" type="button" aria-pressed="true">Pause</button>
+    <button id="clear" type="button">Clear</button>
+    <span id="count" class="count">0 balls</span>
+  </div>
+</div>
+<script>
+(function () {
+  "use strict";
+
+  var canvas = document.getElementById("sim");
+  var ctx = canvas.getContext("2d");
+  var W = canvas.width;   // simulation coordinates == canvas pixels == CSS pixels
+  var H = canvas.height;
+  var TAU = Math.PI * 2;
+
+  // ----- physics constants -----
+  var GRAV = 0.3;            // px / step^2
+  var REST = 0.78;           // wall restitution (< 1 => energy loss)
+  var BALL_REST = 0.9;       // ball-ball restitution
+  var MAX_BALLS = 500;
+
+  var PALETTE = [
+    { lite: "#bdf3ff", base: "#38cfe8", dark: "#0b6d8a", rgb: "120,225,248" },
+    { lite: "#ffe3b0", base: "#f6a93b", dark: "#a05a12", rgb: "246,180,90"  },
+    { lite: "#ffd1e8", base: "#ef6fa7", dark: "#8f2960", rgb: "240,130,180" },
+    { lite: "#d6f6c9", base: "#65d16b", dark: "#1d7a35", rgb: "120,215,130" },
+    { lite: "#dcd2ff", base: "#9a7cf0", dark: "#4c2f9c", rgb: "165,135,245" },
+    { lite: "#ffd4cf", base: "#f27059", dark: "#98291c", rgb: "245,125,105" },
+    { lite: "#cfe0ff", base: "#5f96f2", dark: "#1e4c9e", rgb: "110,160,250" }
+  ];
+
+  var ballsArr = [];
+  var ripples = [];
+  var colorIdx = 0;
+  var running = true;
+
+  var countEl = document.getElementById("count");
+  var playBtn = document.getElementById("play");
+  var dropBtn = document.getElementById("drop");
+  var clearBtn = document.getElementById("clear");
+
+  function clamp(v, lo, hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+  // ----- pre-rendered background -----
+  var bgCanvas = document.createElement("canvas");
+  bgCanvas.width = W; bgCanvas.height = H;
+  (function paintBg() {
+    var c = bgCanvas.getContext("2d");
+    var base = c.createLinearGradient(0, 0, 0, H);
+    base.addColorStop(0, "#101a30");
+    base.addColorStop(1, "#0a1020");
+    c.fillStyle = base;
+    c.fillRect(0, 0, W, H);
+    c.fillStyle = "rgba(130,160,220,0.10)";
+    for (var gx = 24; gx < W; gx += 36) {
+      for (var gy = 24; gy < H; gy += 36) {
+        c.beginPath();
+        c.arc(gx, gy, 1.2, 0, TAU);
+        c.fill();
+      }
+    }
+    var vg = c.createRadialGradient(W / 2, H / 2, H * 0.35, W / 2, H / 2, H * 0.78);
+    vg.addColorStop(0, "rgba(0,0,0,0)");
+    vg.addColorStop(1, "rgba(0,0,0,0.35)");
+    c.fillStyle = vg;
+    c.fillRect(0, 0, W, H);
+  })();
+
+  // ----- tiny synth blips (only after a user gesture) -----
+  var actx = null, lastBlip = 0;
+  function initAudio() {
+    if (actx) return;
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    try {
+      actx = new AC();
+      if (actx.state === "suspended" && actx.resume) actx.resume().catch(function () {});
+    } catch (e) { actx = null; }
+  }
+  function blip(freq, vol) {
+    if (!actx || actx.state !== "running") return;
+    var t = performance.now();
+    if (t - lastBlip < 45) return;
+    lastBlip = t;
+    try {
+      var t0 = actx.currentTime;
+      var o = actx.createOscillator();
+      var g = actx.createGain();
+      o.type = "sine";
+      o.frequency.setValueAtTime(freq, t0);
+      o.frequency.exponentialRampToValueAtTime(Math.max(40, freq * 0.55), t0 + 0.11);
+      g.gain.setValueAtTime(vol, t0);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + 0.12);
+      o.connect(g);
+      g.connect(actx.destination);
+      o.start(t0);
+      o.stop(t0 + 0.14);
+    } catch (e) {}
+  }
+
+  // ----- balls -----
+  function addBall(x, y, vx, vy, r) {
+    if (vx === undefined) vx = 0;
+    if (vy === undefined) vy = 0;
+    if (r === undefined) r = 12;
+    r = clamp(r, 2, Math.min(W, H) / 2 - 1);
+    if (!Number.isFinite(x)) x = W / 2;
+    if (!Number.isFinite(y)) y = H / 2;
+    if (!Number.isFinite(vx)) vx = 0;
+    if (!Number.isFinite(vy)) vy = 0;
+    var col = PALETTE[colorIdx++ % PALETTE.length];
+    var b = {
+      x: clamp(x, r, W - r),
+      y: clamp(y, r, H - r),
+      vx: vx, vy: vy, r: r,
+      lite: col.lite, base: col.base, dark: col.dark, rgb: col.rgb
+    };
+    ballsArr.push(b);
+    if (ballsArr.length > MAX_BALLS) ballsArr.shift();
+    return b;
+  }
+
+  function spawnFx(x, y, ball) {
+    ripples.push({ x: x, y: y, r0: ball.r * 0.7, grow: 34, life: 420, t0: performance.now(), rgb: ball.rgb });
+  }
+
+  function wallFx(b, x, y, speed) {
+    if (speed > 2.2) {
+      ripples.push({ x: x, y: y, r0: b.r * 0.5, grow: 20 + speed * 2.4, life: 420, t0: performance.now(), rgb: b.rgb });
+    }
+    if (speed > 2.5) blip(150 + 700 / b.r, Math.min(0.09, 0.011 * speed));
+  }
+
+  // ----- one physics sub-step (no drawing) -----
+  function stepPhysics(dt) {
+    var g = GRAV * dt;
+    var i, j, b;
+
+    // integrate: gravity then move
+    for (i = 0; i < ballsArr.length; i++) {
+      b = ballsArr[i];
+      b.vy += g;              // accelerate downward
+      b.x += b.vx * dt;
+      b.y += b.vy * dt;
+    }
+
+    // ball-ball collisions (soft, impulse based)
+    for (i = 0; i < ballsArr.length; i++) {
+      for (j = i + 1; j < ballsArr.length; j++) {
+        var a = ballsArr[i], c = ballsArr[j];
+        var dx = c.x - a.x, dy = c.y - a.y;
+        var rs = a.r + c.r;
+        var d2 = dx * dx + dy * dy;
+        if (d2 < rs * rs) {
+          var d = Math.sqrt(d2), nx, ny;
+          if (d < 1e-6) { nx = 1; ny = 0; d = 0; } else { nx = dx / d; ny = dy / d; }
+          var overlap = rs - d;
+          var ma = a.r * a.r, mc = c.r * c.r, tm = ma + mc;
+          a.x -= nx * overlap * (mc / tm); a.y -= ny * overlap * (mc / tm);
+          c.x += nx * overlap * (ma / tm); c.y += ny * overlap * (ma / tm);
+          var rvn = (c.vx - a.vx) * nx + (c.vy - a.vy) * ny;
+          if (rvn < 0) {
+            var imp = -(1 + BALL_REST) * rvn / (1 / ma + 1 / mc);
+            a.vx -= imp * nx / ma; a.vy -= imp * ny / ma;
+            c.vx += imp * nx / mc; c.vy += imp * ny / mc;
+          }
+        }
+      }
+    }
+
+    // walls: clamp inside + reverse perpendicular velocity with restitution
+    for (i = 0; i < ballsArr.length; i++) {
+      b = ballsArr[i];
+      if (b.x - b.r < 0) {
+        b.x = b.r;
+        if (b.vx < 0) { wallFx(b, 0, b.y, -b.vx); b.vx = -b.vx * REST; }
+      } else if (b.x + b.r > W) {
+        b.x = W - b.r;
+        if (b.vx > 0) { wallFx(b, W, b.y, b.vx); b.vx = -b.vx * REST; }
+      }
+      if (b.y - b.r < 0) {
+        b.y = b.r;
+        if (b.vy < 0) { wallFx(b, b.x, 0, -b.vy); b.vy = -b.vy * REST; }
+      } else if (b.y + b.r > H) {
+        b.y = H - b.r;
+        if (b.vy > 0) {
+          wallFx(b, b.x, H, b.vy);
+          b.vy = -b.vy * REST;
+          if (b.vy > -0.25) b.vy = 0;   // settle micro-bounces
+          b.vx *= 0.992;                // rolling friction on contact
+        }
+      }
+    }
+  }
+
+  // ----- drawing -----
+  function draw() {
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.drawImage(bgCanvas, 0, 0);
+
+    for (var i = 0; i < ballsArr.length; i++) {
+      var b = ballsArr[i];
+      var grd = ctx.createRadialGradient(
+        b.x - b.r * 0.33, b.y - b.r * 0.42, Math.max(1, b.r * 0.12),
+        b.x, b.y, b.r
+      );
+      grd.addColorStop(0, b.lite);
+      grd.addColorStop(0.55, b.base);
+      grd.addColorStop(1, b.dark);
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, b.r, 0, TAU);
+      ctx.fillStyle = grd;
+      ctx.shadowColor = "rgba(" + b.rgb + ",0.8)";
+      ctx.shadowBlur = 16;
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      // specular highlight
+      ctx.beginPath();
+      ctx.arc(b.x - b.r * 0.34, b.y - b.r * 0.38, Math.max(1, b.r * 0.16), 0, TAU);
+      ctx.fillStyle = "rgba(255,255,255,0.55)";
+      ctx.fill();
+    }
+
+    // ripples
+    var now = performance.now();
+    for (var k = ripples.length - 1; k >= 0; k--) {
+      var rp = ripples[k];
+      var t = (now - rp.t0) / rp.life;
+      if (t >= 1) { ripples.splice(k, 1); continue; }
+      ctx.beginPath();
+      ctx.arc(rp.x, rp.y, rp.r0 + t * rp.grow, 0, TAU);
+      ctx.strokeStyle = "rgba(" + rp.rgb + "," + (0.55 * (1 - t)).toFixed(3) + ")";
+      ctx.lineWidth = 2.2 * (1 - t) + 0.4;
+      ctx.stroke();
+    }
+
+    countEl.textContent = ballsArr.length + (ballsArr.length === 1 ? " ball" : " balls");
+  }
+
+  // ----- public API (used for grading) -----
+  window.sim = {
+    w: W,
+    h: H,
+    balls: function () { return ballsArr.slice(); },
+    addBall: function (x, y, vx, vy, r) { return addBall(x, y, vx, vy, r); },
+    clear: function () { ballsArr.length = 0; ripples.length = 0; draw(); },
+    step: function (dt) {
+      if (dt === undefined || dt === null) dt = 1;
+      dt = Number.isFinite(dt) ? dt : 1;
+      var n = Math.max(1, Math.ceil(Math.abs(dt)));
+      var sub = dt / n;
+      for (var i = 0; i < n; i++) stepPhysics(sub);
+      draw();
+    }
+  };
+
+  // ----- UI wiring -----
+  function togglePlay() {
+    running = !running;
+    playBtn.textContent = running ? "Pause" : "Play";
+    playBtn.setAttribute("aria-pressed", running ? "true" : "false");
+  }
+  playBtn.addEventListener("click", function () { initAudio(); togglePlay(); });
+
+  dropBtn.addEventListener("click", function () {
+    initAudio();
+    var b = addBall(
+      W * 0.5 + (Math.random() * 160 - 80),
+      40 + Math.random() * 60,
+      (Math.random() * 2 - 1) * 2.5,
+      0,
+      7 + Math.random() * 10
+    );
+    spawnFx(b.x, b.y, b);
+    blip(660, 0.05);
+  });
+
+  clearBtn.addEventListener("click", function () {
+    initAudio();
+    ballsArr.length = 0;
+    ripples.length = 0;
+    draw();
+    blip(220, 0.04);
+  });
+
+  canvas.addEventListener("click", function (e) {
+    initAudio();
+    var rect = canvas.getBoundingClientRect();
+    var x = Number.isFinite(e.clientX) ? (e.clientX - rect.left) * (W / rect.width) : W / 2;
+    var y = Number.isFinite(e.clientY) ? (e.clientY - rect.top) * (H / rect.height) : H / 2;
+    var b = addBall(x, y, (Math.random() * 2 - 1) * 3, -Math.random() * 2, 7 + Math.random() * 10);
+    spawnFx(x, y, b);
+    blip(520 + Math.random() * 220, 0.05);
+  });
+
+  window.addEventListener("keydown", function (e) {
+    if (e.code === "Space" && e.target !== playBtn && e.target !== dropBtn && e.target !== clearBtn) {
+      e.preventDefault();
+      togglePlay();
+    }
+  });
+
+  // ----- animation loop (fixed timestep, frame-rate independent-ish) -----
+  var STEP_MS = 1000 / 60;
+  var last = performance.now();
+  var acc = 0;
+  function loop(t) {
+    requestAnimationFrame(loop);
+    var elapsed = Math.min(t - last, 100);
+    last = t;
+    if (running) {
+      acc += elapsed;
+      var n = 0;
+      while (acc >= STEP_MS && n < 8) {
+        stepPhysics(1);
+        acc -= STEP_MS;
+        n++;
+      }
+      if (n === 8) acc = 0; // don't spiral after tab switches
+    } else {
+      acc = 0;
+    }
+    draw();
+  }
+
+  // a couple of starter balls so it feels alive immediately
+  addBall(W * 0.3, 90, 1.6, 0, 12);
+  addBall(W * 0.7, 160, -1.4, 0, 9);
+  draw();
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>

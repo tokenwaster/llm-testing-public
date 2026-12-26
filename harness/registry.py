@@ -25,6 +25,7 @@ class Model:
     context_length: int = 0
     pricing: dict = field(default_factory=lambda: {"input_per_mtok": 0.0, "output_per_mtok": 0.0})
     pricing_set: bool = False
+    pricing_endpoint: str = ""
     sampling: dict = field(default_factory=dict)
     sampling_profiles: dict = field(default_factory=dict)
     sampling_source: str = ""
@@ -41,6 +42,15 @@ class Model:
     family: str = ""
     compare_key: str = ""
     source_file: str = ""
+    gguf_file: str = ""
+    gguf_bytes: int = 0
+    youtube_id: str = ""
+    quantization: str = ""
+    variant_group: str = ""
+
+    @property
+    def weight_id(self):
+        return self.gguf_file or self.model
 
     @property
     def family_name(self) -> str:
@@ -161,21 +171,29 @@ class Model:
                 out[k] = v
         return out
 
+    def rates_for_input(self, tokens_in: int) -> dict:
+        threshold = self.pricing.get("long_min_tokens")
+        if threshold and tokens_in >= threshold:
+            return {**self.pricing, **{k.removeprefix("long_"): v for k, v in self.pricing.items()
+                                       if k.startswith("long_") and k.endswith("_per_mtok")}}
+        return self.pricing
+
     def cost_usd(self, tokens_in: int | None, tokens_out: int | None,
                  cache_read: int | None = None,
                  cache_write: int | None = None) -> float | None:
         if tokens_in is None or tokens_out is None:
             return None
-        in_rate = float(self.pricing.get("input_per_mtok", 0.0))
-        out_rate = float(self.pricing.get("output_per_mtok", 0.0))
+        if not self.pricing_set and self.source_file and not self.local:
+            return None
+        rates = self.rates_for_input(tokens_in)
+        in_rate = float(rates.get("input_per_mtok", 0.0))
+        out_rate = float(rates.get("output_per_mtok", 0.0))
         cr, cw = cache_read or 0, cache_write or 0
         anthropic = self.provider in ("claude-cli", "anthropic")
-        cr_mult = float(self.pricing.get("cache_read_mult",
-                                         0.10 if anthropic else 1.0))
-        cw_mult = float(self.pricing.get("cache_write_mult",
-                                         1.25 if anthropic else 1.0))
-        cr_rate = self.pricing.get("cache_read_per_mtok")
-        cw_rate = self.pricing.get("cache_write_per_mtok")
+        cr_mult = float(rates.get("cache_read_mult", 0.10 if anthropic else 1.0))
+        cw_mult = float(rates.get("cache_write_mult", 1.25 if anthropic else 1.0))
+        cr_rate = rates.get("cache_read_per_mtok")
+        cw_rate = rates.get("cache_write_per_mtok")
         base = max(0, tokens_in - cr - cw)
         read_cost = (cr / 1e6 * float(cr_rate)) if cr_rate is not None \
             else (cr * cr_mult / 1e6 * in_rate)
@@ -193,7 +211,7 @@ _FAMILY_PATTERNS = [
     ("Nemotron", r"nemotron"), ("MiniMax", r"minimax"),
     ("Cohere", r"cohere|command-|north-mini"), ("Hunyuan", r"hunyuan|hy3"),
     ("Grok", r"grok"), ("Phi", r"\bphi-?\d"), ("MiniCPM", r"minicpm"),
-    ("Ornith", r"ornith"),
+    ("Ornith", r"ornith"), ("Muse", r"muse-(?:glimmer|spark)"),
 ]
 
 
@@ -201,23 +219,107 @@ FAMILIES_FILE = config.ROOT / "families.yaml"
 NO_FAMILY = "none"
 
 
-def load_families() -> dict:
+def load_families(*, strict=False) -> dict:
+    import re
     try:
-        data = yaml.safe_load(FAMILIES_FILE.read_text(encoding="utf-8")) or {}
-    except (OSError, yaml.YAMLError):
+        source = FAMILIES_FILE.read_text(encoding="utf-8")
+        data = yaml.safe_load(source)
+        if strict and isinstance(data, dict) and len(yaml.compose(source).value) != len(data):
+            raise ValueError("Duplicate family names")
+        if not isinstance(data, dict) or not data:
+            raise ValueError("Family settings are empty or invalid")
+        for name, settings in data.items():
+            if not isinstance(name, str) or not name.strip() or not isinstance(settings, dict):
+                raise ValueError("Invalid family settings")
+            color = settings.get("color")
+            if color is not None and (not isinstance(color, str) or not re.fullmatch(
+                    r"#[0-9a-fA-F]{6}", color)):
+                raise ValueError(f"Invalid color for {name}")
+        return data
+    except FileNotFoundError:
+        if strict:
+            raise ValueError("Family settings missing. Restore the backup before editing.")
         return {}
-    out = {}
-    for k, v in data.items():
-        col = v.get("color") if isinstance(v, dict) else None
-        out[str(k)] = {"color": col or None}
-    return out
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        if strict:
+            raise ValueError("Cannot load family settings. Check families.yaml before saving.") from exc
+        return {}
 
 
-def save_families(families: dict) -> None:
-    clean = {str(k): {"color": (v or {}).get("color") or None}
-             for k, v in families.items() if str(k).strip()}
-    FAMILIES_FILE.write_text(yaml.safe_dump(clean, sort_keys=True, allow_unicode=True),
-                             encoding="utf-8")
+def family_color(name, used=()):
+    """Choose a stable, unused color from a bounded set of candidates."""
+    import colorsys
+    import hashlib
+    seed = int.from_bytes(hashlib.sha256(name.encode()).digest()[:4], "big") % 360
+    taken = {c.lower() for c in used if c}
+    hues = []
+    for color in taken:
+        if len(color) == 7 and color.startswith("#"):
+            rgb = [v / 255 for v in bytes.fromhex(color[1:])]
+            h, s, _ = colorsys.rgb_to_hsv(*rgb)
+            if s > .1:
+                hues.append(h * 360)
+    best, distance = None, -1
+    for i in range(360):
+        h = (seed + i * 137) % 360
+        rgb = colorsys.hls_to_rgb(h / 360, .54, .68)
+        candidate = "#" + "".join(f"{round(v * 255):02x}" for v in rgb)
+        if candidate in taken:
+            continue
+        gap = min((min(abs(h - t), 360 - abs(h - t)) for t in hues), default=360)
+        if gap > distance:
+            best, distance = candidate, gap
+        if gap >= 18:
+            break
+    if not best:
+        raise ValueError("No unused automatic color available")
+    return best
+
+
+def _atomic_bytes(path, data):
+    import tempfile
+    with tempfile.TemporaryDirectory(dir=path.parent) as folder:
+        tmp = Path(folder) / path.name
+        tmp.write_bytes(data)
+        os.replace(tmp, path)
+
+
+def save_families(families, changes=None):
+    """Validate all edits first, then keep a recoverable snapshot of changed files."""
+    import json
+    if not families:
+        raise ValueError("An empty family list cannot be saved")
+    pending = dict(changes or {})
+    before = FAMILIES_FILE.read_bytes() if FAMILIES_FILE.exists() else None
+    if families != load_families(strict=True):
+        data = yaml.safe_dump(families, sort_keys=True, allow_unicode=True)
+        if before and b"\r\n" in before:
+            data = data.replace("\n", "\r\n")
+        pending[FAMILIES_FILE] = (before, data.encode())
+    if not pending:
+        return
+    backup = config.PRIVATE_DIR / "backups" / "families.json"
+    backup.parent.mkdir(parents=True, exist_ok=True)
+    snapshot = {("families.yaml" if path == FAMILIES_FILE else "models/" + path.name):
+                old.decode("utf-8") if old is not None else None
+                for path, (old, _) in pending.items()}
+    if "families.yaml" not in snapshot and before:
+        snapshot["families.yaml"] = before.decode("utf-8")
+    _atomic_bytes(backup, json.dumps(snapshot, ensure_ascii=False, indent=2).encode())
+    written = []
+    try:
+        for path, (old, data) in pending.items():
+            if path.is_symlink() or (path.read_bytes() if path.exists() else None) != old:
+                raise ValueError(f"{path.name} changed during save. Reload the organizer.")
+            _atomic_bytes(path, data)
+            written.append(path)
+    except Exception:
+        for path in reversed(written):
+            old, data = pending[path]
+            if old is not None and path.read_bytes() == data:
+                _atomic_bytes(path, old)
+        raise
+    reset_cache()
 
 
 def _model_yaml(name: str, models_dir: Path) -> Path | None:

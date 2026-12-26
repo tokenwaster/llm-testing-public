@@ -1,0 +1,341 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Mini Spreadsheet</title>
+<style>
+  html, body { margin:0; padding:0; font-family:Arial,Helvetica,sans-serif; }
+  #app { width:780px; min-height:520px; border:1px solid #666; box-sizing:border-box; background:#fff; }
+  .toolbar { padding:6px 8px; border-bottom:1px solid #999; background:#f2f2f2; }
+  #export { padding:4px 12px; cursor:pointer; }
+  #grid { display:grid; grid-template-columns:45px repeat(10, minmax(0,1fr)); }
+  #grid .hdr { display:flex; align-items:center; justify-content:center; border:1px solid #999;
+              background:#e8e8e8; font-weight:bold; min-height:30px; box-sizing:border-box; }
+  #grid .wrap { border:1px solid #bbb; box-sizing:border-box; }
+  #grid input { display:block; width:100%; height:100%; min-height:28px; box-sizing:border-box;
+                border:0; padding:2px 6px; font-size:14px; background:transparent; }
+  #grid input.editing { background:#fffbe6; }
+  #csv { width:100%; box-sizing:border-box; margin-top:6px; font-family:monospace; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div class="toolbar">
+    <button id="export" type="button">Export CSV</button>
+  </div>
+  <div id="grid"></div>
+  <textarea id="csv" rows="5" readonly></textarea>
+</div>
+<script>
+(function(){
+  var COLS="ABCDEFGHIJ";
+  var grid=document.getElementById('grid');
+  // corner + column headers
+  var corner=document.createElement('div');
+  corner.className='hdr'; corner.textContent='';
+  grid.appendChild(corner);
+  for(var ci=0;ci<10;ci++){
+    var h=document.createElement('div');
+    h.className='hdr'; h.textContent=COLS[ci];
+    grid.appendChild(h);
+  }
+  var keys=[];
+  var dom={};
+  for(var r=1;r<=10;r++){
+    var lab=document.createElement('div');
+    lab.className='hdr'; lab.textContent=String(r);
+    grid.appendChild(lab);
+    for(var ci2=0;ci2<10;ci2++){
+      var key=COLS[ci2]+r;
+      keys.push(key);
+      var wrap=document.createElement('div');
+      wrap.className='wrap';
+      var inp=document.createElement('input');
+      inp.type='text';
+      inp.id='cell-'+key;
+      inp.autocomplete='off';
+      inp.spellcheck=false;
+      wrap.appendChild(inp);
+      grid.appendChild(wrap);
+      dom[key]=inp;
+    }
+  }
+  // ---- state ----
+  var cells={};
+  keys.forEach(function(k){ cells[k]={raw:'',display:'',status:'empty',num:0}; });
+  var editing={}; // key -> true while focused
+  var astCache={};
+
+  function fmtNum(n){
+    if(typeof n!=='number'||!isFinite(n)) return '#ERR';
+    var v=n;
+    try{
+      if(Math.abs(v)<1e15){ v=Number(v.toFixed(10)); }
+    }catch(e){}
+    if(v===0) v=0; // avoid -0 string issues handled by String
+    var s=String(v);
+    return s;
+  }
+
+  function isPlainNum(raw){
+    return /^[+-]?(\d+(\.\d*)?|\.\d+)$/.test(raw);
+  }
+
+  // ---- tokenizer / parser ----
+  function ParseError(msg){ this.msg=msg; }
+  function tokenize(src){
+    var toks=[]; var i=0; var L=src.length;
+    while(i<L){
+      var c=src.charAt(i);
+      if(/\s/.test(c)){ i++; continue; }
+      if(/[0-9]/.test(c)||(c==='.'&&i+1<L&&/[0-9]/.test(src.charAt(i+1)))){
+        var m=/^(\d+(\.\d*)?|\.\d+)/.exec(src.slice(i));
+        toks.push({t:'num',v:parseFloat(m[0])});
+        i+=m[0].length; continue;
+      }
+      if(/[A-Ja-j]/.test(c)){
+        var m2=/^([A-Ja-j])(\d*)/.exec(src.slice(i));
+        var letter=m2[1].toUpperCase();
+        var colIdx=COLS.indexOf(letter);
+        if(colIdx<0){ throw new ParseError('noncell'); }
+        var digits=m2[2];
+        if(digits.length===0){ throw new ParseError('noncell'); }
+        var row=parseInt(digits,10);
+        if(!(row>=1&&row<=10)){ throw new ParseError('noncell'); }
+        toks.push({t:'ref',key:letter+row,col:colIdx,row:row});
+        i+=m2[0].length; continue;
+      }
+      if(c==='+'||c==='-'||c==='*'||c==='/'||c==='('||c===')'){
+        toks.push({t:'op',op:c}); i++; continue;
+      }
+      throw new ParseError('bad');
+    }
+    return toks;
+  }
+  function parse(src){
+    var toks=tokenize(src); var p=0;
+    function peek(){ return toks[p]; }
+    function next(){ return toks[p++]; }
+    function expectOp(o){ var t=peek(); if(!t||t.t!=='op'||t.op!==o) throw new ParseError('bad'); p++; }
+    function expr(){
+      var node=term();
+      while(peek()&&peek().t==='op'&&(peek().op==='+'||peek().op==='-')){
+        var o=next().op;
+        var rhs=term();
+        node={t:'bin',op:o,l:node,r:rhs};
+      }
+      return node;
+    }
+    function term(){
+      var node=factor();
+      while(peek()&&peek().t==='op'&&(peek().op==='*'||peek().op==='/')){
+        var o=next().op;
+        var rhs=factor();
+        node={t:'bin',op:o,l:node,r:rhs};
+      }
+      return node;
+    }
+    function factor(){
+      var t=peek();
+      if(t&&t.t==='op'&&(t.op==='-'||t.op==='+')){
+        next();
+        var operand=factor();
+        if(t.op==='-') return {t:'neg',node:operand};
+        return operand;
+      }
+      return primary();
+    }
+    function primary(){
+      var t=peek();
+      if(!t) throw new ParseError('bad');
+      if(t.t==='num'){ next(); return {t:'num',v:t.v}; }
+      if(t.t==='ref'){ next(); return {t:'ref',key:t.key}; }
+      if(t.t==='op'&&t.op==='('){
+        next();
+        var inner=expr();
+        expectOp(')');
+        return inner;
+      }
+      throw new ParseError('bad');
+    }
+    var ast=expr();
+    if(p!==toks.length) throw new ParseError('bad');
+    return ast;
+  }
+  function getAst(raw){
+    if(astCache[raw]!==undefined) return astCache[raw];
+    var ast;
+    try{ ast=parse(raw.substring(1)); }catch(e){ ast=null; }
+    astCache[raw]=ast; // null = error
+    return ast;
+  }
+
+  // ---- evaluation ----
+  var done=null;
+  function evalCell(key,path){
+    if(done[key]) return done[key];
+    var c=cells[key];
+    if(c.raw===''||c.raw===undefined){
+      var r0={status:'empty',display:'',num:0}; done[key]=r0; return r0;
+    }
+    if(c.raw.charAt(0)!=='='){
+      if(isPlainNum(c.raw)){
+        var n=parseFloat(c.raw);
+        var r1={status:'num',display:fmtNum(n),num:n}; done[key]=r1; return r1;
+      }
+      var r2={status:'text',display:c.raw,num:NaN}; done[key]=r2; return r2;
+    }
+    // formula
+    if(path.has(key)){
+      return {status:'cycle',display:'#CYCLE',num:NaN};
+    }
+    path.add(key);
+    var ast=getAst(c.raw);
+    var res;
+    if(!ast){
+      res={status:'errFormula',display:'#ERR',num:NaN};
+    }else{
+      try{
+        var val=evalNode(ast,path);
+        if(typeof val==='number'&&isFinite(val)){
+          res={status:'num',display:fmtNum(val),num:val};
+        } else {
+          res={status:'errFormula',display:'#ERR',num:NaN};
+        }
+      }catch(e){
+        if(e && e.code==='CYCLE') res={status:'cycle',display:'#CYCLE',num:NaN};
+        else res={status:'errFormula',display:'#ERR',num:NaN};
+      }
+    }
+    path.delete(key);
+    done[key]=res;
+    return res;
+  }
+  function err(code){ var e=new Error(); e.code=code; throw e; }
+  function numOf(key,path){
+    var r=evalCell(key,path);
+    if(r.status==='empty') return 0;
+    if(r.status==='num') return r.num;
+    if(r.status==='cycle') err('CYCLE');
+    err('ERR'); // text or errFormula -> error
+  }
+  function evalNode(node,path){
+    switch(node.t){
+      case 'num': return node.v;
+      case 'ref': return numOf(node.key,path);
+      case 'neg': return -evalNode(node.node,path);
+      case 'bin': {
+        var a=evalNode(node.l,path);
+        var b=evalNode(node.r,path);
+        switch(node.op){
+          case '+': return a+b;
+          case '-': return a-b;
+          case '*': return a*b;
+          case '/': {
+            if(b===0) err('ERR');
+            return a/b;
+          }
+        }
+        err('ERR');
+      }
+    }
+    err('ERR');
+  }
+
+  function computeAll(){
+    done={};
+    keys.forEach(function(k){ evalCell(k,new Set()); });
+  }
+  function refreshDOM(){
+    keys.forEach(function(k){
+      if(editing[k]) return;
+      dom[k].value=cells[k].display;
+    });
+  }
+  function syncCells(){
+    keys.forEach(function(k){
+      var r=done[k];
+      cells[k].status=r.status; cells[k].display=r.display; cells[k].num=r.num;
+    });
+  }
+  function recalc(){
+    computeAll();
+    syncCells();
+    refreshDOM();
+  }
+  function domKey(inp){ return inp.id.replace(/^cell-/,''); }
+
+  // ---- editing ----
+  function beginEdit(key){
+    editing[key]=true;
+    dom[key].classList.add('editing');
+    dom[key].value=cells[key].raw;
+  }
+  function commit(key){
+    if(!editing[key]) return;
+    var inp=dom[key];
+    var rawNew=inp.value;
+    editing[key]=false;
+    inp.classList.remove('editing');
+    cells[key].raw=rawNew;
+    recalc();
+  }
+  grid.addEventListener('focusin',function(e){
+    var inp=e.target;
+    if(inp.tagName==='INPUT'&&inp.id.indexOf('cell-')===0){
+      beginEdit(domKey(inp));
+    }
+  });
+  grid.addEventListener('focusout',function(e){
+    var inp=e.target;
+    if(inp.tagName==='INPUT'&&inp.id.indexOf('cell-')===0){
+      commit(domKey(inp));
+    }
+  });
+  grid.addEventListener('keydown',function(e){
+    var inp=e.target;
+    if(e.key==='Enter'&&inp.tagName==='INPUT'&&inp.id.indexOf('cell-')===0){
+      commit(domKey(inp));
+      inp.blur();
+      e.preventDefault();
+    }
+  });
+
+  // ---- export ----
+  document.getElementById('export').addEventListener('click',function(){
+    var lines=[];
+    for(var r=1;r<=10;r++){
+      var parts=[];
+      for(var ci=0;ci<10;ci++){
+        var key=COLS[ci]+r;
+        var v=cells[key].display;
+        v=String(v).replace(/\r\n/g,' ').replace(/\r/g,' ').replace(/\n/g,' ');
+        parts.push(v);
+      }
+      lines.push(parts.join(','));
+    }
+    var csvText=lines.join('\n');
+    var ta=document.getElementById('csv');
+    ta.value=csvText;
+    ta.textContent=csvText;
+  });
+
+  // ---- API ----
+  function setCell(key,text){
+    text=String(text===undefined?'':text);
+    cells[key].raw=text;
+    recalc();
+    if(editing[key]){
+      dom[key].value=text;
+    }
+  }
+  window.sheet={
+    set:function(cell,text){ setCell(cell.toUpperCase(),text); },
+    get:function(cell){ var k=cell.toUpperCase(); var c=cells[k]; return c?c.display:undefined; },
+    raw:function(cell){ var k=cell.toUpperCase(); var c=cells[k]; return c?c.raw:undefined; }
+  };
+  recalc();
+})();
+</script>
+</body>
+</html>

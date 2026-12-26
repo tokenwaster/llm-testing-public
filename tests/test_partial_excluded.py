@@ -107,7 +107,7 @@ def test_the_speed_and_cost_table_excludes_partial_rows():
 
 
 def test_the_compare_page_only_offers_fully_covered_models():
-    i = SRC.index("def build_compare_page")
+    i = SRC.index("def _comparison_payload")
     seg = SRC[i:i + 1600]
     assert "_full = covered_models(task_data)" in seg
     assert "by_model = {m: rs for m, rs in by_model.items() if m in _full}" in seg

@@ -1,9 +1,9 @@
 
-import sys
+import time
 from pathlib import Path
 
 from . import config
-from .util import run_capped, truncate
+from . import isolation
 
 TOOL_DEFS = [
     {
@@ -40,52 +40,51 @@ TOOL_DEFS = [
 
 
 def _resolve(workspace: Path, rel: str) -> Path:
-    ws = workspace.resolve()
-    p = (ws / rel).resolve()
-    if p != ws and not p.is_relative_to(ws):
-        raise ValueError(f"path escapes workspace: {rel}")
-    return p
+    return isolation.safe_path(workspace.resolve(), rel.replace("\\", "/"))
 
 
-def execute_tool(workspace: Path, name: str, args: dict) -> str:
+def execute_tool(workspace: Path, name: str, args: dict, *, deadline=None) -> str:
     try:
         if name == "list_files":
-            files = sorted(p for p in workspace.rglob("*") if p.is_file())
+            files = sorted(isolation.files(workspace).values())
             if not files:
                 return "(workspace is empty)"
             return "\n".join(
-                f"{p.relative_to(workspace)} ({p.stat().st_size} bytes)" for p in files)
+                f"{p.relative_to(workspace)} ({p.stat().st_size} bytes)" for p in files)[:config.TOOL_OUTPUT_LIMIT]
 
         if name == "read_file":
             p = _resolve(workspace, args["path"])
             if not p.exists():
                 return f"ERROR: file not found: {args['path']}"
-            return truncate(p.read_text(encoding="utf-8", errors="replace"),
-                            config.TOOL_OUTPUT_LIMIT)
+            with p.open(encoding="utf-8", errors="replace") as stream:
+                return stream.read(config.TOOL_OUTPUT_LIMIT)
 
         if name == "write_file":
             p = _resolve(workspace, args["path"])
+            current = isolation.files(workspace)
+            size = sum(f.stat().st_size for f in current.values() if f.resolve() != p)
+            if (size + len(args["content"].encode("utf-8")) > isolation.MAX_BYTES
+                    or (not p.exists() and len(current) >= isolation.MAX_FILES)):
+                raise ValueError("Workspace exceeds size limit")
             p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(args["content"], encoding="utf-8")
+            p.write_bytes(args["content"].encode("utf-8"))
             return f"OK: wrote {len(args['content'])} chars to {args['path']}"
 
         if name == "run_python":
             p = _resolve(workspace, args["path"])
             if not p.exists():
                 return f"ERROR: file not found: {args['path']}"
-            cmd = [sys.executable, str(p)] + [str(a) for a in (args.get("args") or [])]
-            proc = run_capped(
-                cmd, config.TOOL_RUN_TIMEOUT_S, cwd=str(workspace), text=True,
-                encoding="utf-8", errors="replace")
-            if proc.timed_out:
-                return f"ERROR: timed out after {config.TOOL_RUN_TIMEOUT_S}s"
-            out = f"exit code: {proc.returncode}\n"
-            if proc.stdout:
-                out += f"--- stdout ---\n{proc.stdout}\n"
-            if proc.stderr:
-                out += f"--- stderr ---\n{proc.stderr}\n"
-            return truncate(out, config.TOOL_OUTPUT_LIMIT)
+            if not p.is_file() or p.suffix.lower() != ".py":
+                raise ValueError("Expected a Python script")
+            budget = config.TOOL_RUN_TIMEOUT_S
+            if deadline is not None:
+                budget = min(budget, max(0, deadline - time.monotonic()))
+            output = isolation.run_python(workspace, p, [str(a) for a in args.get("args", [])],
+                                          budget)
+            return output[:config.TOOL_OUTPUT_LIMIT]
 
         return f"ERROR: unknown tool '{name}'"
+    except isolation.IsolationError:
+        raise
     except Exception as e:
         return f"ERROR: {type(e).__name__}: {e}"

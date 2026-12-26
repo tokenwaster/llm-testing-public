@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Billiards</title>
+<style>
+  html,body{margin:0;padding:0;background:#2a241c;color:#eee;font-family:sans-serif;text-align:center;}
+  #wrap{display:inline-block;margin:10px;}
+  canvas{background:#5a4028;display:block;border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.5);}
+  #hud{margin-top:10px;}
+  #hud button{font-size:16px;padding:8px 18px;margin-bottom:8px;cursor:pointer;border-radius:6px;border:0;background:#c9a227;color:#222;font-weight:bold;}
+  #hud button:hover{background:#e0b83d;}
+  #instr{font-size:14px;line-height:1.5;color:#ddd;max-width:640px;margin:0 auto;}
+</style>
+</head>
+<body>
+<div id="wrap">
+<canvas id="c" width="1040" height="590"></canvas>
+<div id="hud">
+  <button id="resetBtn">Reset / Rack</button>
+  <div id="instr">
+    <b>How to play</b><br>
+    Press <b>the white cue ball</b>, drag <b>back</b> away from your target to set direction & power
+    (longer drag = harder shot), then <b>release to strike</b>.<br>
+    A dashed aim line shows where the shot will go while you drag.<br>
+    Pocket all balls you can. If the cue ball is potted, click the table to respawn it, or press <b>Reset / Rack</b>.
+  </div>
+</div>
+</div>
+<script>
+(function(){
+'use strict';
+
+/* ---------------- playfield constants ---------------- */
+var W = 900, H = 450;          // playfield size (px)
+var R = 12;                    // ball radius (px)
+var M = 70;                    // margin around playfield (rails)
+var POCKETS = [[0,0],[W,0],[0,H],[W,H],[W/2,0],[W/2,H]]; // corners + middle of long rails
+var PR = 18;                   // pocket radius
+var FR = 1.1;                  // rolling friction (1/s)
+var STOP = 4;                  // px/s rest threshold
+var MAXPOW = 1200;             // max shot speed px/s
+
+var canvas = document.getElementById('c');
+var ctx = canvas.getContext('2d');
+
+/* ---------------- sim internals ---------------- */
+var balls = [];
+var paused = false;
+var running = false;
+
+function hypot(x,y){ return Math.sqrt(x*x+y*y); }
+
+function reset(ballsData){
+  balls.length = 0;
+  for (var i=0;i<ballsData.length;i++){
+    var b = ballsData[i];
+    balls.push({
+      x: +b.x, y: +b.y,
+      vx: (b.vx===undefined||b.vx===null)?0:+b.vx,
+      vy: (b.vy===undefined||b.vy===null)?0:+b.vy,
+      cue: !!b.cue,
+      potted: false
+    });
+  }
+  cancelAim();
+}
+
+function state(){
+  return balls.map(function(b){
+    return { x:b.x, y:b.y, vx:b.potted?0:b.vx, vy:b.potted?0:b.vy, potted:b.potted, cue:b.cue };
+  });
+}
+
+function shoot(vx,vy){
+  var cue=null;
+  for (var i=0;i<balls.length;i++) if (balls[i].cue) { cue=balls[i]; break; }
+  if (!cue) return;
+  cue.vx = +vx || 0;
+  cue.vy = +vy || 0;
+  if (cue.potted){
+    // bring the cue ball back into play at a free spot
+    cue.potted = false;
+    var spot = freeSpot(W*0.72, H/2);
+    cue.x = spot.x; cue.y = spot.y;
+  }
+}
+
+function freeSpot(x,y){
+  var ok, tries=0;
+  do {
+    ok=true;
+    for (var i=0;i<balls.length;i++){
+      var b=balls[i]; if (b.potted) continue;
+      if (hypot(b.x-x,b.y-y) < R*2.4) { ok=false; break; }
+    }
+    if (!ok){ y += R*3; tries++; if (tries>40) break; }
+  } while(!ok);
+  return {x:x,y:y};
+}
+
+/* ---------------- physics ---------------- */
+function damp(b,h){
+  var k = Math.exp(-FR*h);
+  b.vx*=k; b.vy*=k;
+  if (hypot(b.vx,b.vy) < STOP){ b.vx=0; b.vy=0; }
+}
+
+function walls(b){
+  if (b.x < R){ b.x = R; if (b.vx<0) b.vx=-b.vx; }
+  if (b.x > W-R){ b.x = W-R; if (b.vx>0) b.vx=-b.vx; }
+  if (b.y < R){ b.y = R; if (b.vy<0) b.vy=-b.vy; }
+  if (b.y > H-R){ b.y = H-R; if (b.vy>0) b.vy=-b.vy; }
+}
+function clampWalls(b){
+  if (b.x < R) b.x = R;
+  if (b.x > W-R) b.x = W-R;
+  if (b.y < R) b.y = R;
+  if (b.y > H-R) b.y = H-R;
+}
+
+function pocketCheck(){
+  for (var i=0;i<balls.length;i++){
+    var b=balls[i];
+    if (b.potted) continue;
+    for (var p=0;p<POCKETS.length;p++){
+      var px=POCKETS[p][0], py=POCKETS[p][1];
+      if (hypot(b.x-px, b.y-py) < PR){
+        b.potted=true; b.vx=0; b.vy=0;
+        break;
+      }
+    }
+  }
+}
+
+function collidePair(a,b){
+  var dx=b.x-a.x, dy=b.y-a.y;
+  var d=hypot(dx,dy);
+  if (d<1e-6) return;
+  if (d >= R*2) return;
+  var nx=dx/d, ny=dy/d;
+  // positional correction
+  var dep = R*2 - d;
+  a.x -= nx*dep*0.5; a.y -= ny*dep*0.5;
+  b.x += nx*dep*0.5; b.y += ny*dep*0.5;
+  var un = (a.vx-b.vx)*nx + (a.vy-b.vy)*ny;
+  if (un <= 0) return; // separating
+  a.vx -= un*nx; a.vy -= un*ny;
+  b.vx += un*nx; b.vy += un*ny;
+}
+
+function maxSpeed(){
+  var m=0;
+  for (var i=0;i<balls.length;i++){ var b=balls[i]; if(b.potted)continue; var s=hypot(b.vx,b.vy); if(s>m)m=s; }
+  return m;
+}
+
+function step(dt){
+  dt = +dt;
+  if (!isFinite(dt) || dt<0) dt=0;
+  var h = 1/240;
+  var n = Math.max(1, Math.ceil(dt/h));
+  var ms = maxSpeed();
+  var f = Math.max(1, Math.ceil((ms*h)/(R*0.8)));
+  n *= f;
+  var hh = dt/n;
+  for (var s=0;s<n;s++){
+    // move & damp & cushions
+    for (var i=0;i<balls.length;i++){
+      var b=balls[i];
+      if (b.potted) continue;
+      damp(b,hh);
+      b.x += b.vx*hh; b.y += b.vy*hh;
+      walls(b);
+    }
+    pocketCheck();
+    // ball-ball collisions
+    for (var i2=0;i2<balls.length;i2++){
+      var a=balls[i2]; if (a.potted) continue;
+      for (var j=i2+1;j<balls.length;j++){
+        var c=balls[j]; if (c.potted) continue;
+        collidePair(a,c);
+      }
+    }
+    for (var i3=0;i3<balls.length;i3++){ var q=balls[i3]; if(!q.potted) clampWalls(q); }
+  }
+  draw();
+}
+
+/* ---------------- visuals ---------------- */
+var PALETTE=['#f5d76e','#3b7dd8','#d64541','#9b59b6','#e67e22','#2ecc71','#7f4a1f','#333'];
+
+function drawBall(b){
+  if (b.potted) return;
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(b.x,b.y,R,0,Math.PI*2);
+  if (b.cue){ ctx.fillStyle='#fdfdfd'; }
+  else {
+    var idx = Math.abs(Math.round(b.x+b.y)) % PALETTE.length;
+    ctx.fillStyle = PALETTE[idx];
+    ctx.strokeStyle='rgba(0,0,0,.35)'; ctx.lineWidth=1; ctx.stroke();
+  }
+  ctx.fill();
+  // highlight
+  ctx.beginPath(); ctx.arc(b.x-R*0.35,b.y-R*0.35,R*0.35,0,Math.PI*2);
+  ctx.fillStyle='rgba(255,255,255,.55)'; ctx.fill();
+  ctx.restore();
+}
+
+function draw(){
+  ctx.clearRect(-M,-M,W+M*2,H+M*2);
+  // rails / wood margin
+  ctx.fillStyle='#6b4a2a';
+  ctx.fillRect(-M,-M,W+M*2,M);
+  ctx.fillRect(-M,H,W+M*2,M);
+  ctx.fillRect(-M,-M,M,H+M*2);
+  ctx.fillRect(W,-M,M,H+M*2);
+  // felt
+  ctx.fillStyle='#2e7d4f';
+  ctx.fillRect(0,0,W,H);
+  ctx.fillStyle='rgba(0,0,0,.12)';
+  ctx.fillRect(0,0,W,6); ctx.fillRect(0,H-6,W,6); ctx.fillRect(0,0,6,H); ctx.fillRect(W-6,0,6,H);
+  // pockets
+  for (var p=0;p<POCKETS.length;p++){
+    var px=POCKETS[p][0], py=POCKETS[p][1];
+    ctx.beginPath(); ctx.arc(px,py,PR*1.25,0,Math.PI*2);
+    ctx.fillStyle='#111'; ctx.fill();
+    ctx.beginPath(); ctx.arc(px,py,PR*0.7,0,Math.PI*2);
+    ctx.fillStyle='rgba(0,0,0,.5)'; ctx.fill();
+  }
+  for (var i=0;i<balls.length;i++) drawBall(balls[i]);
+  drawAim();
+}
+
+/* aim line */
+var aimState = null; // {cx,cy,px,py}
+
+function cancelAim(){ aimState=null; draw(); }
+
+function drawAim(){
+  if (!aimState) return;
+  var cx=aimState.cx, cy=aimState.cy, px=aimState.px, py=aimState.py;
+  var dx=cx-px, dy=cy-py;
+  var d=hypot(dx,dy)||1;
+  var ux=dx/d, uy=dy/d;
+  // drag line (backstroke)
+  ctx.beginPath(); ctx.moveTo(cx,cy); ctx.lineTo(px,py);
+  ctx.strokeStyle='rgba(255,255,255,.35)'; ctx.lineWidth=2; ctx.setLineDash([4,4]); ctx.stroke(); ctx.setLineDash([]);
+  // aim line forward
+  var t=0;
+  var tx=cx, ty=cy;
+  var best=null;
+  for (var i=1;i<=200;i++){
+    var xx=cx+ux*i*8, yy=cy+uy*i*8;
+    if (xx<R||xx>W-R||yy<R||yy>H-R){ best={x:xx,y:yy}; break; }
+    tx=xx; ty=yy;
+  }
+  var ex = best? best.x : tx;
+  var ey = best? best.y : ty;
+  ctx.beginPath(); ctx.moveTo(cx,cy); ctx.lineTo(ex,ey);
+  ctx.strokeStyle='#fff'; ctx.lineWidth=2; ctx.setLineDash([6,6]); ctx.stroke(); ctx.setLineDash([]);
+  // power text
+  var power = Math.min(1, d/260);
+  ctx.fillStyle='#fff'; ctx.font='14px sans-serif';
+  ctx.fillText('POWER ' + Math.round(power*100)+'%', cx+R+6, cy-R-6);
+}
+
+/* ---------------- animation loop ---------------- */
+var last = performance.now();
+
+function tick(now){
+  if (running) requestAnimationFrame(tick);
+  if (paused){ last = now; return; }
+  var dtms = now - last;
+  last = now;
+  if (dtms > 80) dtms = 80;
+  step(dtms/1000);
+}
+
+function resume(){
+  paused=false;
+  if (!running){ running=true; last=performance.now(); requestAnimationFrame(tick); }
+}
+function pause(){ paused=true; }
+
+/* ---------------- mouse aiming ---------------- */
+function simCoords(e){
+  var r = canvas.getBoundingClientRect();
+  return { x: e.clientX - r.left - M, y: e.clientY - r.top - M };
+}
+
+function cueBall(){ for(var i=0;i<balls.length;i++) if(balls[i].cue) return balls[i]; return null; }
+
+canvas.addEventListener('pointerdown', function(e){
+  var cue = cueBall();
+  var pt = simCoords(e);
+  if (cue && cue.potted){
+    // respawn cue ball on click anywhere
+    var sp = freeSpot(W*0.72, H/2);
+    cue.potted=false; cue.x=sp.x; cue.y=sp.y; cue.vx=0; cue.vy=0;
+    draw(); return;
+  }
+  if (!cue || cue.potted) return;
+  if (hypot(pt.x-cue.x, pt.y-cue.y) > R*1.6) return;
+  aimState = { cx:cue.x, cy:cue.y, px:pt.x, py:pt.y };
+  canvas.setPointerCapture(e.pointerId);
+  draw();
+});
+canvas.addEventListener('pointermove', function(e){
+  if (!aimState) return;
+  var pt = simCoords(e);
+  aimState.px = pt.x; aimState.py = pt.y;
+  draw();
+});
+function endShot(e){
+  if (!aimState) return;
+  var cue = cueBall();
+  var st = aimState;
+  cancelAim();
+  if (!cue || cue.potted) return;
+  var dx = cue.x - st.px, dy = cue.y - st.py;
+  var d = hypot(dx,dy);
+  if (d < 6) return;
+  var ux=dx/d, uy=dy/d;
+  var power = Math.min(MAXPOW, d*4.2);
+  shoot(ux*power, uy*power);
+}
+window.addEventListener('pointerup', endShot);
+window.addEventListener('pointercancel', endShot);
+
+/* ---------------- rack ---------------- */
+function makeRack(){
+  var list = [];
+  var rows=5, k=0;
+  var cx0 = W*0.22, cy0 = H/2 - (4*2.1*R)/2;
+  for (var r=0;r<rows;r++){
+    for (var c=0;c<=r;c++){
+      var x = cx0 + r*(2*R*0.98+0.6);
+      var y = cy0 + (c - r/2)*(2*R*0.98+0.6)*1.02;
+      list.push({x:x,y:y,vx:0,vy:0,cue:false});
+      k++;
+    }
+  }
+  list.push({x:W*0.72,y:H/2,vx:0,vy:0,cue:true});
+  return list;
+}
+
+document.getElementById('resetBtn').addEventListener('click', function(){
+  cancelAim();
+  reset(makeRack());
+  draw();
+});
+
+/* ---------------- public sim ---------------- */
+window.sim = {
+  W: W, H: H, R: R,
+  reset: reset,
+  step: step,
+  state: state,
+  shoot: shoot,
+  pause: pause,
+  resume: resume
+};
+
+reset(makeRack());
+draw();
+resume();
+})();
+</script>
+</body>
+</html>

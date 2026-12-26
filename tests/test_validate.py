@@ -178,20 +178,20 @@ def test_new_api_model_yaml_gets_the_cloud_budget(tmp_path, monkeypatch):
     from harness import config, interfaces
     from harness.registry import load_models
     monkeypatch.setattr(config, "MODELS_DIR", tmp_path)
-    monkeypatch.setattr(interfaces, "endpoint_completion_cap", lambda mid: None)
+    monkeypatch.setattr(interfaces, "_endpoint_limits", lambda mid: (None, True))
     iface = {"name": "openrouter", "kind": "openai",
              "base_url": "https://openrouter.ai/api/v1", "key_env": "K"}
     interfaces.add_api_model(iface, "acme/big", in_price=1, out_price=2,
                              progress=lambda m: None)
     m = load_models(tmp_path, include_disabled=True)[0]
-    assert m.max_tokens == 65536 and not m.max_tokens_cap_source
+    assert m.max_tokens == 65536 and not m.max_tokens_cap_source and m.temperature == 0.2
 
 
 def test_new_api_model_yaml_records_a_lower_provider_cap(tmp_path, monkeypatch):
     from harness import config, interfaces
     from harness.registry import load_models
     monkeypatch.setattr(config, "MODELS_DIR", tmp_path)
-    monkeypatch.setattr(interfaces, "endpoint_completion_cap", lambda mid: 32768)
+    monkeypatch.setattr(interfaces, "_endpoint_limits", lambda mid: (32768, True))
     iface = {"name": "openrouter", "kind": "openai",
              "base_url": "https://openrouter.ai/api/v1", "key_env": "K"}
     interfaces.add_api_model(iface, "acme/small", in_price=1, out_price=2,
@@ -199,3 +199,42 @@ def test_new_api_model_yaml_records_a_lower_provider_cap(tmp_path, monkeypatch):
     m = load_models(tmp_path, include_disabled=True)[0]
     assert m.max_tokens == 32768
     assert "acme/small/endpoints" in m.max_tokens_cap_source
+
+
+def test_registration_omits_unsupported_temperature_but_allows_top_p(tmp_path, monkeypatch):
+    from harness import config, interfaces
+    from harness.registry import load_models
+    monkeypatch.setattr(config, "MODELS_DIR", tmp_path)
+    endpoints = [{"max_completion_tokens": 262144, "supported_parameters": ["top_p"]}]
+    monkeypatch.setattr(interfaces.httpx, "get", lambda *a, **kw: interfaces.httpx.Response(
+        200, request=interfaces.httpx.Request("GET", a[0]), json={"data": {"endpoints": endpoints}}))
+    interfaces.add_api_model(interfaces.PRESETS["openrouter"], "mistralai/mistral-5-nano",
+                             in_price=0.042, out_price=0.12)
+    model, = load_models(tmp_path)
+    assert model.temperature is None and model.sampling_settable
+    assert model.sampling_payload() == {}
+
+
+def test_registration_uses_sampling_only_from_routes_that_fit_the_budget(tmp_path, monkeypatch):
+    from harness import config, interfaces
+    from harness.registry import load_models
+
+    monkeypatch.setattr(config, "MODELS_DIR", tmp_path)
+    endpoints = [
+        {"max_completion_tokens": 32768, "supported_parameters": ["temperature"]},
+        {"max_completion_tokens": 131072, "supported_parameters": ["top_p"]},
+    ]
+    monkeypatch.setattr(interfaces.httpx, "get", lambda url, **kw: interfaces.httpx.Response(
+        200, request=interfaces.httpx.Request("GET", url), json={"data": {"endpoints": endpoints}}))
+    interfaces.add_api_model(interfaces.PRESETS["openrouter"], "acme/mixed",
+                             in_price=1, out_price=2)
+    model, = load_models(tmp_path)
+    assert model.max_tokens == 65536
+    assert not model.max_tokens_cap_source
+    assert model.temperature is None
+
+    endpoints.append({"max_completion_tokens": 65536, "supported_parameters": ["temperature"]})
+    assert interfaces._endpoint_limits("acme/mixed") == (65536, True)
+    endpoints[1]["max_completion_tokens"] = 64000
+    endpoints.pop()
+    assert interfaces._endpoint_limits("acme/mixed") == (64000, False)

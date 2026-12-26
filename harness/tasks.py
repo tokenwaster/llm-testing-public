@@ -39,6 +39,10 @@ class Task:
         return p if p.is_dir() else None
 
 
+def display_id(task_id):
+    return "CTX-008" if task_id == "ctx-008-recall-128k" else task_id
+
+
 def _load_task(task_dir: Path, category: str) -> Task:
     meta = yaml.safe_load((task_dir / "meta.yaml").read_text(encoding="utf-8")) or {}
     prompt = (task_dir / "prompt.md").read_text(encoding="utf-8")
@@ -47,7 +51,8 @@ def _load_task(task_dir: Path, category: str) -> Task:
         id=str(meta.get("id", task_dir.name)),
         category=str(meta.get("category", category)),
         tier=int(meta.get("tier", 1)),
-        title=str(meta.get("title", task_dir.name)),
+        title=("Needle recall · ~185K input tokens (147K–225K by tokenizer)"
+               if meta.get("id") == "ctx-008-recall-128k" else str(meta.get("title", task_dir.name))),
         path=task_dir,
         prompt=prompt,
         scoring=meta.get("scoring") or {},

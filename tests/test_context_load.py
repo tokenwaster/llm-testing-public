@@ -120,6 +120,7 @@ def test_load_model_forces_full_gpu_offload(monkeypatch):
     monkeypatch.setattr(lmstudio, "run_capped", _fake)
     lmstudio.load_model("some/model", context_length=49152)
     cmd = captured["cmd"]
+    assert cmd[cmd.index("--parallel") + 1] == "1"
     assert "--gpu" in cmd and cmd[cmd.index("--gpu") + 1] == "max"
     assert "--context-length" in cmd and cmd[cmd.index("--context-length") + 1] == "49152"
 
@@ -139,6 +140,7 @@ def test_auto_offload_omits_the_gpu_flag(monkeypatch):
         return _Res()
     monkeypatch.setattr(lmstudio, "run_capped", _fake)
     lmstudio.load_model("some/model", context_length=212992, gpu_offload="auto")
+    assert captured["cmd"][captured["cmd"].index("--parallel") + 1] == "1"
     assert "--gpu" not in captured["cmd"], "auto must omit --gpu, not pass 'auto'"
     assert "--context-length" in captured["cmd"]
 
@@ -158,3 +160,52 @@ def test_gpu_offload_is_overridable(monkeypatch):
     monkeypatch.setattr(lmstudio, "run_capped", _fake)
     lmstudio.load_model("some/model", gpu_offload="0.5")
     assert captured["cmd"][captured["cmd"].index("--gpu") + 1] == "0.5"
+
+def test_gpu_budget_converts_mib_to_decimal_gb_before_reserving_ten_percent():
+    fp = dict(weights_gb=30.0, kv_fixed_gb=0, kv_per_tok_gb=0)
+    assert _bucket_offload(fp, 229376, 32607) == "max"
+    assert _bucket_offload(dict(fp, weights_gb=31.0), 229376, 32607) == "auto"
+
+
+def test_cache_layouts(tmp_path):
+    from harness.gguf import _kv_components
+    path = tmp_path / "model.gguf"
+    path.touch()
+
+    def estimate(arch, layers, heads, **fields):
+        data = {"block_count": layers, "attention.head_count_kv": heads,
+                "attention.key_length": 256, **fields}
+        meta = {"general.architecture": arch, **{arch + "." + k: v for k, v in data.items()}}
+        result = _kv_components(path, meta)
+        return result["per_tok"], result["fixed"]
+
+    assert estimate("qwen35moe", 40, 2, full_attention_interval=4) == (20480, 0)
+    assert estimate("qwen3next", 48, 2) == (24576, 0)
+    assert estimate("qwen35", 65, 4, nextn_predict_layers=1) == (65536, 0)
+    assert estimate("qwen35", 4, 2, **{
+        "ssm.inner_size": 4096, "ssm.state_size": 128, "ssm.group_count": 16,
+        "ssm.conv_kernel": 4,
+    }) == (2048, 3 * 4 * (4096 * 128 + 3 * 8192))
+    assert estimate("llama", 40, 2) == (81920, 0)
+    assert estimate("gemma4", 4, [8, 1, 8, 1], **{
+        "attention.sliding_window": 1024, "attention.shared_kv_layers": 2,
+        "attention.sliding_window_pattern": [True, False, True, False],
+        "attention.key_length_swa": 128, "attention.value_length_swa": 128,
+    }) == (1024, 4 * 1024**2)
+    assert estimate("lfm3", 4, [0, 4, 0, 4], **{
+        "attention.sliding_window": 256,
+        "attention.sliding_window_pattern": [False, True, False, False],
+    }) == (4096, 1024**2)
+
+
+def test_gguf_resolution_uses_repo_and_rejects_ambiguous_variants(tmp_path, monkeypatch):
+    from harness import gguf
+    monkeypatch.setattr(gguf, "_MODELS_DIR", tmp_path)
+    monkeypatch.setattr(gguf, "_file_index", None)
+    for name in ("Gemma-4-26B-A4B-it", "Gemma-4-26B-A4B-it-QAT"):
+        folder = tmp_path / (name + "-GGUF")
+        folder.mkdir()
+        (folder / (name + "-Q4_0.gguf")).touch()
+    assert "QAT" in gguf.find_gguf("google/gemma-4-26b-a4b-qat").name
+    assert "QAT" not in gguf.find_gguf("google/gemma-4-26b-a4b").name
+    assert gguf.find_gguf("gemma-4-26b") is None

@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Mini Spreadsheet</title>
+<style>
+  body{font-family:Arial,sans-serif;margin:0;padding:10px;background:#f4f4f4}
+  table{border-collapse:collapse;table-layout:fixed;width:100%;max-width:800px;height:auto;}
+  th,td{border:1px solid #ccc;text-align:center;padding:2px;}
+  th{background:#eee;font-weight:bold;width:40px;}
+  td{position:relative;}
+  input{width:100%;height:100%;box-sizing:border-box;border:none;padding:0;margin:0;outline:none;background:none;color:black}
+  .cell-value{display:block;height:100%;}
+  textarea#csv{width:100%;height:80px;margin-top:10px;}
+  button{margin-top:5px;}
+</style>
+</head>
+<body>
+
+<table id="grid">
+  <thead><tr><th></th> <!-- empty top-left -->
+    <script>
+      const cols='ABCDEFGHIJ';
+      let headerRow='<tr><th></th>';
+      for(const c of cols)headerRow+=`<th>${c}</th>`;
+      headerRow+='</tr>';document.write(headerRow);
+    </script>
+  </thead>
+  <tbody>
+    <script>
+      for(let r=1;r<=10;r++){
+        let row='<tr><th>'+r+'</th>';
+        for(const c of cols){
+          const id='cell-'+c+r;
+          row+=`<td><input type="text" id="${id}" data-cell="${c}${r}"></td>`;
+        }
+        row+='</tr>';document.write(row);
+      }
+    </script>
+  </tbody>
+</table>
+
+<button id="export">Export CSV</button>
+<textarea id="csv" readonly></textarea>
+
+<script>
+const cells=document.querySelectorAll('input');
+const cellMap={}; // key -> {elem, raw, value, deps:Set, revDeps:Set}
+const rows=10; const cols='ABCDEFGHIJ';
+function init(){
+  for(const e of cells){
+    const name=e.dataset.cell;
+    cellMap[name]={elem:e,raw:'',value:'',deps:new Set(),revDeps:new Set()};
+    e.addEventListener('focus',()=>{e.value=cellMap[name].raw;});
+    e.addEventListener('blur',commit);
+  }
+}
+function commit(e){
+  const name=e.target.dataset.cell;
+  const newRaw=e.target.value.trim();
+  const cell=cellMap[name];
+  if(newRaw===cell.raw) return;
+  cell.raw=newRaw;
+  updateDependencies(name,newRaw);
+  recalc();
+}
+function parseFormula(formula){
+  // shunting-yard to RPN
+  const output=[];
+  const ops=[];
+  const tokens=formula.match(/([A-J][1-9]|10|\d+\.?\d*|[+\-*/()])/g) || [];
+  for(const t of tokens){
+    if(/[A-J]/.test(t)){
+      output.push({type:'ref',val:t});
+    }else if(/\d/.test(t)){
+      output.push({type:'num',val:parseFloat(t)});
+    }else if(['+','-','*','/'].includes(t)){
+      while(ops.length && precedence(ops[ops.length-1])>=precedence(t))output.push({type:'op',val:ops.pop()});
+      ops.push(t);
+    }else if(t==='('){ops.push(t);}
+    else if(t===')'){
+      while(ops.length && ops[ops.length-1]!== '(')output.push({type:'op',val:ops.pop()});
+      ops.pop();
+    }
+  }
+  while(ops.length)output.push({type:'op',val:ops.pop()});
+  return output;
+}
+function precedence(op){return op==='+'||op==='-'?1:2;}
+function evalRPN(rpn,visiting){
+  let stack=[];
+  for(const tok of rpn){
+    if(tok.type==='num'){stack.push(tok.val);}
+    else if(tok.type==='ref'){
+      const ref=tok.val;
+      if(visiting.has(ref)) return '#CYCLE';
+      const val=cellMap[ref]?cellMap[ref].value:'#ERR';
+      if(val===undefined||val===''||isNaN(val)||val=='#ERR'||val=='#CYCLE') return '#ERR';
+      stack.push(parseFloat(val));
+    }else{
+      const b=stack.pop(),a=stack.pop();
+      let res;
+      switch(tok.val){
+        case '+':res=a+b;break;
+        case '-':res=a-b;break;
+        case '*':res=a*b;break;
+        case '/':res=b===0?NaN: a/b;break;
+      }
+      stack.push(res);
+    }
+  }
+  return stack[0];
+}
+function recalc(){
+  // topological sort with cycle detection
+  const visited=new Set();
+  const temp=new Set();
+  function visit(name){
+    if(temp.has(name)) {cellMap[name].value='#CYCLE';return;}
+    if(visited.has(name)) return;
+    temp.add(name);
+    for(const dep of cellMap[name].deps)visit(dep);
+    temp.delete(name); visited.add(name);
+    const raw=cellMap[name].raw;
+    if(raw.startsWith('=')){
+      try{
+        const rpn=parseFormula(raw.slice(1));
+        const val=evalRPN(rpn,new Set([name]));
+        cellMap[name].value=isNaN(val)?'#ERR':String(val);
+      }catch{cellMap[name].value='#ERR';}
+    }else if(raw===''){
+      cellMap[name].value='0';
+    }else{
+      // plain text
+      const num=parseFloat(raw);
+      cellMap[name].value=isNaN(num)||raw.trim()===''?raw:String(num);
+    }
+  }
+  for(const name in cellMap)visit(name);
+  // render values
+  for(const name in cellMap){
+    const val=cellMap[name].value;
+    const e=cellMap[name].elem;
+    if(e===document.activeElement){e.value=cellMap[name].raw;continue;}
+    e.value=val;
+  }
+}
+function updateDependencies(name,newRaw){
+  // remove old deps
+  for(const dep of cellMap[name].deps)cellMap[dep].revDeps.delete(name);
+  cellMap[name].deps.clear();
+  if(newRaw.startsWith('=')){
+    const refs=newRaw.match(/[A-J](?:10|[1-9])/g)||[];
+    for(const r of refs){
+      cellMap[name].deps.add(r);
+      if(cellMap[r])cellMap[r].revDeps.add(name);
+    }
+  }
+}
+document.getElementById('export').addEventListener('click',()=>{
+  let csv='';
+  for(let r=1;r<=10;r++){
+    const row=[];
+    for(const c of cols){
+      const val=cellMap[c+r]?cellMap[c+r].value:'0';
+      row.push(val);
+    }
+    csv+=row.join(',')+(r===10?'':'\n');
+  }
+  document.getElementById('csv').value=csv;
+});
+window.sheet={set:(c,v)=>{const e=document.querySelector(`[data-cell="${c}"]`);if(e){e.value=v;commit(e);}},get:(c)=>cellMap[c]?cellMap[c].value:'',raw:(c)=>cellMap[c]?cellMap[c].raw:''};
+init();recalc();
+</script>
+</body>
+</html>

@@ -27,5 +27,6 @@ def test_single_member_family_renders_a_full_card(monkeypatch):
     for hook in ("Family briefing", "family-filter", "Portrait receipt",
                  "family-inspector", "<details"):
         assert hook in page
-    assert "querySelector('summary').addEventListener('click'" in page
-    assert "addEventListener('toggle'" not in page
+    family_content = page.split('<div class="family-wrap">', 1)[1]
+    assert "querySelector('summary').addEventListener('click'" in family_content
+    assert "addEventListener('toggle'" not in family_content

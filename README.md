@@ -212,3 +212,28 @@ content pipeline — is not part of this repo.
 ## License
 
 MIT — see `LICENSE`.
+
+
+## Execution boundaries
+
+Generated Python requires Windows with AppContainer support and the existing
+CPython installation. The harness uses a temporary standard-library copy and
+disposable workspace, grants no network capabilities and limits each submission
+to one process and 512 MiB of committed memory. A successful Python tool call
+copies regular output files back to the task workspace. Web grading uses offline
+Playwright contexts. The controller verifies structured pytest outcomes against
+the declared test names. Printed summaries cannot award points.
+
+Windows limits each grading process tree or standalone Python tool to the
+equivalent of two logical processors. Nested submissions share the grading
+budget. The limit applies per job, so concurrent jobs have separate budgets.
+
+The harness stops a job above 384 MiB of temporary files, 8,192 entries or
+1 GiB of cumulative Windows job writes (including pipe traffic). Write counters
+are sampled every 50 ms and temporary directories about every 250 ms. Short
+bursts can exceed the thresholds before the next check. Workspace transfers
+are checked separately against 16 MiB and 1,024 files before copy-back.
+
+New agentic CLI results use harness-mediated tools. Keep them separate from
+historical native-agent measurements when comparing tool behavior and latency.
+Dependency versions for this environment are pinned in requirements.lock.

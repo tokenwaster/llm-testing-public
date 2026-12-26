@@ -163,3 +163,26 @@ def test_story_cases_accept_audited_grading_hash_without_changing_generation_has
     assert entry['task_hash'] == 'generated-under-old-checker'
     entry['score'].pop('graded_task_hash')
     assert experience.story_cases({'history': [entry]}, task, tmp_path) == []
+
+
+def test_featured_stories_require_matching_evidence():
+    from types import SimpleNamespace
+    from harness import experience
+    stories = {s["id"]: s for s in experience.STORIES}
+    task = SimpleNamespace(content_hash="current")
+    def entry(story, n, score):
+        return dict(model=story["focus"], run_id=str(n), task_hash="current",
+                    status="ok", effort_used="high", score=dict(status="scored", score=score))
+    puzzle = stories["ants-repeat"]
+    rows = [entry(puzzle, i, v) for i, v in enumerate([0, 0, 1, 1, 0, 0])]
+    highlight = experience.story_highlight(puzzle, rows, task)
+    assert "2 of 6" in highlight["body"]
+    assert (highlight["first"], highlight["second"]) == ("3", "5")
+    assert not experience.story_highlight(puzzle, rows, SimpleNamespace(content_hash="old"))
+    for key, score, detail in (("snake-controls", .1111, "reading 'reset'"),
+                               ("sort-step", 0, "sortStep() moved 4 elements, 'steps': 28")):
+        story = stories[key]
+        example = entry(story, 1, score)
+        example["score"].update(detail=detail, summary="1/9 tests passed")
+        assert experience.story_highlight(story, [example], task)["second"] == "1"
+        assert not experience.story_highlight(story, [example, entry(story, 2, 1)], task)

@@ -82,12 +82,12 @@ def task_fit(by_model: dict[str, list[dict]], categories: list[str],
     return {"directives": d, "rows": rows, "partial_excluded": skipped}
 
 
-def timeout_risks(tasks, threshold: float = 0.75) -> dict[str, list[str]]:
+def timeout_risks(tasks, threshold: float = 0.75, *, runs=None) -> dict[str, list[str]]:
     from . import report
 
     by_id = {t.id: t for t in tasks}
     slowest: dict[tuple[str, str], float] = {}
-    for run in report.load_all_runs():
+    for run in (report.load_all_runs() if runs is None else runs):
         for res in run["results"]:
             tid, mod = res.get("task"), res.get("model")
             if tid not in by_id or not mod:

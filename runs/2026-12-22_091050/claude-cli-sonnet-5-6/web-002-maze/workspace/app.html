@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Maze Explorers</title>
+<style>
+  body { margin: 0; padding: 16px; background: #10131a; color: #e8ecf4; font: 15px system-ui, sans-serif; display: flex; flex-direction: column; align-items: center; gap: 12px; }
+  h1 { margin: 0; font-size: 20px; }
+  #bar { display: flex; flex-wrap: wrap; gap: 16px; align-items: center; justify-content: center; }
+  b { font-variant-numeric: tabular-nums; }
+  button { background: #2c3650; color: #fff; border: 1px solid #56648c; border-radius: 6px; padding: 6px 14px; cursor: pointer; font: inherit; }
+  button:hover { background: #3a4769; }
+  label { display: flex; gap: 6px; align-items: center; }
+  #maze { display: block; width: 630px; height: 630px; max-width: max(400px, 95vw); max-height: max(400px, 95vw); background: #f7f5ee; border-radius: 4px; }
+</style>
+</head>
+<body>
+<h1>Maze Explorers</h1>
+<div id="bar">
+  <span>Time: <b id="timer">0</b> ticks</span>
+  <span>Completed: <b id="completed">0 / 24</b></span>
+  <button id="play" type="button">Pause</button>
+  <button id="reset" type="button">Reset</button>
+  <label>Speed <input id="speed" type="range" min="1" max="60" value="12"></label>
+</div>
+<canvas id="maze" width="630" height="630"></canvas>
+<script>
+(() => {
+  "use strict";
+  const ROWS = 21, COLS = 21, BOTS = 24, CELL = 30;
+  const DIRS = [
+    { k: "n", dr: -1, dc: 0, opp: 2 },
+    { k: "e", dr: 0, dc: 1, opp: 3 },
+    { k: "s", dr: 1, dc: 0, opp: 0 },
+    { k: "w", dr: 0, dc: -1, opp: 1 }
+  ];
+  const canvas = document.getElementById("maze");
+  const ctx = canvas.getContext("2d");
+  const timerEl = document.getElementById("timer");
+  const doneEl = document.getElementById("completed");
+  const playBtn = document.getElementById("play");
+  const speedEl = document.getElementById("speed");
+
+  let open, bots, exit, elapsed, completed, running, acc = 0, last = null;
+  const spawn = { r: 0, c: 0 };
+
+  function rng(seed) {
+    let a = seed >>> 0;
+    return () => {
+      a = (a + 0x6D2B79F5) >>> 0;
+      let t = a;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  const inside = (r, c) => r >= 0 && r < ROWS && c >= 0 && c < COLS;
+  const id = (r, c) => r * COLS + c;
+
+  // Randomized depth-first carving produces a perfect maze.
+  function generate(rand) {
+    open = new Array(ROWS * COLS).fill(0);
+    const seen = new Set([0]);
+    const stack = [{ r: 0, c: 0 }];
+    while (stack.length) {
+      const { r, c } = stack[stack.length - 1];
+      const options = [];
+      DIRS.forEach((d, i) => {
+        const nr = r + d.dr, nc = c + d.dc;
+        if (inside(nr, nc) && !seen.has(id(nr, nc))) options.push(i);
+      });
+      if (!options.length) { stack.pop(); continue; }
+      const i = options[Math.floor(rand() * options.length)];
+      const nr = r + DIRS[i].dr, nc = c + DIRS[i].dc;
+      open[id(r, c)] |= 1 << i;
+      open[id(nr, nc)] |= 1 << DIRS[i].opp;
+      seen.add(id(nr, nc));
+      stack.push({ r: nr, c: nc });
+    }
+  }
+
+  function reset(seed) {
+    const s = Number.isFinite(seed) ? seed : Math.floor(Math.random() * 4294967296);
+    const rand = rng(s);
+    generate(rand);
+    // Exit is somewhere in the far half of the grid.
+    do {
+      exit = { r: Math.floor(rand() * ROWS), c: Math.floor(rand() * COLS) };
+    } while (exit.r + exit.c < (ROWS + COLS) / 2);
+
+    bots = [];
+    for (let i = 0; i < BOTS; i++) {
+      const bot = {
+        id: i,
+        color: `hsl(${i * 15}, 85%, ${i % 2 ? 38 : 52}%)`,
+        path: [{ r: 0, c: 0 }],
+        deadEnds: [],
+        finishTick: null
+      };
+      // Private memory, hidden from enumeration.
+      Object.defineProperties(bot, {
+        rand: { value: rng(Math.floor(rand() * 4294967296)) },
+        stack: { value: [{ r: 0, c: 0 }] },
+        visited: { value: new Set([0]) },
+        prev: { value: { r: 0, c: 0 }, writable: true }
+      });
+      bots.push(bot);
+    }
+    elapsed = 0;
+    completed = 0;
+    acc = 0;
+    setRunning(true);
+    draw(1);
+  }
+
+  // A bot only senses the passages of the cell it is standing in.
+  function move(bot) {
+    const here = bot.stack[bot.stack.length - 1];
+    bot.prev = here;
+    if (bot.finishTick !== null) return;
+    const mask = open[id(here.r, here.c)];
+    const options = [];
+    DIRS.forEach((d, i) => {
+      if (!(mask & (1 << i))) return;
+      const r = here.r + d.dr, c = here.c + d.dc;
+      if (!bot.visited.has(id(r, c))) options.push({ r, c });
+    });
+    let next;
+    if (options.length) {
+      next = options[Math.floor(bot.rand() * options.length)];
+      bot.visited.add(id(next.r, next.c));
+      bot.stack.push(next);
+    } else {
+      bot.deadEnds.push({ r: here.r, c: here.c });
+      bot.stack.pop();
+      next = bot.stack[bot.stack.length - 1];
+    }
+    bot.path.push({ r: next.r, c: next.c });
+    if (next.r === exit.r && next.c === exit.c) {
+      bot.finishTick = elapsed;
+      completed++;
+    }
+  }
+
+  function step() {
+    if (completed === BOTS) return false;
+    elapsed++;
+    bots.forEach(move);
+    return true;
+  }
+
+  function setRunning(value) {
+    running = value;
+    playBtn.textContent = value ? "Pause" : "Play";
+  }
+
+  function draw(alpha) {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    ctx.fillStyle = "#9be3a8";
+    ctx.fillRect(spawn.c * CELL + 3, spawn.r * CELL + 3, CELL - 6, CELL - 6);
+    ctx.fillStyle = "#ffcf3f";
+    ctx.fillRect(exit.c * CELL + 3, exit.r * CELL + 3, CELL - 6, CELL - 6);
+    ctx.fillStyle = "#3a2b00";
+    ctx.font = "bold 15px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("E", (exit.c + 0.5) * CELL, (exit.r + 0.5) * CELL);
+
+    ctx.strokeStyle = "#1d2433";
+    ctx.lineWidth = 3;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    const line = (x1, y1, x2, y2) => { ctx.moveTo(x1, y1); ctx.lineTo(x2, y2); };
+    for (let r = 0; r < ROWS; r++) {
+      for (let c = 0; c < COLS; c++) {
+        const m = open[id(r, c)], x = c * CELL, y = r * CELL;
+        if (!(m & 1)) line(x, y, x + CELL, y);
+        if (!(m & 8)) line(x, y, x, y + CELL);
+        if (r === ROWS - 1) line(x, y + CELL, x + CELL, y + CELL);
+        if (c === COLS - 1) line(x + CELL, y, x + CELL, y + CELL);
+      }
+    }
+    ctx.stroke();
+
+    bots.forEach((bot, i) => {
+      const cur = bot.path[bot.path.length - 1];
+      // Tiny fixed offsets keep overlapping bots distinguishable.
+      const ox = (i % 6 - 2.5) * 1.8, oy = (Math.floor(i / 6) - 1.5) * 2.6;
+      const x = (bot.prev.c + (cur.c - bot.prev.c) * alpha + 0.5) * CELL + ox;
+      const y = (bot.prev.r + (cur.r - bot.prev.r) * alpha + 0.5) * CELL + oy;
+      ctx.fillStyle = bot.color;
+      ctx.beginPath();
+      ctx.arc(x, y, 4.5, 0, Math.PI * 2);
+      ctx.fill();
+    });
+
+    timerEl.textContent = elapsed;
+    doneEl.textContent = `${completed} / ${BOTS}`;
+  }
+
+  function frame(now) {
+    const dt = last === null ? 0 : Math.min(now - last, 250);
+    last = now;
+    if (running) {
+      const interval = 1000 / Number(speedEl.value);
+      acc += dt;
+      // The tick in progress is animated before the next one begins.
+      while (acc >= interval) {
+        acc -= interval;
+        if (!step()) { acc = 0; break; }
+      }
+      const finishedAnimating = completed === BOTS && bots.every(b => b.finishTick < elapsed);
+      let alpha = Math.min(acc / interval, 1);
+      if (completed === BOTS && !finishedAnimating) {
+        // Let the final arrival glide into the exit.
+        acc += 0;
+        bots.tail = Math.min((bots.tail || 0) + dt / interval, 1);
+        alpha = bots.tail;
+      } else if (finishedAnimating) {
+        alpha = 1;
+      }
+      draw(alpha);
+    }
+    requestAnimationFrame(frame);
+  }
+
+  window.game = {
+    // Scripted stepping pauses autoplay so the resulting state stays put.
+    tick(n = 1) {
+      setRunning(false);
+      for (let i = 0; i < n; i++) if (!step()) break;
+      acc = 0;
+      draw(1);
+    },
+    reset,
+    get elapsed() { return elapsed; },
+    get size() { return { rows: ROWS, cols: COLS }; },
+    get spawn() { return { r: spawn.r, c: spawn.c }; },
+    get exit() { return { r: exit.r, c: exit.c }; },
+    get bots() { return bots; },
+    walls(r, c) {
+      const m = inside(r, c) ? open[id(r, c)] : 0;
+      return { n: !(m & 1), e: !(m & 2), s: !(m & 4), w: !(m & 8) };
+    }
+  };
+
+  playBtn.addEventListener("click", () => setRunning(!running));
+  document.getElementById("reset").addEventListener("click", () => reset());
+
+  reset();
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

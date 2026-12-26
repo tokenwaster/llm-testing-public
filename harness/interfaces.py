@@ -1,5 +1,6 @@
 
 import os
+from datetime import date
 
 import httpx
 import yaml
@@ -12,7 +13,7 @@ PRESETS = {
     "openrouter": {
         "kind": "openai", "base_url": "https://openrouter.ai/api/v1",
         "key_env": "OPENROUTER_API_KEY",
-        "note": "one key, every provider — pricing auto-filled from their catalog"},
+        "note": "Pricing uses an eligible standard endpoint when available."},
     "ollama-cloud": {
         "kind": "openai", "base_url": "https://ollama.com/v1",
         "key_env": "OLLAMA_API_KEY",
@@ -50,10 +51,8 @@ local: false
 stream: {stream}
 supports_tools: true
 max_tokens: {max_tokens}
-{cap_source}temperature: 0.2
-pricing: {{ input_per_mtok: {in_price}, output_per_mtok: {out_price} }}
-pricing_asof: {asof}
-enabled: {enabled}
+{cap_source}temperature: {temperature}
+{price_fields}enabled: {enabled}
 """
 
 
@@ -66,10 +65,7 @@ def load_interfaces() -> list[dict]:
 
 
 def save_interfaces(interfaces: list[dict]) -> None:
-    doc = ("# API interfaces for model discovery — managed on the /backend "
-           "page.\n# Keys live in .env (gitignored), never in this file.\n"
-           + yaml.safe_dump({"interfaces": interfaces},
-                            sort_keys=False, allow_unicode=True))
+    doc = yaml.safe_dump({"interfaces": interfaces}, sort_keys=False, allow_unicode=True)
     INTERFACES_FILE.write_text(doc, encoding="utf-8")
 
 
@@ -170,31 +166,60 @@ def endpoint_quants(model_id: str) -> dict[str, str]:
         return {}
 
 
-def endpoint_completion_cap(model_id: str) -> int | None:
+def _endpoint_limits(model_id: str) -> tuple[int | None, bool]:
+    """Choose the largest advertised output budget up to the cloud limit."""
     try:
         r = httpx.get(f"https://openrouter.ai/api/v1/models/{model_id}/endpoints",
                       timeout=15)
-        if r.status_code != 200:
-            return None
-        caps = [e.get("max_completion_tokens")
-                for e in (r.json().get("data") or {}).get("endpoints", [])]
-        caps = [int(c) for c in caps if c]
-        return min(caps) if caps else None
+        r.raise_for_status()
+        endpoints = (r.json().get("data") or {}).get("endpoints") or []
+        return _limits(endpoints)
     except (httpx.HTTPError, ValueError, TypeError):
-        return None
+        return None, False
+
+
+def _limits(endpoints):
+    routes = [(int(e.get("max_completion_tokens") or 0), e) for e in endpoints
+              if e.get("status", 0) == 0 and e.get("service_tier") in (None, "", "standard")]
+    highest = max((cap for cap, _ in routes if cap > 0), default=None)
+    budget = min(config.CLOUD_MAX_TOKENS, highest) if highest else None
+    temperature = any("temperature" in (e.get("supported_parameters") or [])
+                      for cap, e in routes if budget is None or cap >= budget)
+    return budget, temperature
 
 
 def add_api_model(iface: dict, model_id: str,
                   in_price: float = 0.0, out_price: float = 0.0,
                   progress=print, enabled: bool = True,
                   name: str | None = None):
-    from .discover import _slug
-    name = _slug(name or model_id)
+    from .discover import _slug, registration_name, same_route
+    from .registry import load_models
+    models = load_models(config.MODELS_DIR, include_disabled=True)
+    if not name:
+        existing = next((m for m in models if m.model == model_id
+                         and same_route(m, iface["base_url"], local=False)), None)
+        if existing:
+            progress(f"  = {existing.name}  (already registered, untouched)")
+            return None
+        name = registration_name(model_id, models, "cloud")
+    else:
+        name = _slug(name)
+        if not name or name.startswith((".", "_")):
+            raise ValueError("Invalid model name")
+        if any(m.name.casefold() == name.casefold() for m in models):
+            progress(f"  = {name}  (already registered, untouched)")
+            return None
     path = config.MODELS_DIR / f"{name}.yaml"
     if path.exists():
         progress(f"  = {name}  (already registered, untouched)")
         return None
-    if not in_price and not out_price:
+    router = (iface.get("base_url") or "").rstrip("/") == "https://openrouter.ai/api/v1"
+    automatic = not in_price and not out_price
+    direct = {"https://api.openai.com/v1": "codex-cli",
+              "https://api.anthropic.com": "claude-cli"}.get((iface.get("base_url") or "").rstrip("/"))
+    reference = next((m for m in models if direct and m.provider == direct
+                      and m.model == model_id and m.pricing_set), None)
+    if automatic and not router and not direct:
         try:
             hit = next((e for e in list_remote_models(iface)
                         if e.get("id") == model_id), None)
@@ -206,22 +231,64 @@ def add_api_model(iface: dict, model_id: str,
             pass
     kind = iface.get("kind") or "openai"
     max_tokens, cap_source = config.CLOUD_MAX_TOKENS, ""
-    if "openrouter.ai" in (iface.get("base_url") or ""):
-        cap = endpoint_completion_cap(model_id)
+    temperature = "null" if direct else "0.2"
+    if router:
+        if automatic:
+            from .prices import endpoint_url, endpoints, quote
+            from .registry import Model
+            try:
+                response = httpx.get(endpoint_url(model_id), timeout=15)
+                response.raise_for_status()
+                routes = endpoints(model_id, response.json().get("data"))
+            except (httpx.HTTPError, ValueError, AttributeError):
+                routes = []
+            cap, supports_temperature = _limits(routes)
+        else:
+            cap, supports_temperature = _endpoint_limits(model_id)
+        if not supports_temperature:
+            temperature = "null"
         if cap and cap < max_tokens:
             max_tokens = cap
             cap_source = (f"max_tokens_cap_source: https://openrouter.ai/api/v1/"
                           f"models/{model_id}/endpoints\n")
-            progress(f"    completion cap {cap:,} (lowest provider endpoint)")
-    path.write_text(API_MODEL_TEMPLATE.format(
-        max_tokens=max_tokens, cap_source=cap_source,
+            progress(f"    completion cap {cap:,} (highest advertised endpoint limit)")
+    price_fields = f"pricing: {{ input_per_mtok: {in_price or 0}, output_per_mtok: {out_price or 0} }}\n"
+    if direct and automatic:
+        if reference:
+            line = yaml.safe_dump(reference.pricing, default_flow_style=True, sort_keys=False, width=1000).strip()
+            price_fields = f"pricing: {line}\n"
+            progress(f"    API rates from the exact model match {reference.name}")
+        else:
+            price_fields = ""
+            progress("    price unavailable. Set verified API rates on Backend before testing.")
+    if router and automatic:
+        model = Model(name=name, model=model_id, provider="openai", base_url=iface["base_url"],
+                      temperature=None if temperature == "null" else 0.2, max_tokens=max_tokens)
+        result = quote(model, routes)
+        if result:
+            tag, rates = result
+            line = yaml.safe_dump(rates, default_flow_style=True, sort_keys=False, width=1000).strip()
+            price_fields = f'pricing: {line}\npricing_endpoint: "{tag}"\n'
+            progress(f"    estimated rates from {tag} for {max_tokens:,} output tokens")
+        else:
+            price_fields = ""
+            progress("    no verified endpoint price available")
+    if price_fields:
+        asof = date.today().isoformat()
+        if direct and automatic and reference:
+            source = yaml.safe_load((config.MODELS_DIR / reference.source_file).read_bytes())
+            asof = source.get("pricing_asof")
+        if asof:
+            price_fields += f"pricing_asof: {asof}\n"
+    content = API_MODEL_TEMPLATE.format(
+        max_tokens=max_tokens, cap_source=cap_source, temperature=temperature,
         interface=iface.get("name", "?"), name=name,
         provider="anthropic" if kind == "anthropic" else "openai",
         base_url=iface.get("base_url", ""), model_id=model_id,
         key_env=iface.get("key_env") or "null",
         stream="true" if kind != "anthropic" else "false",
-        in_price=in_price or 0, out_price=out_price or 0,
-        asof=__import__("datetime").date.today().isoformat(),
-        enabled=str(enabled).lower()), encoding="utf-8")
+        price_fields=price_fields, enabled=str(enabled).lower())
+    with path.open("x", encoding="utf-8") as stream:
+        stream.write(content)
     progress(f"  + {name}  ({model_id} via {iface.get('name')})")
     return path

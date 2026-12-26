@@ -5,6 +5,21 @@ import threading
 import time
 
 
+def available_ram_mib():
+    import ctypes
+    import sys
+    if sys.platform != "win32":
+        return None
+    class MemoryStatus(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_uint32), ("load", ctypes.c_uint32),
+                    ("total", ctypes.c_uint64), ("available", ctypes.c_uint64),
+                    ("remaining", ctypes.c_uint64 * 5)]
+    status = MemoryStatus()
+    status.length = ctypes.sizeof(status)
+    if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        return status.available // 2**20
+
+
 class GpuSampler:
     def __init__(self, interval_s: float = 2.0):
         self.interval = interval_s
@@ -17,7 +32,7 @@ class GpuSampler:
     def available() -> bool:
         return shutil.which("nvidia-smi") is not None
 
-    def _sample_once(self) -> None:
+    def _sample_once(self) -> int | None:
         try:
             out = subprocess.run(
                 ["nvidia-smi", "--query-gpu=memory.used,power.draw",
@@ -27,9 +42,15 @@ class GpuSampler:
                 return
             first = out.stdout.strip().splitlines()[0]
             mem_s, power_s = (x.strip() for x in first.split(",", 1))
-            self._samples.append((float(mem_s), float(power_s)))
+            sample = float(mem_s), float(power_s)
+            if all(0 <= x < float("inf") for x in sample):
+                self._samples.append(sample)
+                return round(sample[0])
         except (OSError, subprocess.TimeoutExpired, ValueError):
             pass
+
+    def baseline(self):
+        return self._sample_once()
 
     def _loop(self) -> None:
         while not self._stop.wait(self.interval):
@@ -40,6 +61,16 @@ class GpuSampler:
         self._sample_once()
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
+
+    def mark(self) -> int:
+        return len(self._samples)
+
+    def window(self, start: int) -> dict | None:
+        vram = [mem for mem, _ in self._samples[start:]]
+        if not vram:
+            return None
+        return {"vram_peak_mb": round(max(vram)), "vram_avg_mb": round(sum(vram) / len(vram)),
+                "n_samples": len(vram)}
 
     def stop(self) -> dict | None:
         self._stop.set()

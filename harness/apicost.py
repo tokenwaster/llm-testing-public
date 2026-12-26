@@ -323,6 +323,34 @@ def requests_in(metrics: dict) -> int:
             * max(1, metrics.get("n_attempts") or 1))
 
 
+def cli_usage_estimate(rows, model):
+    """Price CLI usage at registered API rates. A repeated task contributes its mean."""
+    if not model or not model.is_cli or not model.pricing_set:
+        return None
+    if any(model.pricing.get(k) is None for k in ("input_per_mtok", "output_per_mtok")):
+        return None
+    total = 0.0
+    known = missing = 0
+    for row in rows:
+        attempts = row.get("attempts") or [row]
+        repeats = row.get("n_runs") or 1
+        subtotal = 0.0
+        for attempt in attempts:
+            tin = attempt.get("tokens_in")
+            tout = attempt.get("over_cap_tokens") or attempt.get("tokens_out")
+            read = attempt.get("cache_read_tokens") or 0
+            write = attempt.get("cache_write_tokens") or 0
+            if (tin is None or tout is None or min(tin, tout, read, write) < 0
+                    or read + write > tin or (read and model.pricing.get("cache_read_per_mtok") is None)
+                    or (write and model.pricing.get("cache_write_per_mtok") is None)):
+                missing += 1
+                continue
+            subtotal += model.cost_usd(tin, tout, read, write)
+            known += 1
+        total += subtotal / repeats
+    return {"usd": total, "known": known, "missing": missing} if known else None
+
+
 def api_equivalent(metrics: dict, model) -> dict | None:
     if avenue_of(model) != "cli":
         return None

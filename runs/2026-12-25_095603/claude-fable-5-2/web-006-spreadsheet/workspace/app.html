@@ -1,0 +1,539 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Mini Spreadsheet</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    font-family: Arial, Helvetica, sans-serif;
+    font-size: 14px;
+    background: #f3f4f6;
+    color: #1f2937;
+  }
+  #app {
+    min-width: 900px;
+    min-height: 480px;
+    width: 900px;
+    margin: 12px;
+    padding: 12px;
+    background: #ffffff;
+    border: 1px solid #cbd5e1;
+    border-radius: 6px;
+  }
+  #toolbar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 10px;
+  }
+  #toolbar h1 {
+    font-size: 16px;
+    margin: 0 8px 0 0;
+  }
+  #status {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    border: 1px solid #cbd5e1;
+    border-radius: 4px;
+    height: 28px;
+    overflow: hidden;
+    background: #f8fafc;
+  }
+  #active-name {
+    width: 48px;
+    text-align: center;
+    font-weight: bold;
+    border-right: 1px solid #cbd5e1;
+    line-height: 28px;
+    background: #e2e8f0;
+  }
+  #active-raw {
+    padding: 0 8px;
+    font-family: Consolas, Menlo, monospace;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  #export {
+    height: 28px;
+    padding: 0 14px;
+    border: 1px solid #2563eb;
+    background: #2563eb;
+    color: #fff;
+    border-radius: 4px;
+    cursor: pointer;
+    font-size: 14px;
+  }
+  #export:hover { background: #1d4ed8; }
+  #export:active { background: #1e40af; }
+  table#grid {
+    border-collapse: collapse;
+    table-layout: fixed;
+  }
+  #grid th {
+    background: #e5e7eb;
+    border: 1px solid #9ca3af;
+    font-weight: bold;
+    text-align: center;
+    height: 26px;
+    user-select: none;
+  }
+  #grid th.rowhead, #grid th.corner { width: 40px; }
+  #grid th.colhead { width: 82px; }
+  #grid td {
+    border: 1px solid #cbd5e1;
+    padding: 0;
+    width: 82px;
+    height: 26px;
+  }
+  #grid td input {
+    display: block;
+    width: 100%;
+    height: 26px;
+    border: 0;
+    margin: 0;
+    padding: 0 5px;
+    font-size: 13px;
+    font-family: Arial, Helvetica, sans-serif;
+    background: #fff;
+    color: #111827;
+    outline: none;
+  }
+  #grid td input.num { text-align: right; }
+  #grid td input.text { text-align: left; }
+  #grid td input.err { text-align: center; color: #b91c1c; background: #fef2f2; }
+  #grid td input:focus {
+    outline: 2px solid #2563eb;
+    outline-offset: -2px;
+    text-align: left;
+    color: #111827;
+    background: #eff6ff;
+    font-family: Consolas, Menlo, monospace;
+  }
+  #csv-wrap { margin-top: 12px; }
+  #csv-wrap label { display: block; font-weight: bold; margin-bottom: 4px; }
+  #csv {
+    display: block;
+    width: 100%;
+    height: 120px;
+    font-family: Consolas, Menlo, monospace;
+    font-size: 12px;
+    border: 1px solid #cbd5e1;
+    border-radius: 4px;
+    padding: 6px;
+    resize: vertical;
+  }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="toolbar">
+    <h1>Mini Spreadsheet</h1>
+    <div id="status" title="Selected cell and its raw contents">
+      <span id="active-name">A1</span>
+      <span id="active-raw"></span>
+    </div>
+    <button id="export" type="button">Export CSV</button>
+  </div>
+  <table id="grid" aria-label="Spreadsheet"></table>
+  <div id="csv-wrap">
+    <label for="csv">CSV output (computed values)</label>
+    <textarea id="csv" spellcheck="false" placeholder="Click “Export CSV” to write the grid here."></textarea>
+  </div>
+</div>
+<script>
+(function () {
+  "use strict";
+
+  var COLS = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J"];
+  var ROWS = 10;
+  var NUM_RE = /^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
+  var CELL_RE = /^[A-J](10|[1-9])$/;
+
+  var ids = [];
+  var raw = {};       // id -> raw text
+  var display = {};   // id -> displayed (computed) string
+  var kind = {};      // id -> 'num' | 'text' | 'err'
+  var inputs = {};    // id -> <input>
+  var editing = null; // id of cell currently being edited
+  var activeId = "A1";
+
+  var nameEl = document.getElementById("active-name");
+  var rawEl = document.getElementById("active-raw");
+
+  /* ---------- Build grid ---------- */
+  (function build() {
+    var table = document.getElementById("grid");
+    var thead = document.createElement("thead");
+    var hr = document.createElement("tr");
+    var corner = document.createElement("th");
+    corner.className = "corner";
+    hr.appendChild(corner);
+    COLS.forEach(function (c) {
+      var th = document.createElement("th");
+      th.className = "colhead";
+      th.scope = "col";
+      th.textContent = c;
+      hr.appendChild(th);
+    });
+    thead.appendChild(hr);
+    table.appendChild(thead);
+
+    var tbody = document.createElement("tbody");
+    for (var r = 1; r <= ROWS; r++) {
+      var tr = document.createElement("tr");
+      var th = document.createElement("th");
+      th.className = "rowhead";
+      th.scope = "row";
+      th.textContent = String(r);
+      tr.appendChild(th);
+      for (var c = 0; c < COLS.length; c++) {
+        var id = COLS[c] + r;
+        ids.push(id);
+        raw[id] = "";
+        display[id] = "";
+        kind[id] = "text";
+        var td = document.createElement("td");
+        var inp = document.createElement("input");
+        inp.type = "text";
+        inp.id = "cell-" + id;
+        inp.setAttribute("aria-label", id);
+        inp.setAttribute("autocomplete", "off");
+        inp.setAttribute("spellcheck", "false");
+        inp.className = "text";
+        inputs[id] = inp;
+        attach(id, inp);
+        td.appendChild(inp);
+        tr.appendChild(td);
+      }
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+  })();
+
+  /* ---------- Formula parsing ---------- */
+  function isFormula(s) {
+    return /^\s*=/.test(s);
+  }
+
+  function tokenize(s) {
+    var toks = [], i = 0, n = s.length, m, rest, c;
+    while (i < n) {
+      c = s.charAt(i);
+      if (/\s/.test(c)) { i++; continue; }
+      if ("+-*/()".indexOf(c) >= 0) { toks.push({ t: c }); i++; continue; }
+      rest = s.slice(i);
+      if ((m = /^(\d+\.?\d*|\.\d+)/.exec(rest))) {
+        toks.push({ t: "num", v: parseFloat(m[0]) });
+        i += m[0].length;
+        continue;
+      }
+      if ((m = /^\$?[A-Za-z]+\$?\d*/.exec(rest))) {
+        var name = m[0].replace(/\$/g, "").toUpperCase();
+        if (!CELL_RE.test(name)) throw "#ERR";
+        toks.push({ t: "ref", v: name });
+        i += m[0].length;
+        continue;
+      }
+      throw "#ERR";
+    }
+    return toks;
+  }
+
+  function parse(src) {
+    var toks = tokenize(src);
+    var pos = 0;
+    var deps = [];
+
+    function peek() { return pos < toks.length ? toks[pos].t : null; }
+
+    function expr() {
+      var left = term();
+      while (peek() === "+" || peek() === "-") {
+        var op = toks[pos++].t;
+        var right = term();
+        left = { t: "bin", op: op, l: left, r: right };
+      }
+      return left;
+    }
+    function term() {
+      var left = unary();
+      while (peek() === "*" || peek() === "/") {
+        var op = toks[pos++].t;
+        var right = unary();
+        left = { t: "bin", op: op, l: left, r: right };
+      }
+      return left;
+    }
+    function unary() {
+      if (peek() === "-") { pos++; return { t: "neg", e: unary() }; }
+      if (peek() === "+") { pos++; return { t: "pos", e: unary() }; }
+      return primary();
+    }
+    function primary() {
+      if (pos >= toks.length) throw "#ERR";
+      var tk = toks[pos++];
+      if (tk.t === "num") return { t: "num", v: tk.v };
+      if (tk.t === "ref") {
+        if (deps.indexOf(tk.v) < 0) deps.push(tk.v);
+        return { t: "ref", id: tk.v };
+      }
+      if (tk.t === "(") {
+        var e = expr();
+        if (peek() !== ")") throw "#ERR";
+        pos++;
+        return e;
+      }
+      throw "#ERR";
+    }
+
+    var ast = expr();
+    if (pos !== toks.length) throw "#ERR";
+    return { ast: ast, deps: deps };
+  }
+
+  function fmt(n) {
+    if (typeof n !== "number") return String(n);
+    if (!isFinite(n)) return "#ERR";
+    if (n === 0) return "0";
+    return String(Number(n.toPrecision(15)));
+  }
+
+  /* ---------- Recalculation ---------- */
+  function recalc() {
+    var parsed = {};
+    var memo = {};
+    var cyc = {};
+    var i, id;
+
+    for (i = 0; i < ids.length; i++) {
+      id = ids[i];
+      if (isFormula(raw[id])) {
+        try {
+          parsed[id] = parse(raw[id].replace(/^\s*=/, ""));
+        } catch (e) {
+          parsed[id] = { error: "#ERR" };
+        }
+      }
+    }
+
+    // A cell is in a cycle if it can reach itself through its dependencies.
+    for (i = 0; i < ids.length; i++) {
+      id = ids[i];
+      var p = parsed[id];
+      if (!p || p.error) continue;
+      var seen = {};
+      var stack = p.deps.slice();
+      while (stack.length) {
+        var d = stack.pop();
+        if (d === id) { cyc[id] = true; break; }
+        if (seen[d]) continue;
+        seen[d] = true;
+        var q = parsed[d];
+        if (q && !q.error) {
+          for (var k = 0; k < q.deps.length; k++) stack.push(q.deps[k]);
+        }
+      }
+    }
+
+    function num(v) {
+      if (typeof v !== "number") throw "#ERR";
+      return v;
+    }
+
+    function ev(node) {
+      switch (node.t) {
+        case "num": return node.v;
+        case "ref":
+          var r = value(node.id);
+          if (r.err) throw r.err;
+          return r.v;
+        case "neg": return -num(ev(node.e));
+        case "pos": return num(ev(node.e));
+        case "bin":
+          var a = num(ev(node.l));
+          var b = num(ev(node.r));
+          var out;
+          if (node.op === "+") out = a + b;
+          else if (node.op === "-") out = a - b;
+          else if (node.op === "*") out = a * b;
+          else {
+            if (b === 0) throw "#ERR";
+            out = a / b;
+          }
+          if (!isFinite(out)) throw "#ERR";
+          return out;
+      }
+      throw "#ERR";
+    }
+
+    function value(cid) {
+      if (Object.prototype.hasOwnProperty.call(memo, cid)) return memo[cid];
+      var r = raw[cid], res, t;
+      if (isFormula(r)) {
+        var p = parsed[cid];
+        if (p.error) res = { err: "#ERR" };
+        else if (cyc[cid]) res = { err: "#CYCLE" };
+        else {
+          try {
+            res = { v: ev(p.ast) };
+          } catch (e) {
+            res = { err: (e === "#CYCLE") ? "#CYCLE" : "#ERR" };
+          }
+        }
+      } else {
+        t = r.trim();
+        if (t === "") res = { v: 0, empty: true };
+        else if (NUM_RE.test(t) && isFinite(Number(t))) res = { v: Number(t) };
+        else res = { v: r };
+      }
+      memo[cid] = res;
+      return res;
+    }
+
+    for (i = 0; i < ids.length; i++) {
+      id = ids[i];
+      var res = value(id);
+      if (isFormula(raw[id])) {
+        if (res.err) { display[id] = res.err; kind[id] = "err"; }
+        else if (typeof res.v === "number") {
+          display[id] = fmt(res.v);
+          kind[id] = display[id] === "#ERR" ? "err" : "num";
+        } else { display[id] = String(res.v); kind[id] = "text"; }
+      } else {
+        display[id] = raw[id];
+        kind[id] = (!res.empty && typeof res.v === "number") ? "num" : "text";
+      }
+    }
+  }
+
+  /* ---------- Rendering ---------- */
+  function render() {
+    for (var i = 0; i < ids.length; i++) {
+      var id = ids[i];
+      var el = inputs[id];
+      if (id !== editing) {
+        if (el.value !== display[id]) el.value = display[id];
+      }
+      if (el.className !== kind[id]) el.className = kind[id];
+      el.title = raw[id] === "" ? id : id + ": " + raw[id];
+    }
+    nameEl.textContent = activeId;
+    rawEl.textContent = raw[activeId];
+  }
+
+  /* ---------- Editing ---------- */
+  function commitFromInput(id) {
+    var el = inputs[id];
+    if (editing === id || el.value !== display[id]) {
+      raw[id] = el.value;
+      recalc();
+    }
+  }
+
+  function finish(id) {
+    commitFromInput(id);
+    if (editing === id) editing = null;
+    render();
+  }
+
+  function neighbor(id, dRow) {
+    var col = id.charAt(0);
+    var row = parseInt(id.slice(1), 10) + dRow;
+    if (row < 1 || row > ROWS) return null;
+    return col + row;
+  }
+
+  function attach(id, el) {
+    el.addEventListener("focus", function () {
+      editing = id;
+      activeId = id;
+      el.value = raw[id];
+      nameEl.textContent = id;
+      rawEl.textContent = raw[id];
+    });
+    el.addEventListener("blur", function () {
+      finish(id);
+    });
+    el.addEventListener("change", function () {
+      commitFromInput(id);
+      render();
+    });
+    el.addEventListener("keydown", function (ev) {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        finish(id);
+        el.blur();
+      } else if (ev.key === "Escape") {
+        ev.preventDefault();
+        el.value = raw[id];
+        finish(id);
+        el.blur();
+      } else if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
+        var n = neighbor(id, ev.key === "ArrowDown" ? 1 : -1);
+        if (n) {
+          ev.preventDefault();
+          inputs[n].focus();
+        }
+      }
+    });
+  }
+
+  /* ---------- CSV export ---------- */
+  function csvEscape(s) {
+    s = String(s);
+    if (/[",\r\n]/.test(s)) return '"' + s.replace(/"/g, '""') + '"';
+    return s;
+  }
+
+  function exportCsv() {
+    // Make sure any in-progress edit is committed before exporting.
+    if (editing) { commitFromInput(editing); render(); }
+    var lines = [];
+    for (var r = 1; r <= ROWS; r++) {
+      var row = [];
+      for (var c = 0; c < COLS.length; c++) {
+        row.push(csvEscape(display[COLS[c] + r]));
+      }
+      lines.push(row.join(","));
+    }
+    document.getElementById("csv").value = lines.join("\n");
+  }
+
+  document.getElementById("export").addEventListener("click", exportCsv);
+
+  /* ---------- Scripting API ---------- */
+  function norm(id) {
+    return String(id).trim().toUpperCase().replace(/^CELL-/, "");
+  }
+
+  window.sheet = {
+    set: function (id, text) {
+      id = norm(id);
+      if (!Object.prototype.hasOwnProperty.call(raw, id)) {
+        throw new Error("Unknown cell: " + id);
+      }
+      raw[id] = (text === null || text === undefined) ? "" : String(text);
+      recalc();
+      if (editing === id) inputs[id].value = raw[id];
+      render();
+    },
+    get: function (id) {
+      id = norm(id);
+      return Object.prototype.hasOwnProperty.call(display, id) ? display[id] : undefined;
+    },
+    raw: function (id) {
+      id = norm(id);
+      return Object.prototype.hasOwnProperty.call(raw, id) ? raw[id] : undefined;
+    }
+  };
+
+  recalc();
+  render();
+})();
+</script>
+</body>
+</html>

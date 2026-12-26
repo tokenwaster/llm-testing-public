@@ -1,0 +1,548 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Maze Discovery</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    padding: 20px;
+    display: flex;
+    justify-content: center;
+    background: #0b1020;
+    color: #e5edf8;
+    font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  main { width: min(760px, 100%); }
+  h1 { margin: 0 0 14px; font-size: 26px; letter-spacing: .02em; }
+  .hud {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-bottom: 14px;
+  }
+  .stat {
+    padding: 9px 13px;
+    border: 1px solid #293b55;
+    border-radius: 9px;
+    background: #131e31;
+    font-variant-numeric: tabular-nums;
+  }
+  #completed, #timer { color: #8be9c0; font-weight: 700; }
+  #maze {
+    width: min(720px, 100%);
+    min-width: 400px;
+    overflow: hidden;
+    border: 1px solid #344a68;
+    border-radius: 12px;
+    background: #101a2b;
+    box-shadow: 0 12px 35px rgba(0, 0, 0, .28);
+  }
+  #board { display: block; width: 100%; height: auto; }
+  .controls { display: flex; gap: 10px; margin-top: 14px; }
+  button {
+    padding: 9px 15px;
+    border: 1px solid #46617f;
+    border-radius: 8px;
+    background: #1d3049;
+    color: #f2f7ff;
+    font: inherit;
+    cursor: pointer;
+  }
+  button:hover:not(:disabled) { background: #29445f; }
+  button:disabled { cursor: default; opacity: .55; }
+  #status { min-height: 1.4em; color: #a9b9ce; font-size: 14px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Maze Discovery</h1>
+  <div class="hud">
+    <div class="stat">Completed <span id="completed">0</span> / 24</div>
+    <div class="stat">Timer <span id="timer">0</span> ticks</div>
+  </div>
+  <div id="maze">
+    <canvas id="board" width="720" height="720" aria-label="Generated maze with exploring bots"></canvas>
+  </div>
+  <div class="controls">
+    <button id="reset" type="button">Reset maze</button>
+    <button id="run" type="button">Run bots</button>
+  </div>
+  <p id="status">Ready</p>
+</main>
+<script>
+(() => {
+  'use strict';
+
+  const ROWS = 18;
+  const COLS = 18;
+  const BOT_COUNT = 24;
+  const DIRS = [
+    { name: 'n', dr: -1, dc: 0, opposite: 's' },
+    { name: 'e', dr: 0, dc: 1, opposite: 'w' },
+    { name: 's', dr: 1, dc: 0, opposite: 'n' },
+    { name: 'w', dr: 0, dc: -1, opposite: 'e' }
+  ];
+
+  const canvas = document.getElementById('board');
+  const ctx = canvas.getContext('2d');
+  const completedEl = document.getElementById('completed');
+  const timerEl = document.getElementById('timer');
+  const resetButton = document.getElementById('reset');
+  const runButton = document.getElementById('run');
+  const statusEl = document.getElementById('status');
+
+  let grid = null;
+  let spawn = { r: 0, c: 0 };
+  let exitCell = { r: ROWS - 1, c: COLS - 1 };
+  let botStates = [];
+  let visuals = [];
+  let elapsed = 0;
+  let completed = 0;
+  let discoveredExit = false;
+  let autoInterval = null;
+
+  // Public bot objects stay live while exposing only the specified data.
+  const publicBots = Array.from({ length: BOT_COUNT }, (_, i) => ({
+    get path() { return botStates[i].path; },
+    get deadEnds() { return botStates[i].deadEnds; },
+    get finishTick() { return botStates[i].finishTick; }
+  }));
+
+  function key(r, c) {
+    return r * COLS + c;
+  }
+
+  function inBounds(r, c) {
+    return Number.isInteger(r) && Number.isInteger(c) &&
+      r >= 0 && r < ROWS && c >= 0 && c < COLS;
+  }
+
+  function clock() {
+    return typeof performance !== 'undefined' && typeof performance.now === 'function'
+      ? performance.now()
+      : Date.now();
+  }
+
+  function mulberry32(a) {
+    return function () {
+      a |= 0;
+      a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  // Randomized depth-first spanning-tree generation: every cell is connected,
+  // and there are exactly rows*cols-1 open passages (a perfect maze).
+  function makeMaze(rng) {
+    const g = Array.from({ length: ROWS }, () =>
+      Array.from({ length: COLS }, () => ({ n: true, e: true, s: true, w: true }))
+    );
+    const seen = new Set();
+    const start = {
+      r: Math.floor(rng() * ROWS),
+      c: Math.floor(rng() * COLS)
+    };
+    const stack = [start];
+    seen.add(key(start.r, start.c));
+
+    while (stack.length) {
+      const cur = stack[stack.length - 1];
+      const choices = [];
+
+      for (let d = 0; d < DIRS.length; d++) {
+        const dir = DIRS[d];
+        const nr = cur.r + dir.dr;
+        const nc = cur.c + dir.dc;
+        if (!inBounds(nr, nc)) continue;
+        if (!seen.has(key(nr, nc))) choices.push({ d, nr, nc });
+      }
+
+      if (!choices.length) {
+        stack.pop();
+        continue;
+      }
+
+      const pick = choices[Math.floor(rng() * choices.length)];
+      const dir = DIRS[pick.d];
+      g[cur.r][cur.c][dir.name] = false;
+      g[pick.nr][pick.nc][dir.opposite] = false;
+      seen.add(key(pick.nr, pick.nc));
+      stack.push({ r: pick.nr, c: pick.nc });
+    }
+
+    return g;
+  }
+
+  // A bot copies only its current cell's walls into its own memory.
+  function observe(bot) {
+    const r = bot.current.r;
+    const c = bot.current.c;
+    const cell = grid[r][c];
+    bot.known.set(key(r, c), {
+      n: !!cell.n,
+      e: !!cell.e,
+      s: !!cell.s,
+      w: !!cell.w
+    });
+  }
+
+  function updateHud() {
+    completedEl.textContent = String(completed);
+    timerEl.textContent = String(elapsed);
+
+    if (completed === BOT_COUNT) {
+      statusEl.textContent = 'All 24 bots discovered the exit.';
+      runButton.disabled = true;
+      runButton.textContent = 'Done';
+      return;
+    }
+
+    runButton.disabled = false;
+    if (autoInterval === null) runButton.textContent = 'Run bots';
+
+    if (elapsed === 0 && !discoveredExit) {
+      statusEl.textContent = 'Ready — press Run bots or use game.tick(n).';
+    } else if (discoveredExit) {
+      statusEl.textContent = 'Exit discovered — searching continues.';
+    } else {
+      statusEl.textContent = 'Searching — exit not yet discovered.';
+    }
+  }
+
+  function stopAuto() {
+    if (autoInterval !== null) {
+      clearInterval(autoInterval);
+      autoInterval = null;
+    }
+    runButton.textContent = completed === BOT_COUNT ? 'Done' : 'Run bots';
+  }
+
+  function initialize(seed) {
+    const hasSeed = seed !== undefined && seed !== null &&
+      String(seed).trim() !== '' && Number.isFinite(Number(seed));
+    const seedValue = hasSeed
+      ? (Number(seed) >>> 0)
+      : ((Math.random() * 4294967296) >>> 0);
+    const rng = mulberry32(seedValue);
+
+    grid = makeMaze(rng);
+
+    // Opposite corners keep the exit distinct and make discovery nontrivial.
+    const corners = [
+      { r: 0, c: 0 },
+      { r: 0, c: COLS - 1 },
+      { r: ROWS - 1, c: 0 },
+      { r: ROWS - 1, c: COLS - 1 }
+    ];
+    const spawnIndex = Math.floor(rng() * corners.length);
+    spawn = { ...corners[spawnIndex] };
+    exitCell = { ...corners[(spawnIndex + 2) % corners.length] };
+
+    elapsed = 0;
+    completed = 0;
+    discoveredExit = false;
+
+    const nextBots = [];
+    for (let i = 0; i < BOT_COUNT; i++) {
+      const start = { r: spawn.r, c: spawn.c };
+
+      // Seeded, bot-specific direction preferences.
+      let order = [0, 1, 2, 3];
+      const rotation = i % 4;
+      order = order.slice(rotation).concat(order.slice(0, rotation));
+      for (let j = order.length - 1; j > 0; j--) {
+        const k = Math.floor(rng() * (j + 1));
+        const tmp = order[j];
+        order[j] = order[k];
+        order[k] = tmp;
+      }
+
+      const bot = {
+        id: i,
+        color: `hsl(${i * (360 / BOT_COUNT)}, 85%, 65%)`,
+        current: { ...start },
+        order,
+        path: [{ ...start }],
+        deadEnds: [],
+        finishTick: null,
+        active: true,
+        visited: new Set([key(start.r, start.c)]),
+        dead: new Set(),
+        parent: new Map(),
+        known: new Map()
+      };
+      bot.parent.set(key(start.r, start.c), null);
+      nextBots.push(bot);
+    }
+
+    botStates = nextBots;
+    visuals = botStates.map(bot => ({
+      from: { r: bot.current.r, c: bot.current.c },
+      to: { r: bot.current.r, c: bot.current.c },
+      start: clock() - 1000
+    }));
+
+    updateHud();
+  }
+
+  function moveBot(bot, destination, now) {
+    const from = bot.current;
+    const visual = visuals[bot.id];
+
+    visual.from = { r: from.r, c: from.c };
+    bot.current = { r: destination.r, c: destination.c };
+    visual.to = { r: destination.r, c: destination.c };
+    visual.start = now;
+
+    bot.path.push({ r: destination.r, c: destination.c });
+    observe(bot);
+
+    if (bot.current.r === exitCell.r && bot.current.c === exitCell.c) {
+      bot.active = false;
+      bot.finishTick = elapsed;
+      completed += 1;
+      discoveredExit = true;
+    }
+  }
+
+  // Local DFS/Trémaux-style exploration. A forward move enters a previously
+  // unvisited cell; an exhausted cell is marked dead and backed out of.
+  function takeStep(bot, now) {
+    const here = { r: bot.current.r, c: bot.current.c };
+    const hereKey = key(here.r, here.c);
+    let known = bot.known.get(hereKey);
+
+    if (!known) {
+      observe(bot);
+      known = bot.known.get(hereKey);
+    }
+
+    let destination = null;
+    for (const directionIndex of bot.order) {
+      const dir = DIRS[directionIndex];
+      if (known[dir.name]) continue;
+
+      const nr = here.r + dir.dr;
+      const nc = here.c + dir.dc;
+      if (!inBounds(nr, nc)) continue;
+
+      const neighborKey = key(nr, nc);
+      if (bot.visited.has(neighborKey) || bot.dead.has(neighborKey)) continue;
+
+      destination = { r: nr, c: nc };
+      break;
+    }
+
+    if (destination) {
+      const destinationKey = key(destination.r, destination.c);
+      bot.parent.set(destinationKey, { r: here.r, c: here.c });
+      bot.visited.add(destinationKey);
+      moveBot(bot, destination, now);
+      return;
+    }
+
+    if (!bot.dead.has(hereKey)) {
+      bot.dead.add(hereKey);
+      bot.deadEnds.push({ r: here.r, c: here.c });
+    }
+
+    const parent = bot.parent.get(hereKey);
+    if (parent) moveBot(bot, parent, now);
+  }
+
+  function advance(n) {
+    let count = n === undefined ? 1 : Math.floor(Number(n));
+    if (!Number.isFinite(count) || count <= 0 || completed >= BOT_COUNT) return;
+
+    while (count > 0 && completed < BOT_COUNT) {
+      elapsed += 1;
+      const now = clock();
+
+      for (const bot of botStates) {
+        if (bot.active) takeStep(bot, now);
+      }
+
+      count -= 1;
+    }
+
+    updateHud();
+  }
+
+  function resetGame(seed) {
+    stopAuto();
+    initialize(seed);
+  }
+
+  function toggleAuto() {
+    if (autoInterval !== null) {
+      stopAuto();
+      return;
+    }
+    if (completed >= BOT_COUNT) return;
+
+    runButton.textContent = 'Pause';
+    autoInterval = setInterval(() => {
+      advance(1);
+      if (completed >= BOT_COUNT) stopAuto();
+    }, 120);
+  }
+
+  function render(now) {
+    if (grid) {
+      const time = typeof now === 'number' ? now : clock();
+      const cw = canvas.width / COLS;
+      const ch = canvas.height / ROWS;
+
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = '#0b1220';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      for (let r = 0; r < ROWS; r++) {
+        for (let c = 0; c < COLS; c++) {
+          ctx.fillStyle = (r + c) % 2 ? '#152238' : '#132035';
+          ctx.fillRect(c * cw, r * ch, cw + 0.5, ch + 0.5);
+        }
+      }
+
+      // The exit is revealed to the viewer only after a bot discovers it.
+      if (discoveredExit) {
+        ctx.fillStyle = 'rgba(80, 220, 130, 0.35)';
+        ctx.fillRect(exitCell.c * cw + 3, exitCell.r * ch + 3, cw - 6, ch - 6);
+        ctx.fillStyle = '#a7f3d0';
+        ctx.font = `bold ${Math.max(9, Math.floor(cw * 0.25))}px system-ui, sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('EXIT', (exitCell.c + 0.5) * cw, (exitCell.r + 0.5) * ch);
+      }
+
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.28)';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(spawn.c * cw + 5, spawn.r * ch + 5, cw - 10, ch - 10);
+
+      // Draw each internal wall once, plus the outer right and bottom borders.
+      ctx.strokeStyle = '#cbd5e1';
+      ctx.lineWidth = 2.5;
+      ctx.lineCap = 'square';
+      ctx.beginPath();
+      for (let r = 0; r < ROWS; r++) {
+        for (let c = 0; c < COLS; c++) {
+          const cell = grid[r][c];
+          const x = c * cw;
+          const y = r * ch;
+
+          if (cell.n) {
+            ctx.moveTo(x, y);
+            ctx.lineTo(x + cw, y);
+          }
+          if (cell.w) {
+            ctx.moveTo(x, y);
+            ctx.lineTo(x, y + ch);
+          }
+          if (c === COLS - 1 && cell.e) {
+            ctx.moveTo(x + cw, y);
+            ctx.lineTo(x + cw, y + ch);
+          }
+          if (r === ROWS - 1 && cell.s) {
+            ctx.moveTo(x, y + ch);
+            ctx.lineTo(x + cw, y + ch);
+          }
+        }
+      }
+      ctx.stroke();
+
+      const radius = Math.max(3.5, Math.min(cw, ch) * 0.13);
+      for (const bot of botStates) {
+        const visual = visuals[bot.id];
+        let t = (time - visual.start) / 90;
+        if (!Number.isFinite(t)) t = 1;
+        t = Math.max(0, Math.min(1, t));
+        const eased = t * t * (3 - 2 * t);
+
+        const rr = visual.from.r + (visual.to.r - visual.from.r) * eased;
+        const cc = visual.from.c + (visual.to.c - visual.from.c) * eased;
+        const x = (cc + 0.5) * cw;
+        const y = (rr + 0.5) * ch;
+
+        ctx.beginPath();
+        ctx.arc(x, y, radius, 0, Math.PI * 2);
+        ctx.fillStyle = bot.color;
+        ctx.fill();
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = '#08111f';
+        ctx.stroke();
+      }
+    }
+
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(render);
+    } else {
+      setTimeout(() => render(clock()), 16);
+    }
+  }
+
+  const api = {
+    tick(n) {
+      stopAuto();
+      advance(n);
+    },
+    reset(seed) {
+      resetGame(seed);
+    },
+    walls(r, c) {
+      if (!grid || !inBounds(r, c)) {
+        return { n: true, e: true, s: true, w: true };
+      }
+      const cell = grid[r][c];
+      return {
+        n: !!cell.n,
+        e: !!cell.e,
+        s: !!cell.s,
+        w: !!cell.w
+      };
+    }
+  };
+
+  Object.defineProperties(api, {
+    elapsed: {
+      enumerable: true,
+      get: () => elapsed
+    },
+    size: {
+      enumerable: true,
+      get: () => ({ rows: ROWS, cols: COLS })
+    },
+    spawn: {
+      enumerable: true,
+      get: () => ({ r: spawn.r, c: spawn.c })
+    },
+    exit: {
+      enumerable: true,
+      get: () => ({ r: exitCell.r, c: exitCell.c })
+    },
+    bots: {
+      enumerable: true,
+      get: () => publicBots
+    }
+  });
+
+  window.game = api;
+  resetButton.addEventListener('click', () => resetGame());
+  runButton.addEventListener('click', toggleAuto);
+  resetGame();
+
+  if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(render);
+  } else {
+    setTimeout(() => render(clock()), 16);
+  }
+})();
+</script>
+</body>
+</html>

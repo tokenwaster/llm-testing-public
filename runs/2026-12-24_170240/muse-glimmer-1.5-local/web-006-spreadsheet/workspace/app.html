@@ -1,0 +1,525 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mini Spreadsheet</title>
+<style>
+  html, body { margin: 0; padding: 0; }
+  body {
+    font-family: Arial, Helvetica, sans-serif;
+    background: #eef0f3;
+    color: #222;
+    padding: 16px;
+  }
+  #app {
+    width: 860px;
+    min-height: 620px;
+    margin: 0 auto;
+    background: #ffffff;
+    border: 1px solid #cccccc;
+    padding: 16px;
+    box-sizing: border-box;
+    box-shadow: 0 2px 8px rgba(0,0,0,0.10);
+  }
+  h1 { margin: 0 0 12px 0; font-size: 22px; }
+  #grid {
+    display: grid;
+    grid-template-columns: 44px repeat(10, 74px);
+    grid-auto-rows: 32px;
+    gap: 2px;
+    width: 804px;
+  }
+  .header {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #334155;
+    color: #ffffff;
+    font-weight: 700;
+    font-size: 14px;
+    border: 1px solid #334155;
+    box-sizing: border-box;
+  }
+  .header.corner { background: #1e293b; }
+  input.cell {
+    width: 100%;
+    height: 100%;
+    padding: 4px 6px;
+    border: 1px solid #b6c0cc;
+    font-size: 14px;
+    font-family: inherit;
+    box-sizing: border-box;
+    background: #ffffff;
+    text-align: left;
+  }
+  input.cell:focus {
+    outline: 2px solid #2563eb;
+    outline-offset: -2px;
+    background: #eff6ff;
+    border-color: #2563eb;
+  }
+  .controls { margin-top: 14px; }
+  button#export {
+    padding: 9px 18px;
+    font-size: 15px;
+    cursor: pointer;
+    background: #2563eb;
+    color: #ffffff;
+    border: 1px solid #1d4ed8;
+    border-radius: 4px;
+  }
+  button#export:hover { background: #1d4ed8; }
+  #csv {
+    margin-top: 12px;
+    width: 804px;
+    min-height: 180px;
+    height: 180px;
+    font-family: ui-monospace, Menlo, Consolas, monospace;
+    font-size: 13px;
+    padding: 8px;
+    box-sizing: border-box;
+    background: #f8fafc;
+    border: 1px solid #b6c0cc;
+    display: block;
+  }
+</style>
+</head>
+<body>
+<div id="app">
+  <h1>Mini Spreadsheet</h1>
+  <div id="grid" role="grid" aria-label="Spreadsheet grid"></div>
+  <div class="controls">
+    <button id="export" type="button">Export CSV</button>
+  </div>
+  <textarea id="csv" rows="11" cols="80" readonly></textarea>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  var COLS = ['A','B','C','D','E','F','G','H','I','J'];
+  var ROWS = [1,2,3,4,5,6,7,8,9,10];
+  var ALL_ADDRS = [];
+  var r, c, addr;
+  for (r = 0; r < ROWS.length; r++) {
+    for (c = 0; c < COLS.length; c++) {
+      ALL_ADDRS.push(COLS[c] + ROWS[r]);
+    }
+  }
+
+  var NUMBER_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+  var rawStore = {};
+  ALL_ADDRS.forEach(function (a) { rawStore[a] = ''; });
+
+  var cellInputs = {};
+  var editingAddr = null;
+  var computedCache = {};
+
+  function normalizeAddr(a) {
+    if (typeof a !== 'string') return null;
+    var n = a.trim().toUpperCase();
+    return /^[A-J](10|[1-9])$/.test(n) ? n : null;
+  }
+
+  function formatNumber(n) {
+    if (typeof n !== 'number' || isNaN(n) || !isFinite(n)) return '#ERR';
+    if (Object.is(n, -0)) n = 0;
+    if (Number.isInteger(n)) return String(n);
+    if (Math.abs(n) < 1e12) {
+      var rounded = Math.round(n * 1e10) / 1e10;
+      if (Object.is(rounded, -0)) return '0';
+      return String(rounded);
+    }
+    return String(n);
+  }
+
+  function makeSheetError(display) {
+    var e = new Error(display);
+    e.isSheetError = true;
+    e.display = display;
+    return e;
+  }
+
+  function tokenize(expr) {
+    var tokens = [];
+    var i = 0;
+    while (i < expr.length) {
+      var ch = expr[i];
+      if (/\s/.test(ch)) { i++; continue; }
+      if (/[0-9]/.test(ch) || ch === '.') {
+        var rest = expr.slice(i);
+        var m = /^(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?/.exec(rest);
+        if (!m) throw new Error('Invalid number');
+        tokens.push({ type: 'number', value: parseFloat(m[0]) });
+        i += m[0].length;
+        continue;
+      }
+      if (/[A-Za-z]/.test(ch)) {
+        var j = i;
+        while (j < expr.length && /[A-Za-z]/.test(expr[j])) j++;
+        var letters = expr.slice(i, j);
+        var k = j;
+        while (k < expr.length && /[0-9]/.test(expr[k])) k++;
+        var digits = expr.slice(j, k);
+        if (letters.length === 1 &&
+            'ABCDEFGHIJ'.indexOf(letters.toUpperCase()) !== -1 &&
+            digits.length > 0) {
+          var rowNum = parseInt(digits, 10);
+          if (rowNum >= 1 && rowNum <= 10) {
+            tokens.push({ type: 'ref', addr: letters.toUpperCase() + rowNum });
+            i = k;
+            continue;
+          }
+        }
+        throw new Error('Invalid reference');
+      }
+      if (ch === '+' || ch === '-' || ch === '*' || ch === '/') {
+        tokens.push({ type: 'op', value: ch });
+        i++;
+        continue;
+      }
+      if (ch === '(') { tokens.push({ type: 'lparen' }); i++; continue; }
+      if (ch === ')') { tokens.push({ type: 'rparen' }); i++; continue; }
+      throw new Error('Invalid character');
+    }
+    return tokens;
+  }
+
+  function parseTokens(tokens) {
+    var pos = 0;
+    function peek() { return tokens[pos]; }
+    function consume() { return tokens[pos++]; }
+
+    function parseExpression() {
+      var left = parseTerm();
+      while (peek() && peek().type === 'op' && (peek().value === '+' || peek().value === '-')) {
+        var op = consume().value;
+        var right = parseTerm();
+        left = { kind: 'bin', op: op, left: left, right: right };
+      }
+      return left;
+    }
+    function parseTerm() {
+      var left = parseFactor();
+      while (peek() && peek().type === 'op' && (peek().value === '*' || peek().value === '/')) {
+        var op = consume().value;
+        var right = parseFactor();
+        left = { kind: 'bin', op: op, left: left, right: right };
+      }
+      return left;
+    }
+    function parseFactor() {
+      if (peek() && peek().type === 'op' && (peek().value === '+' || peek().value === '-')) {
+        var op = consume().value;
+        var operand = parseFactor();
+        return { kind: 'unary', op: op, operand: operand };
+      }
+      return parsePrimary();
+    }
+    function parsePrimary() {
+      var tok = peek();
+      if (!tok) throw new Error('Unexpected end');
+      if (tok.type === 'number') { consume(); return { kind: 'num', value: tok.value }; }
+      if (tok.type === 'ref') { consume(); return { kind: 'ref', addr: tok.addr }; }
+      if (tok.type === 'lparen') {
+        consume();
+        var expr = parseExpression();
+        if (!peek() || peek().type !== 'rparen') throw new Error('Missing )');
+        consume();
+        return expr;
+      }
+      throw new Error('Unexpected token');
+    }
+
+    var ast = parseExpression();
+    if (pos !== tokens.length) throw new Error('Trailing tokens');
+    return ast;
+  }
+
+  function collectRefs(node, out) {
+    if (!node) return;
+    if (node.kind === 'ref') out.push(node.addr);
+    else if (node.kind === 'bin') { collectRefs(node.left, out); collectRefs(node.right, out); }
+    else if (node.kind === 'unary') collectRefs(node.operand, out);
+  }
+
+  function evaluateAst(node, resolveRef) {
+    if (node.kind === 'num') return node.value;
+    if (node.kind === 'ref') return resolveRef(node.addr);
+    if (node.kind === 'unary') {
+      var v = evaluateAst(node.operand, resolveRef);
+      return node.op === '-' ? -v : v;
+    }
+    if (node.kind === 'bin') {
+      var left = evaluateAst(node.left, resolveRef);
+      var right = evaluateAst(node.right, resolveRef);
+      if (node.op === '+') return left + right;
+      if (node.op === '-') return left - right;
+      if (node.op === '*') return left * right;
+      if (node.op === '/') {
+        if (right === 0) throw makeSheetError('#ERR');
+        return left / right;
+      }
+    }
+    throw makeSheetError('#ERR');
+  }
+
+  function computeAll() {
+    var info = {};
+    ALL_ADDRS.forEach(function (a) {
+      var raw = rawStore[a];
+      if (raw === '') {
+        info[a] = { kind: 'empty', display: '' };
+      } else if (raw[0] !== '=') {
+        var trimmed = raw.trim();
+        if (NUMBER_RE.test(trimmed)) {
+          info[a] = { kind: 'plainNumber', numericValue: parseFloat(trimmed), display: raw };
+        } else {
+          info[a] = { kind: 'plainText', display: raw };
+        }
+      } else {
+        var expr = raw.slice(1);
+        if (expr.trim() === '') {
+          info[a] = { kind: 'error', display: '#ERR', error: '#ERR' };
+        } else {
+          try {
+            var tokens = tokenize(expr);
+            var ast = parseTokens(tokens);
+            info[a] = { kind: 'formula', ast: ast };
+          } catch (e) {
+            info[a] = { kind: 'error', display: '#ERR', error: '#ERR' };
+          }
+        }
+      }
+    });
+
+    var deps = {};
+    ALL_ADDRS.forEach(function (a) {
+      if (info[a].kind === 'formula') {
+        var arr = [];
+        collectRefs(info[a].ast, arr);
+        deps[a] = arr;
+      } else {
+        deps[a] = [];
+      }
+    });
+
+    var inCycle = new Set();
+    ALL_ADDRS.forEach(function (a) {
+      if (info[a].kind !== 'formula') return;
+      var visited = new Set();
+      var stack = deps[a].slice();
+      while (stack.length > 0) {
+        var cur = stack.pop();
+        if (cur === a) { inCycle.add(a); break; }
+        if (visited.has(cur)) continue;
+        visited.add(cur);
+        if (deps[cur]) {
+          for (var d = 0; d < deps[cur].length; d++) stack.push(deps[cur][d]);
+        }
+      }
+    });
+
+    var memo = {};
+    function evalAddr(a) {
+      if (memo[a]) return memo[a];
+      if (inCycle.has(a)) {
+        memo[a] = { display: '#CYCLE', kind: 'error', numericValue: null, error: '#CYCLE' };
+        return memo[a];
+      }
+      var inf = info[a];
+      if (inf.kind === 'empty') {
+        memo[a] = { display: '', kind: 'empty', numericValue: null, error: null };
+        return memo[a];
+      }
+      if (inf.kind === 'plainNumber') {
+        memo[a] = { display: inf.display, kind: 'number', numericValue: inf.numericValue, error: null };
+        return memo[a];
+      }
+      if (inf.kind === 'plainText') {
+        memo[a] = { display: inf.display, kind: 'text', numericValue: null, error: null };
+        return memo[a];
+      }
+      if (inf.kind === 'error') {
+        memo[a] = { display: '#ERR', kind: 'error', numericValue: null, error: '#ERR' };
+        return memo[a];
+      }
+      try {
+        var value = evaluateAst(inf.ast, function (refAddr) {
+          var refRes = evalAddr(refAddr);
+          if (refRes.kind === 'error') throw makeSheetError(refRes.error || '#ERR');
+          if (refRes.kind === 'empty') return 0;
+          if (refRes.kind === 'number') return refRes.numericValue;
+          if (refRes.kind === 'text') throw makeSheetError('#ERR');
+          throw makeSheetError('#ERR');
+        });
+        if (typeof value !== 'number' || isNaN(value) || !isFinite(value)) {
+          throw makeSheetError('#ERR');
+        }
+        memo[a] = { display: formatNumber(value), kind: 'number', numericValue: value, error: null };
+        return memo[a];
+      } catch (e) {
+        if (e && e.isSheetError) {
+          memo[a] = { display: e.display, kind: 'error', numericValue: null, error: e.display };
+        } else {
+          memo[a] = { display: '#ERR', kind: 'error', numericValue: null, error: '#ERR' };
+        }
+        return memo[a];
+      }
+    }
+
+    ALL_ADDRS.forEach(function (a) { evalAddr(a); });
+    return memo;
+  }
+
+  function getComputedDisplay(a) {
+    return computedCache[a] ? computedCache[a].display : '';
+  }
+
+  function render() {
+    computedCache = computeAll();
+    ALL_ADDRS.forEach(function (a) {
+      var el = cellInputs[a];
+      if (el) el.value = computedCache[a].display;
+    });
+  }
+
+  function commitValue(a, value) {
+    rawStore[a] = value;
+    render();
+  }
+
+  function onFocus(e) {
+    var a = e.currentTarget.dataset.addr;
+    editingAddr = a;
+    e.currentTarget.value = rawStore[a] || '';
+  }
+
+  function onBlur(e) {
+    var a = e.currentTarget.dataset.addr;
+    var v = e.currentTarget.value;
+    if (editingAddr === a) {
+      editingAddr = null;
+      commitValue(a, v);
+    } else if (v !== getComputedDisplay(a)) {
+      commitValue(a, v);
+    }
+  }
+
+  function onChange(e) {
+    var a = e.currentTarget.dataset.addr;
+    var v = e.currentTarget.value;
+    if (editingAddr === a) {
+      editingAddr = null;
+      commitValue(a, v);
+    } else if (v !== getComputedDisplay(a)) {
+      commitValue(a, v);
+    }
+  }
+
+  function onKeyDown(e) {
+    if (e.key === 'Enter' || e.keyCode === 13 || e.which === 13) {
+      e.preventDefault();
+      var a = e.currentTarget.dataset.addr;
+      var v = e.currentTarget.value;
+      editingAddr = null;
+      commitValue(a, v);
+      e.currentTarget.blur();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      editingAddr = null;
+      e.currentTarget.value = getComputedDisplay(e.currentTarget.dataset.addr);
+      e.currentTarget.blur();
+    }
+  }
+
+  function onInput(e) {
+    var input = e.currentTarget;
+    if (document.activeElement !== input) {
+      var a = input.dataset.addr;
+      var v = input.value;
+      if (v !== getComputedDisplay(a)) commitValue(a, v);
+    }
+  }
+
+  function escapeCsv(value) {
+    if (/[",\r\n]/.test(value)) {
+      return '"' + value.replace(/"/g, '""') + '"';
+    }
+    return value;
+  }
+
+  function onExport() {
+    computedCache = computeAll();
+    var lines = [];
+    for (var ri = 0; ri < ROWS.length; ri++) {
+      var parts = [];
+      for (var ci = 0; ci < COLS.length; ci++) {
+        parts.push(escapeCsv(computedCache[COLS[ci] + ROWS[ri]].display));
+      }
+      lines.push(parts.join(','));
+    }
+    document.getElementById('csv').value = lines.join('\n');
+  }
+
+  var gridEl = document.getElementById('grid');
+  function makeHeader(text, cls) {
+    var d = document.createElement('div');
+    d.className = 'header ' + cls;
+    d.textContent = text;
+    return d;
+  }
+  gridEl.appendChild(makeHeader('', 'corner'));
+  COLS.forEach(function (col) { gridEl.appendChild(makeHeader(col, 'col')); });
+
+  ROWS.forEach(function (row) {
+    gridEl.appendChild(makeHeader(String(row), 'row'));
+    COLS.forEach(function (col) {
+      var a = col + row;
+      var input = document.createElement('input');
+      input.type = 'text';
+      input.id = 'cell-' + a;
+      input.className = 'cell';
+      input.dataset.addr = a;
+      input.setAttribute('autocomplete', 'off');
+      input.setAttribute('spellcheck', 'false');
+      input.addEventListener('focus', onFocus);
+      input.addEventListener('blur', onBlur);
+      input.addEventListener('change', onChange);
+      input.addEventListener('keydown', onKeyDown);
+      input.addEventListener('input', onInput);
+      gridEl.appendChild(input);
+      cellInputs[a] = input;
+    });
+  });
+
+  document.getElementById('export').addEventListener('click', onExport);
+
+  window.sheet = {
+    set: function (a, value) {
+      var n = normalizeAddr(a);
+      if (!n) return;
+      rawStore[n] = (value === null || value === undefined) ? '' : String(value);
+      render();
+    },
+    get: function (a) {
+      var n = normalizeAddr(a);
+      if (!n) return '';
+      computedCache = computeAll();
+      return computedCache[n] ? computedCache[n].display : '';
+    },
+    raw: function (a) {
+      var n = normalizeAddr(a);
+      if (!n) return '';
+      return rawStore[n] || '';
+    }
+  };
+
+  render();
+})();
+</script>
+</body>
+</html>

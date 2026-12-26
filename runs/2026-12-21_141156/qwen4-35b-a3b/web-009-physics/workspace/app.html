@@ -1,0 +1,288 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Bouncing Ball Playground</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 16px;
+    padding: 28px 16px;
+    background:
+      radial-gradient(1200px 600px at 50% -10%, rgba(94, 234, 212, 0.07), transparent 60%),
+      radial-gradient(900px 500px at 80% 110%, rgba(167, 139, 250, 0.08), transparent 60%),
+      #070a12;
+    color: #e6eaf6;
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    user-select: none;
+  }
+  h1 {
+    margin: 0;
+    font-size: 22px;
+    font-weight: 650;
+    letter-spacing: 0.02em;
+  }
+  h1 span { color: #5eead4; }
+  .controls { display: flex; gap: 10px; }
+  button {
+    appearance: none;
+    border: 1px solid #2a3352;
+    background: linear-gradient(180deg, #171d33, #10152a);
+    color: #dbe2f4;
+    font: inherit;
+    font-size: 14px;
+    font-weight: 600;
+    padding: 9px 18px;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: transform 0.06s ease, border-color 0.15s ease, box-shadow 0.15s ease;
+  }
+  button:hover {
+    border-color: #5eead4;
+    box-shadow: 0 0 0 3px rgba(94, 234, 212, 0.12);
+  }
+  button:active { transform: scale(0.96); }
+  #play.paused {
+    border-color: #f472b6;
+    color: #f9a8d4;
+    box-shadow: 0 0 0 3px rgba(244, 114, 182, 0.12);
+  }
+  #sim {
+    display: block;
+    width: 480px;   /* >= 400x400 CSS pixels */
+    height: 480px;
+    border-radius: 14px;
+    border: 1px solid #232b4a;
+    background: #0b0f1e;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55), 0 0 0 6px rgba(255, 255, 255, 0.02);
+    cursor: crosshair;
+    touch-action: none;
+  }
+  .hint { font-size: 13px; color: #8b94b3; }
+  .hint b { color: #c8d2ee; font-weight: 600; }
+</style>
+</head>
+<body>
+  <h1>Bouncing Ball <span>Playground</span></h1>
+  <div class="controls">
+    <button id="drop" type="button">Drop ball</button>
+    <button id="play" type="button">Pause</button>
+    <button id="clear" type="button">Clear</button>
+  </div>
+  <canvas id="sim" aria-label="Bouncing ball simulation"></canvas>
+  <div class="hint">Click anywhere on the canvas to add a ball &middot; <b id="count">0 balls</b></div>
+
+<script>
+(function () {
+  'use strict';
+
+  /* ---------------- Canvas setup ---------------- */
+  var canvas = document.getElementById('sim');
+  var ctx = canvas.getContext('2d');
+  var W = 480, H = 480;
+  var DPR = Math.min(2, Math.max(1, window.devicePixelRatio || 1));
+
+  canvas.width = Math.round(W * DPR);
+  canvas.height = Math.round(H * DPR);
+  canvas.style.width = W + 'px';
+  canvas.style.height = H + 'px';
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+
+  /* ---------------- Physics constants ---------------- */
+  var GRAVITY = 0.38;         // downward acceleration per step
+  var RESTITUTION = 0.82;     // energy kept when bouncing (< 1)
+  var GROUND_FRICTION = 0.985;
+  var MAX_SPEED = 26;         // keeps fast balls from skipping substeps
+  var MAX_BALLS = 250;
+
+  var PALETTE = ['#5eead4', '#f472b6', '#fbbf24', '#a78bfa', '#60a5fa', '#4ade80', '#fb923c'];
+
+  var balls = [];
+  var running = true;
+
+  function num(v, d) {
+    var n = Number(v);
+    return isFinite(n) ? n : d;
+  }
+
+  function makeBall(x, y, vx, vy, r) {
+    r = Math.max(4, Math.min(num(r, 14), Math.min(W, H) / 2 - 1));
+    return {
+      x: num(x, W / 2),
+      y: num(y, H / 3),
+      vx: num(vx, 0),
+      vy: num(vy, 0),
+      r: r,
+      color: PALETTE[(Math.random() * PALETTE.length) | 0]
+    };
+  }
+
+  function addBall(x, y, vx, vy, r) {
+    var b = makeBall(x, y,
+      vx === undefined ? 0 : vx,
+      vy === undefined ? 0 : vy,
+      r === undefined ? 14 : r);
+    balls.push(b);
+    if (balls.length > MAX_BALLS) balls.shift();
+    return { x: b.x, y: b.y, vx: b.vx, vy: b.vy, r: b.r };
+  }
+
+  /* Advance physics by `dt` step-units, in small substeps so balls
+     can never tunnel through an edge (position is clamped every substep). */
+  function integrate(dt) {
+    var remaining = dt;
+    var SUB = 0.5;
+    while (remaining > 1e-9) {
+      var h = Math.min(remaining, SUB);
+      remaining -= h;
+      for (var i = 0; i < balls.length; i++) {
+        var b = balls[i];
+
+        b.vy += GRAVITY * h;                       // gravity
+
+        if (b.vx > MAX_SPEED) b.vx = MAX_SPEED; else if (b.vx < -MAX_SPEED) b.vx = -MAX_SPEED;
+        if (b.vy > MAX_SPEED) b.vy = MAX_SPEED; else if (b.vy < -MAX_SPEED) b.vy = -MAX_SPEED;
+
+        b.x += b.vx * h;
+        b.y += b.vy * h;
+
+        /* walls: clamp inside + reverse vx (with energy loss) */
+        if (b.x - b.r < 0) {
+          b.x = b.r;
+          b.vx = Math.abs(b.vx) * RESTITUTION;
+        } else if (b.x + b.r > W) {
+          b.x = W - b.r;
+          b.vx = -Math.abs(b.vx) * RESTITUTION;
+        }
+
+        /* floor / ceiling: clamp inside + reverse vy (with energy loss) */
+        if (b.y - b.r < 0) {
+          b.y = b.r;
+          b.vy = Math.abs(b.vy) * RESTITUTION;
+        } else if (b.y + b.r > H) {
+          b.y = H - b.r;
+          b.vy = -Math.abs(b.vy) * RESTITUTION;
+          b.vx *= GROUND_FRICTION;
+        }
+      }
+    }
+  }
+
+  /* ---------------- Rendering ---------------- */
+  var countEl = document.getElementById('count');
+
+  function draw() {
+    var bg = ctx.createLinearGradient(0, 0, 0, H);
+    bg.addColorStop(0, '#111731');
+    bg.addColorStop(1, '#0a0e1c');
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, W, H);
+
+    ctx.fillStyle = 'rgba(94, 234, 212, 0.10)';
+    ctx.fillRect(0, H - 2, W, 2);
+
+    for (var i = 0; i < balls.length; i++) {
+      var b = balls[i];
+      ctx.save();
+      ctx.shadowColor = b.color;
+      ctx.shadowBlur = 16;
+      var g = ctx.createRadialGradient(
+        b.x - b.r * 0.35, b.y - b.r * 0.4, b.r * 0.15,
+        b.x, b.y, b.r
+      );
+      g.addColorStop(0, '#ffffff');
+      g.addColorStop(0.3, b.color);
+      g.addColorStop(1, b.color);
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.shadowBlur = 0;
+      ctx.strokeStyle = 'rgba(0, 0, 0, 0.25)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    countEl.textContent = balls.length + (balls.length === 1 ? ' ball' : ' balls');
+  }
+
+  /* ---------------- Animation loop ---------------- */
+  var last = performance.now();
+  function frame(ts) {
+    var dt = Math.min(3, Math.max(0, (ts - last) / (1000 / 60)));
+    last = ts;
+    if (running && dt > 0) integrate(dt);
+    draw();
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+
+  /* ---------------- Controls ---------------- */
+  var dropBtn = document.getElementById('drop');
+  var playBtn = document.getElementById('play');
+  var clearBtn = document.getElementById('clear');
+
+  dropBtn.addEventListener('click', function () {
+    var r = 10 + Math.random() * 10;
+    addBall(r + Math.random() * (W - 2 * r), 30 + Math.random() * 40,
+            (Math.random() - 0.5) * 8, 0, r);
+  });
+
+  playBtn.addEventListener('click', function () {
+    running = !running;
+    playBtn.textContent = running ? 'Pause' : 'Play';
+    playBtn.classList.toggle('paused', !running);
+  });
+
+  clearBtn.addEventListener('click', function () {
+    balls.length = 0;
+    draw();
+  });
+
+  canvas.addEventListener('pointerdown', function (e) {
+    var rect = canvas.getBoundingClientRect();
+    var x = (e.clientX - rect.left) * (W / rect.width);
+    var y = (e.clientY - rect.top) * (H / rect.height);
+    var r = 9 + Math.random() * 11;
+    addBall(x, y, (Math.random() - 0.5) * 6, -Math.random() * 3, r);
+  });
+
+  /* ---------------- Seed a few balls ---------------- */
+  addBall(W * 0.30, 120,  2.5, 0, 16);
+  addBall(W * 0.55,  80, -1.5, 0, 12);
+  addBall(W * 0.75, 160,  0.5, -2, 18);
+
+  /* ---------------- Programmatic API (for grading) ---------------- */
+  window.sim = {
+    w: W,
+    h: H,
+    balls: function () {
+      return balls.map(function (b) {
+        return { x: b.x, y: b.y, vx: b.vx, vy: b.vy, r: b.r };
+      });
+    },
+    addBall: addBall,
+    clear: function () {
+      balls.length = 0;
+      draw();
+    },
+    step: function (dt) {
+      var d = num(dt, 1);
+      d = Math.min(64, Math.max(0, d));
+      integrate(d);
+      draw();
+    }
+  };
+})();
+</script>
+</body>
+</html>

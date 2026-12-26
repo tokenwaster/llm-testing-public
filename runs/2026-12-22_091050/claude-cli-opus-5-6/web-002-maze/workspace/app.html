@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hedge Maze: 24 bots, no map</title>
+<style>
+  :root { --ink:#1f3a2e; --paper:#eef1e8; --panel:#fbfcf8; --line:#c3cdbd; --soft:#55695d; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--paper); color:var(--ink); font:15px/1.4 "Segoe UI",system-ui,sans-serif; }
+  main { display:flex; flex-wrap:wrap; gap:24px; justify-content:center; align-items:flex-start; padding:20px; }
+  #maze { width:min(100%, calc(100vh - 40px), 860px); min-width:420px; aspect-ratio:1; flex:none; }
+  #maze canvas { display:block; width:100%; height:100%; }
+  aside { width:320px; }
+  h1 { font-size:22px; line-height:1.2; margin:0 0 4px; }
+  p { margin:0 0 16px; color:var(--soft); }
+  .stats { display:flex; gap:28px; margin-bottom:16px; }
+  .stats span { display:block; color:var(--soft); font-size:13px; }
+  .stats b { font-size:34px; line-height:1.1; font-variant-numeric:tabular-nums; }
+  .controls { display:flex; gap:8px; margin-bottom:12px; }
+  button { font:inherit; color:var(--ink); background:var(--panel); border:1px solid var(--line); border-radius:6px; cursor:pointer; }
+  button:hover:not(:disabled) { border-color:var(--ink); }
+  button:focus-visible, input:focus-visible { outline:3px solid #d98a1f; outline-offset:2px; }
+  button:disabled { opacity:.5; cursor:default; }
+  .controls button { flex:1; padding:9px 12px; font-weight:600; }
+  #reset { background:var(--ink); color:#fff; border-color:var(--ink); }
+  label { display:flex; align-items:center; gap:10px; margin-bottom:16px; }
+  label input { flex:1; accent-color:var(--ink); }
+  #roster { display:grid; grid-template-columns:repeat(4,1fr); gap:6px; margin-bottom:12px; }
+  #roster button { display:flex; align-items:center; gap:6px; padding:5px 7px; font-size:13px; font-variant-numeric:tabular-nums; }
+  #roster button[aria-pressed=true] { border-color:var(--ink); box-shadow:inset 0 0 0 1px var(--ink); }
+  #roster i { width:11px; height:11px; border-radius:50%; flex:none; }
+  .note { font-size:13px; margin:0; }
+</style>
+</head>
+<body>
+<main>
+  <div id="maze"><canvas role="img" aria-label="Maze with 24 bots searching for the exit"></canvas></div>
+  <aside>
+    <h1>24 bots, no map</h1>
+    <p>Each bot learns the maze only by walking it.</p>
+    <div class="stats">
+      <div><span>Ticks elapsed</span><b id="timer">0</b></div>
+      <div><span>Reached the exit</span><b><b id="completed">0</b> / 24</b></div>
+    </div>
+    <div class="controls">
+      <button id="reset" type="button">Reset maze</button>
+      <button id="play" type="button">Pause</button>
+    </div>
+    <label>Speed <input id="speed" type="range" min="2" max="60" value="12"></label>
+    <div id="roster"></div>
+    <p class="note">Select a bot to see its trail and the cells it marked dead. Numbers show finish ticks. Maze seed: <span id="seed"></span></p>
+  </aside>
+</main>
+<script>
+(function () {
+  "use strict";
+  var ROWS = 21, COLS = 21, BOTS = 24;
+  // Directions: 0 north, 1 east, 2 south, 3 west
+  var DR = [-1, 0, 1, 0], DC = [0, 1, 0, -1];
+
+  function makeRng(seed) {
+    var a = seed >>> 0;
+    return function () {
+      a = (a + 0x6D2B79F5) >>> 0;
+      var t = a;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  function shuffle(list, rng) {
+    for (var i = list.length - 1; i > 0; i--) {
+      var j = Math.floor(rng() * (i + 1)), t = list[i];
+      list[i] = list[j]; list[j] = t;
+    }
+    return list;
+  }
+  function permutations(list) {
+    if (list.length < 2) return [list.slice()];
+    var out = [];
+    list.forEach(function (x, i) {
+      var rest = list.slice(0, i).concat(list.slice(i + 1));
+      permutations(rest).forEach(function (p) { out.push([x].concat(p)); });
+    });
+    return out;
+  }
+  function inside(r, c) { return r >= 0 && c >= 0 && r < ROWS && c < COLS; }
+
+  /* ---------- World ---------- */
+  var open, spawn, exit, bots, brains, elapsed, finished, seenAt, seed;
+
+  function carve(rng) {
+    open = new Uint8Array(ROWS * COLS); // bit d set = passage in direction d
+    var visited = new Uint8Array(ROWS * COLS);
+    var start = { r: Math.floor(rng() * ROWS), c: Math.floor(rng() * COLS) };
+    var stack = [start];
+    visited[start.r * COLS + start.c] = 1;
+    while (stack.length) {
+      var cur = stack[stack.length - 1], options = [];
+      for (var d = 0; d < 4; d++) {
+        var r = cur.r + DR[d], c = cur.c + DC[d];
+        if (inside(r, c) && !visited[r * COLS + c]) options.push(d);
+      }
+      if (!options.length) { stack.pop(); continue; }
+      var dir = options[Math.floor(rng() * options.length)];
+      var nr = cur.r + DR[dir], nc = cur.c + DC[dir];
+      open[cur.r * COLS + cur.c] |= 1 << dir;
+      open[nr * COLS + nc] |= 1 << ((dir + 2) % 4);
+      visited[nr * COLS + nc] = 1;
+      stack.push({ r: nr, c: nc });
+    }
+  }
+
+  // The only maze information a bot receives: the cell it is standing in.
+  function sense(r, c) {
+    var bits = open[r * COLS + c];
+    return [0, 1, 2, 3].filter(function (d) { return bits & (1 << d); });
+  }
+
+  /* ---------- Bot: depth-first exploration from private memory ---------- */
+  function Brain(bot, order, rng) {
+    this.bot = bot;
+    this.order = order;      // preferred direction order, unique per bot
+    this.rng = rng;          // private random stream
+    this.r = bot.path[0].r;
+    this.c = bot.path[0].c;
+    this.known = new Set([this.r + "," + this.c]);
+    this.trail = [];         // directions walked from the start to here
+    this.deadTicks = [];     // when each dead cell was marked (for drawing)
+  }
+  Brain.prototype.step = function (tick) {
+    var self = this, passages = sense(this.r, this.c);
+    var fresh = this.order.filter(function (d) {
+      return passages.indexOf(d) >= 0 &&
+        !self.known.has((self.r + DR[d]) + "," + (self.c + DC[d]));
+    });
+    var dir;
+    if (fresh.length) {
+      dir = fresh[0];
+      if (fresh.length > 1 && this.rng() < 0.3) {
+        dir = fresh[Math.floor(this.rng() * fresh.length)];
+      }
+      this.trail.push(dir);
+    } else {
+      // Nothing new here: mark the cell dead and back out the way we came.
+      if (!this.trail.length) return;
+      this.bot.deadEnds.push({ r: this.r, c: this.c });
+      this.deadTicks.push(tick);
+      dir = (this.trail.pop() + 2) % 4;
+    }
+    this.r += DR[dir];
+    this.c += DC[dir];
+    this.known.add(this.r + "," + this.c);
+    this.bot.path.push({ r: this.r, c: this.c });
+  };
+
+  function step() {
+    if (finished === BOTS) return;
+    elapsed++;
+    for (var i = 0; i < BOTS; i++) {
+      var bot = bots[i], brain = brains[i];
+      if (bot.finishTick !== null) continue;
+      brain.step(elapsed);
+      var k = brain.r * COLS + brain.c;
+      if (seenAt[k] > elapsed) seenAt[k] = elapsed;
+      if (brain.r === exit.r && brain.c === exit.c) {
+        bot.finishTick = elapsed;
+        finished++;
+      }
+    }
+  }
+
+  function build(s) {
+    seed = typeof s === "number" && isFinite(s) ? s : Math.floor(Math.random() * 1e9);
+    var rng = makeRng(seed);
+    carve(rng);
+    spawn = { r: (ROWS - 1) / 2, c: (COLS - 1) / 2 };
+    exit = { r: rng() < 0.5 ? 0 : ROWS - 1, c: rng() < 0.5 ? 0 : COLS - 1 };
+    var orders = shuffle(permutations([0, 1, 2, 3]), rng);
+    bots = []; brains = [];
+    for (var i = 0; i < BOTS; i++) {
+      var bot = { path: [{ r: spawn.r, c: spawn.c }], deadEnds: [], finishTick: null };
+      bots.push(bot);
+      brains.push(new Brain(bot, orders[i], makeRng(Math.floor(rng() * 4294967296))));
+    }
+    elapsed = 0;
+    finished = 0;
+    seenAt = new Float64Array(ROWS * COLS).fill(Infinity);
+    seenAt[spawn.r * COLS + spawn.c] = 0;
+  }
+
+  /* ---------- Interface ---------- */
+  function $(id) { return document.getElementById(id); }
+  var canvas = document.querySelector("#maze canvas"), ctx = canvas.getContext("2d");
+  var timerEl = $("timer"), completedEl = $("completed"), playEl = $("play"), speedEl = $("speed");
+  var colors = [], rosterButtons = [], focus = -1;
+  var playing = true, holdUntil = 0;
+  var view = 0; // tick currently drawn (fractional); follows elapsed
+
+  for (var i = 0; i < BOTS; i++) {
+    colors.push("hsl(" + i * 15 + " 85% " + [50, 34, 63][i % 3] + "%)");
+    (function (i) {
+      var b = document.createElement("button"), dot = document.createElement("i");
+      b.type = "button";
+      dot.style.background = colors[i];
+      b.appendChild(dot);
+      b.appendChild(document.createElement("span"));
+      b.addEventListener("click", function () {
+        focus = focus === i ? -1 : i;
+        updateHud();
+      });
+      $("roster").appendChild(b);
+      rosterButtons.push(b);
+    })(i);
+  }
+
+  function updateHud() {
+    timerEl.textContent = String(elapsed);
+    completedEl.textContent = String(finished);
+    $("seed").textContent = String(seed);
+    var done = finished === BOTS;
+    playEl.disabled = done;
+    playEl.textContent = done ? "Finished" : playing ? "Pause" : "Play";
+    rosterButtons.forEach(function (b, i) {
+      var f = bots[i].finishTick;
+      b.lastChild.textContent = f === null ? "…" : f;
+      b.setAttribute("aria-pressed", String(focus === i));
+      b.setAttribute("aria-label", "Bot " + (i + 1) + (f === null ? ", searching" : ", finished at tick " + f));
+    });
+  }
+
+  function restart(s, hold) {
+    build(s);
+    view = 0;
+    playing = true;
+    holdUntil = performance.now() + hold;
+    updateHud();
+  }
+
+  $("reset").addEventListener("click", function () { restart(undefined, 300); });
+  playEl.addEventListener("click", function () {
+    playing = !playing;
+    holdUntil = 0;
+    updateHud();
+  });
+
+  /* ---------- Drawing ---------- */
+  function positionAt(path, t) {
+    var last = path.length - 1;
+    if (t >= last) return path[last];
+    var i = Math.floor(t), f = t - i, a = path[i], b = path[i + 1];
+    return { r: a.r + (b.r - a.r) * f, c: a.c + (b.c - a.c) * f };
+  }
+
+  function draw() {
+    var css = canvas.clientWidth, dpr = window.devicePixelRatio || 1;
+    var px = Math.round(css * dpr);
+    if (canvas.width !== px || canvas.height !== px) { canvas.width = px; canvas.height = px; }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, css, css);
+    var pad = 4, s = (css - pad * 2) / COLS, r, c, i;
+    function X(col) { return pad + col * s; }
+    function Y(row) { return pad + row * s; }
+    function fill(row, col, color) {
+      ctx.fillStyle = color;
+      ctx.fillRect(X(col), Y(row), s + 0.5, s + 0.5);
+    }
+
+    // Floor: pale once any bot has discovered it
+    for (r = 0; r < ROWS; r++) for (c = 0; c < COLS; c++) {
+      fill(r, c, seenAt[r * COLS + c] <= view ? "#fffdf2" : "#cfd8c8");
+    }
+    fill(spawn.r, spawn.c, "#cfe0f2");
+    fill(exit.r, exit.c, "#ffc93c");
+
+    // Selected bot's memory
+    if (focus >= 0) {
+      var bot = bots[focus], ticks = brains[focus].deadTicks;
+      for (i = 0; i < ticks.length && ticks[i] <= view; i++) {
+        fill(bot.deadEnds[i].r, bot.deadEnds[i].c, "#e9c3b8");
+      }
+      ctx.beginPath();
+      ctx.moveTo(X(spawn.c + 0.5), Y(spawn.r + 0.5));
+      for (i = 1; i < bot.path.length && i <= view; i++) {
+        ctx.lineTo(X(bot.path[i].c + 0.5), Y(bot.path[i].r + 0.5));
+      }
+      var tip = positionAt(bot.path, view);
+      ctx.lineTo(X(tip.c + 0.5), Y(tip.r + 0.5));
+      ctx.strokeStyle = colors[focus];
+      ctx.lineWidth = Math.max(2, s * 0.12);
+      ctx.lineJoin = ctx.lineCap = "round";
+      ctx.stroke();
+    }
+
+    // Walls
+    ctx.beginPath();
+    for (r = 0; r < ROWS; r++) for (c = 0; c < COLS; c++) {
+      var bits = open[r * COLS + c];
+      if (!(bits & 1)) { ctx.moveTo(X(c), Y(r)); ctx.lineTo(X(c + 1), Y(r)); }
+      if (!(bits & 8)) { ctx.moveTo(X(c), Y(r)); ctx.lineTo(X(c), Y(r + 1)); }
+    }
+    ctx.moveTo(X(COLS), Y(0));
+    ctx.lineTo(X(COLS), Y(ROWS));
+    ctx.lineTo(X(0), Y(ROWS));
+    ctx.strokeStyle = "#1f3a2e";
+    ctx.lineWidth = Math.max(2, s * 0.11);
+    ctx.lineCap = "square";
+    ctx.stroke();
+
+    // Bots sharing one spot are drawn as a single dot split into their colors
+    var groups = new Map();
+    for (i = 0; i < BOTS; i++) {
+      var p = positionAt(bots[i].path, view);
+      var key = p.r.toFixed(3) + "," + p.c.toFixed(3);
+      if (!groups.has(key)) groups.set(key, { p: p, ids: [] });
+      groups.get(key).ids.push(i);
+    }
+    groups.forEach(function (g) {
+      var x = X(g.p.c + 0.5), y = Y(g.p.r + 0.5), n = g.ids.length;
+      var rad = s * (n > 1 ? 0.33 : 0.27);
+      g.ids.forEach(function (id, k) {
+        ctx.beginPath();
+        if (n > 1) ctx.moveTo(x, y);
+        ctx.arc(x, y, rad, k / n * Math.PI * 2 - Math.PI / 2, (k + 1) / n * Math.PI * 2 - Math.PI / 2);
+        ctx.closePath();
+        ctx.fillStyle = colors[id];
+        ctx.fill();
+      });
+      ctx.beginPath();
+      ctx.arc(x, y, rad, 0, Math.PI * 2);
+      ctx.strokeStyle = g.ids.indexOf(focus) >= 0 ? "#000" : "#fff";
+      ctx.lineWidth = g.ids.indexOf(focus) >= 0 ? 2.5 : 1.5;
+      ctx.stroke();
+    });
+  }
+
+  var lastTime = performance.now();
+  function frame(now) {
+    var dt = Math.min(0.1, Math.max(0, (now - lastTime) / 1000));
+    lastTime = now;
+    var rate = Number(speedEl.value), gap = elapsed - view;
+    view += dt * (gap > 1.5 ? Math.max(rate, gap * 5) : rate);
+    if (playing && now >= holdUntil && finished < BOTS && view > elapsed) {
+      while (elapsed < view && finished < BOTS) step();
+      updateHud();
+    }
+    view = Math.min(view, elapsed);
+    draw();
+    requestAnimationFrame(frame);
+  }
+
+  /* ---------- Scripting API ---------- */
+  window.game = {
+    // Manual ticking takes over from autoplay; the Play button resumes it.
+    tick: function (n) {
+      var count = n === undefined ? 1 : Math.floor(Number(n)) || 0;
+      playing = false;
+      for (var k = 0; k < count && finished < BOTS; k++) step();
+      updateHud();
+    },
+    // Autoplay waits briefly after a scripted reset so a script can take over.
+    reset: function (s) { restart(s, 1500); },
+    get elapsed() { return elapsed; },
+    get size() { return { rows: ROWS, cols: COLS }; },
+    get spawn() { return { r: spawn.r, c: spawn.c }; },
+    get exit() { return { r: exit.r, c: exit.c }; },
+    get bots() { return bots; },
+    walls: function (r, c) {
+      var bits = inside(r, c) ? open[r * COLS + c] : 0;
+      return { n: !(bits & 1), e: !(bits & 2), s: !(bits & 4), w: !(bits & 8) };
+    }
+  };
+
+  restart(undefined, 600);
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

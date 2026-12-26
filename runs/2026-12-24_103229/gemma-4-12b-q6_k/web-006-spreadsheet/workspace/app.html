@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Mini Spreadsheet</title>
+    <style>
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            padding: 20px;
+            background-color: #f4f4f9;
+        }
+        .grid-container {
+            border: 1px solid #ccc;
+            background-color: #fff;
+            overflow: auto;
+            max-width: 100%;
+            max-height: 600px;
+        }
+        table {
+            border-collapse: collapse;
+            table-layout: fixed;
+        }
+        th, td {
+            border: 1px solid #ccc;
+            text-align: center;
+            padding: 0;
+            width: 80px;
+            height: 30px;
+        }
+        .header-cell {
+            background-color: #e0e0e0;
+            font-weight: bold;
+            font-size: 0.8em;
+        }
+        input {
+            width: 100%;
+            height: 100%;
+            border: none;
+            text-align: center;
+            outline: none;
+            font-size: 14px;
+        }
+        input:focus {
+            background-color: #e8f0fe;
+            border: 2px solid #1a73e8;
+        }
+        .controls {
+            margin-top: 20px;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+            width: 600px;
+        }
+        textarea {
+            width: 100%;
+            height: 100px;
+            font-family: monospace;
+            font-size: 12px;
+            padding: 5px;
+        }
+        button {
+            padding: 10px 20px;
+            cursor: pointer;
+            background-color: #1a73e8;
+            color: white;
+            border: none;
+            border-radius: 4px;
+        }
+        button:hover { background-color: #1557b0; }
+    </style>
+</head>
+<body>
+
+    <h2>Mini Spreadsheet</h2>
+
+    <div class="grid-container">
+        <table id="spreadsheet">
+            <thead>
+                <tr>
+                    <th class="header-cell"></th>
+                    <th class="header-cell">A</th>
+                    <th class="header-cell">B</th>
+                    <th class="header-cell">C</th>
+                    <th class="header-cell">D</th>
+                    <th class="header-cell">E</th>
+                    <th class="header-cell">F</th>
+                    <th class="header-cell">G</th>
+                    <th class="header-cell">H</th>
+                    <th class="header-cell">I</th>
+                    <th class="header-cell">J</th>
+                </tr>
+            </thead>
+            <tbody id="grid-body"></tbody>
+        </table>
+    </div>
+
+    <div class="controls">
+        <button id="export">Export CSV</button>
+        <textarea id="csv" readonly placeholder="CSV output will appear here..."></textarea>
+    </div>
+
+    <script>
+        const rows = 10;
+        const cols = 10;
+        const cells = {};
+        let cache = {};
+        let path = new Set();
+
+        // Initialize Grid
+        const gridBody = document.getElementById('grid-body');
+        for (let r = 1; r <= rows; r++) {
+            const tr = document.createElement('tr');
+            const th = document.createElement('th');
+            th.className = 'header-cell';
+            th.textContent = r;
+            tr.appendChild(th);
+
+            for (let c = 0; c < cols; c++) {
+                const colChar = String.fromCharCode(65 + c);
+                const id = `cell-${colChar}${r}`;
+                const td = document.createElement('td');
+                const input = document.createElement('input');
+                
+                input.id = id;
+                input.dataset.id = id;
+                
+                input.addEventListener('focus', (e) => {
+                    e.target.value = cells[id].raw;
+                });
+
+                input.addEventListener('blur', (e) => {
+                    cells[id].raw = e.target.value;
+                    recalculateAll();
+                    e.target.value = cells[id].computed;
+                });
+
+                input.addEventListener('keydown', (e) => {
+                    if (e.key === 'Enter') {
+                        e.target.blur();
+                    }
+                });
+
+                td.appendChild(input);
+                tr.appendChild(td);
+                cells[id] = {
+                    raw: "",
+                    computed: "",
+                    input: input
+                };
+            }
+            gridBody.appendChild(tr);
+        }
+
+        function recalculateAll() {
+            cache = {};
+            path = new Set();
+            
+            // Evaluate every cell to fill the cache
+            for (let id in cells) {
+                resolve(id);
+            }
+
+            // Update UI
+            for (let id in cells) {
+                const cell = cells[id];
+                cell.computed = cache[id] === undefined ? "" : cache[id];
+                
+                // Only update if user isn't currently typing (blur/focus handles the swap)
+                if (document.activeElement !== cell.input) {
+                    cell.input.value = cell.computed;
+                }
+            }
+        }
+
+        function resolve(id) {
+            if (path.has(id)) return "#CYCLE";
+            if (cache[id] !== undefined) return cache[id];
+
+            path.add(id);
+            let result;
+            const cell = cells[id];
+
+            if (!cell || !cell.raw.startsWith("=")) {
+                result = cell ? (cell.raw === "" ? "" : cell.raw) : "#ERR";
+            } else {
+                try {
+                    result = parseAndEval(cell.raw);
+                } catch (e) {
+                    result = "#ERR";
+                }
+            }
+
+            path.delete(id);
+            cache[id] = result;
+            return result;
+        }
+
+        function parseAndEval(formula) {
+            const tokens = tokenize(formula);
+            let idx = 0;
+
+            function peek() { return tokens[idx]; }
+            function consume() { return tokens[idx++]; }
+
+            function parseExpression() {
+                let node = parseTerm();
+                while (idx < tokens.length && (peek().value === '+' || peek().value === '-')) {
+                    let op = consume().value;
+                    let right = parseTerm();
+                    node = applyOp(node, op, right);
+                }
+                return node;
+            }
+
+            function parseTerm() {
+                let node = parseFactor();
+                while (idx < tokens.length && (peek().value === '*' || peek().value === '/')) {
+                    let op = consume().value;
+                    let right = parseFactor();
+                    node = applyOp(node, op, right);
+                }
+                return node;
+            }
+
+            function parseFactor() {
+                let token = consume();
+                if (!token) return "#ERR";
+                if (token.type === 'NUM') return parseFloat(token.value);
+                if (token.type === 'REF') {
+                    let val = resolve(token.value);
+                    if (val === "") val = 0;
+                    return val;
+                }
+                if (token.type === 'OP' && token.value === '(') {
+                    let node = parseExpression();
+                    if (consume()?.value !== ')') return "#ERR";
+                    return node;
+                }
+                return "#ERR";
+            }
+
+            function applyOp(left, op, right) {
+                if (left === "#ERR" || right === "#ERR") return "#ERR";
+                if (left === "#CYCLE" || right === "#CYCLE") return "#CYCLE";
+                
+                // If either is a string, and we're performing math, it's an error
+                // Unless the formula is just a single reference (handled by parseFactor)
+                if (typeof left !== 'number' || typeof right !== 'number') {
+                    return "#ERR";
+                }
+
+                switch (op) {
+                    case '+': return left + right;
+                    case '-': return left - right;
+                    case '*': return left * right;
+                    case '/': return left / right;
+                    default: return "#ERR";
+                }
+            }
+
+            const result = parseExpression();
+            if (idx < tokens.length) return "#ERR"; // Extra tokens
+            return result;
+        }
+
+        function tokenize(str) {
+            const tokens = [];
+            let i = 0;
+            while (i < str.length) {
+                const char = str[i];
+                if (/\s/.test(char)) { i++; continue; }
+                if (/[0-9.]/.test(char)) {
+                    let num = "";
+                    while (i < str.length && /[0-9.]/.test(str[i])) {
+                        num += str[i];
+                        i++;
+                    }
+                    tokens.push({ type: 'NUM', value: num });
+                } else if (/[A-J]/.test(char)) {
+                    let match = str.substring(i).match(/^[A-J][0-9]+/);
+                    if (match) {
+                        tokens.push({ type: 'REF', value: match[0] });
+                        i += match[0].length;
+                    } else {
+                        tokens.push({ type: 'INVALID' });
+                        i++;
+                    }
+                } else if (char === '+' || char === '-' || char === '*' || char === '/' || char === '(' || char === ')') {
+                    tokens.push({ type: 'OP', value: char });
+                    i++;
+                } else {
+                    tokens.push({ type: 'INVALID' });
+                    i++;
+                }
+            }
+            return tokens;
+        }
+
+        // Initial Calculation
+        recalculateAll();
+
+        // Scripting API
+        window.sheet = {
+            set: function(id, val) {
+                if (cells[id]) {
+                    cells[id].raw = val;
+                    recalculateAll();
+                }
+            },
+            get: function(id) {
+                recalculateAll();
+                return cache[id] === undefined ? "" : cache[id];
+            },
+            raw: function(id) {
+                return cells[id] ? cells[id].raw : undefined;
+            }
+        };
+
+        // CSV Export
+        document.getElementById('export').addEventListener('click', () => {
+            let csv = "";
+            for (let r = 1; r <= rows; r++) {
+                let rowArr = [];
+                for (let c = 0; c < cols; c++) {
+                    const colChar = String.fromCharCode(65 + c);
+                    const id = `cell-${colChar}${r}`;
+                    rowArr.push(window.sheet.get(id));
+                }
+                csv += rowArr.join(",") + "\n";
+            }
+            document.getElementById('csv').value = csv.trim();
+        });
+
+    </script>
+</body>
+</html>

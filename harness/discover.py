@@ -41,12 +41,139 @@ enabled: {enabled}
 CLAUDE_PRICES = {"fable": (10.0, 50.0), "sonnet": (3.0, 15.0),
                  "opus": (5.0, 25.0), "haiku": (1.0, 5.0)}
 
+CLAUDE_MODEL_PRICES = {
+    "claude-fable-5-2": (8.0, 40.0),
+    "claude-haiku-5-5": (0.10, 0.50),
+    "claude-sonnet-5-6": (2.0, 10.0),
+    "claude-sonnet-5-5": (2.0, 10.0),
+    "claude-opus-5-6": (4.0, 20.0),
+    "claude-opus-5-5": (4.0, 20.0),
+}
+
 CLAUDE_MODEL_IDS = {"fable": "claude-fable-5"}
 
 
 def _slug(model_id: str) -> str:
     base = model_id.split("/")[-1]
     return re.sub(r"[^a-zA-Z0-9._-]+", "-", base).strip("-").lower()
+
+
+def _endpoint(url):
+    from urllib.parse import urlsplit
+    parts = urlsplit((url or "").rstrip("/"))
+    host = parts.hostname
+    if host in ("127.0.0.1", "::1"):
+        host = "localhost"
+    return parts.scheme, host, parts.port, parts.path
+
+
+def same_route(model, base_url, *, local):
+    url = model.base_url or (LMSTUDIO_DEFAULT_URL if model.local else "")
+    return model.local == local and _endpoint(url) == _endpoint(base_url)
+
+
+def registration_name(model_id, models, suffix):
+    """Reserve both registry names and filenames, including disabled models."""
+    stem = _slug(model_id)
+    if not stem or stem.startswith((".", "_")):
+        raise ValueError("Invalid model name")
+    used = {m.name.casefold() for m in models}
+    used.update(p.stem.casefold() for p in config.MODELS_DIR.glob("*.yaml"))
+    if stem not in used:
+        return stem
+    candidate = f"{stem}-{suffix}"
+    i = 2
+    while candidate.casefold() in used:
+        candidate = f"{stem}-{suffix}-{i}"
+        i += 1
+    return candidate
+
+
+def _sync_variants(entries, models, base_url, key, progress):
+    import yaml
+    from dataclasses import replace
+    from . import quantization as q
+    from .registry import _atomic_bytes, infer_family
+
+    catalog = q.catalog()
+    aliases = {}
+    for path, item in catalog.items():
+        for alias in item["aliases"]:
+            aliases.setdefault(alias.casefold(), set()).add(path)
+    selected = set()
+    remaining = []
+    for entry in entries:
+        mid = entry.get("id")
+        if not isinstance(mid, str) or not mid or entry.get("type") == "embedding":
+            continue
+        hits = aliases.get(mid.casefold(), set())
+        if hits:
+            selected.update(hits)
+        else:
+            remaining.append(entry)
+    groups = {catalog[p]["variant_group"] for p in selected}
+    mine = [m for m in models if same_route(m, base_url, local=True)]
+    pinned = {m.gguf_file.casefold() for m in mine if m.gguf_file}
+    created = []
+    for path, item in sorted(catalog.items()):
+        if item["variant_group"] not in groups or item["gguf_file"].casefold() in pinned:
+            continue
+        quant = item["quantization"]
+        alias = next((x for x in sorted(item["aliases"], key=lambda x: (len(x), x))
+                      if x.lower().endswith("@" + quant.lower())
+                      and len(aliases[x.casefold()]) == 1), None)
+        if not alias:
+            progress(f"  ! {path.name}: no unique LM Studio key for {quant}. Skipping.")
+            continue
+        candidates = [m for m in mine if not m.gguf_file and m.model in item["aliases"]]
+        if candidates:
+            for existing in candidates:
+                target = config.MODELS_DIR / existing.source_file
+                try:
+                    q.check_pin(replace(existing, model=alias, **q.pin_fields(item)))
+                    if len(aliases[existing.model.casefold()]) != 1:
+                        raise q.WeightError("Ambiguous existing alias")
+                except (q.WeightError, OSError) as exc:
+                    progress(f"  ! {existing.name}: {exc}")
+                    continue
+                raw = target.read_bytes()
+                data = yaml.safe_load(raw)
+                if data.get("model") != existing.model or data.get("gguf_file"):
+                    raise ValueError(f"{existing.name} changed during registration")
+                encoded = yaml.safe_dump(q.pin_fields(item), sort_keys=False, width=1000)
+                revised, count = re.subn(r"^model:[^\r\n]*", lambda _: "model: " + yaml.safe_dump(
+                    alias, default_flow_style=True).splitlines()[0], raw.decode(), flags=re.M)
+                content = revised.rstrip() + "\n" + encoded
+                if count != 1 or yaml.safe_load(content) != dict(data, model=alias, **q.pin_fields(item)):
+                    raise ValueError(f"Cannot safely pin {existing.name}")
+                _atomic_bytes(target, content.encode())
+                pinned.add(item["gguf_file"].casefold())
+                progress(f"  = pinned {existing.name} to {path.name}")
+                break
+            if item["gguf_file"].casefold() in pinned:
+                continue
+        base = re.sub(r"[-_.]" + re.escape(quant) + "$", "", path.stem, flags=re.I)
+        name = registration_name(base + "-" + quant, models, "local")
+        sibling = next((m for m in mine if m.variant_group == item["variant_group"]), None)
+        family = infer_family(base)
+        settings = dict(name=name, provider="openai", base_url=base_url, model=alias,
+                        key_env=LMSTUDIO_KEY_ENV if key else None, local=True, stream=True,
+                        supports_tools=True, max_tokens=config.LOCAL_MAX_TOKENS, temperature=.2,
+                        pricing=dict(input_per_mtok=0, output_per_mtok=0), enabled=True,
+                        family=family, **q.pin_fields(item))
+        if sibling:
+            settings.update(family=sibling.family or sibling.family_name, temperature=sibling.temperature,
+                            key_env=sibling.key_env, stream=sibling.stream,
+                            sampling=sibling.sampling, sampling_profiles=sibling.sampling_profiles,
+                            sampling_source=sibling.sampling_source, max_tokens=sibling.max_tokens,
+                            context_length=sibling.context_length, supports_tools=sibling.supports_tools)
+        target = config.MODELS_DIR / (name + ".yaml")
+        with target.open("x", encoding="utf-8") as stream:
+            yaml.safe_dump(settings, stream, sort_keys=False, allow_unicode=True)
+        created.append(target)
+        pinned.add(item["gguf_file"].casefold())
+        progress(f"  + {name} ({item['gguf_file']})")
+    return created, remaining
 
 
 def add_lmstudio(base_url: str = LMSTUDIO_DEFAULT_URL, progress=print) -> list[Path]:
@@ -65,20 +192,41 @@ def add_lmstudio(base_url: str = LMSTUDIO_DEFAULT_URL, progress=print) -> list[P
         progress(f"error: LM Studio returned HTTP {resp.status_code}: {resp.text[:200]}")
         return []
 
+    from . import gguf
+    from .registry import load_models
+
+    models = load_models(config.MODELS_DIR, include_disabled=True)
+    local_ids = {m.model for m in models if same_route(m, base_url, local=True)}
+    on_machine = _endpoint(base_url) == _endpoint(LMSTUDIO_DEFAULT_URL)
+    weights = {p for mid in local_ids if (p := gguf.find_gguf(mid, exact=True))} if on_machine else set()
     created: list[Path] = []
-    for entry in resp.json().get("data", []):
+    entries = resp.json().get("data", [])
+    if on_machine:
+        created, entries = _sync_variants(entries, models, base_url, key, progress)
+    for entry in entries:
         model_id = entry.get("id", "")
-        if not model_id or "embed" in model_id.lower():
+        if (not isinstance(model_id, str) or not model_id or "embed" in model_id.lower()
+                or not _slug(model_id) or _slug(model_id).startswith((".", "_"))):
             continue
-        name = _slug(model_id)
+        if "\n" in model_id or "\r" in model_id:
+            continue
+        if model_id in local_ids:
+            progress(f"  = {model_id}  (already registered locally)")
+            continue
+        path_on_disk = gguf.find_gguf(model_id, exact=True) if on_machine else None
+        if path_on_disk and path_on_disk in weights:
+            progress(f"  = {model_id}  (same local GGUF already registered)")
+            continue
+        name = registration_name(model_id, models, "local")
         path = config.MODELS_DIR / f"{name}.yaml"
-        if path.exists():
-            progress(f"  = {name}  (already registered, untouched)")
-            continue
-        path.write_text(LMSTUDIO_TEMPLATE.format(
-            name=name, base_url=base_url, model_id=model_id,
-            key_env=LMSTUDIO_KEY_ENV if key else "null",
-            max_tokens=config.LOCAL_MAX_TOKENS), encoding="utf-8")
+        with path.open("x", encoding="utf-8") as stream:
+            stream.write(LMSTUDIO_TEMPLATE.format(
+                name=name, base_url=base_url, model_id=model_id,
+                key_env=LMSTUDIO_KEY_ENV if key else "null",
+                max_tokens=config.LOCAL_MAX_TOKENS))
+        local_ids.add(model_id)
+        if path_on_disk:
+            weights.add(path_on_disk)
         progress(f"  + {name}  ({model_id})")
         created.append(path)
     if not created:
@@ -138,7 +286,16 @@ def probe_models(models, probe_local: bool = True) -> dict[str, dict]:
             if states is not None:
                 preload = "pre-loads via lms before run" if lms_exe() \
                     else "will JIT-load on first request"
-                if m.model not in states:
+                if m.gguf_file:
+                    from .quantization import WeightError, pinned_path
+                    try:
+                        pinned_path(m)
+                    except (OSError, WeightError) as exc:
+                        out[m.name] = {"status": "missing weights", "ok": False, "detail": str(exc)}
+                    else:
+                        out[m.name] = {"status": "downloaded", "ok": bool(lms_exe()),
+                                       "detail": "Pinned GGUF" if lms_exe() else "LM Studio CLI required"}
+                elif m.model not in states:
                     out[m.name] = {"status": "not on server", "ok": False,
                                    "detail": "model not downloaded in LM Studio"}
                 elif states[m.model] == "loaded":
@@ -208,7 +365,7 @@ def add_claude(alias: str = "sonnet", progress=print,
     if concrete != _slug(alias.lower()):
         progress(f"  '{alias}' resolves to {concrete} — pinning it")
 
-    in_price, out_price = next(
+    in_price, out_price = CLAUDE_MODEL_PRICES.get(concrete) or next(
         (v for k, v in CLAUDE_PRICES.items() if k in name), (0.0, 0.0))
     label = name[len("claude-cli-"):]
     path = config.MODELS_DIR / f"{name}.yaml"

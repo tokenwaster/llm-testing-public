@@ -1,4 +1,8 @@
 
+import ast
+import contextlib
+import json
+import tempfile
 import os
 import re
 import shutil
@@ -6,7 +10,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from . import config
+from . import config, isolation
 from .tasks import Task
 from .util import now_iso, run_capped
 
@@ -19,16 +23,6 @@ ANSWER_RE = re.compile(
 CONTROL_TOKEN_RE = re.compile(
     r"<\|[^|>]*\|>|</?s>|<\|?endoftext\|?>"
     r"|<(?:end|start)_of_turn>|<eos>|<bos>|<\uff5c[^\uff5c>]*\uff5c>")
-PYTEST_PASSED_RE = re.compile(r"(\d+) passed")
-PYTEST_FAILED_RE = re.compile(r"(\d+) failed")
-PYTEST_ERROR_RE = re.compile(r"(\d+) errors?\b")
-PYTEST_SUMMARY_LINE_RE = re.compile(
-    r"^=*\s*(?:\d+ (?:passed|failed|errors?|skipped|xfailed|xpassed|warnings?"
-    r"|deselected)(?:,\s*)?)+.*\bin \d")
-PYTEST_CONFIG_FILES = ("pytest.ini", "pyproject.toml", "tox.ini",
-                       "setup.cfg", ".pytest.ini")
-HARNESS_INI = "_harness_pytest.ini"
-PYTEST_COLLECT_RE = re.compile(r"ERROR collecting|errors? during collection")
 SUBMISSION_BROKE_RE = re.compile(
     r"^E\s+((?:Syntax|Indentation|Tab|Import|ModuleNotFound|Name|Attribute|Type|Value)"
     r"Error.*)$", re.M)
@@ -65,51 +59,78 @@ def run_pytest_checker(task: Task, workspace: Path) -> dict:
     checker = task.checker
     if checker is None:
         return _record(0.0, "checker", "missing checker.py")
-    target = workspace / "test_checker.py"
-    shutil.copyfile(checker, target)
-    ini = workspace / HARNESS_INI
-    ini.write_text("[pytest]\n", encoding="utf-8")
-    cmd = [sys.executable, "-I", "-m", "pytest", str(target.name), "-q",
-           "--tb=line", "-p", "no:cacheprovider", "--color=no",
-           "--noconftest", "-c", HARNESS_INI, "--rootdir", "."]
-    timeout = task.checker_timeout_s
+    source = checker.read_text(encoding="utf-8-sig")
+    expected = {n.name for n in ast.parse(source).body
+                if isinstance(n, ast.FunctionDef) and n.name.startswith("test_")}
+    if not expected:
+        raise isolation.IsolationError("Checker declares no tests")
+    kind = getattr(task, "scoring_type", "pytest")
     from .util import child_env
-    env = child_env()
-    env["PYTEST_ADDOPTS"] = ""
+    env = child_env({"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTEST_ADDOPTS": ""})
     env.pop("PYTEST_PLUGINS", None)
-    local_browsers = config.ROOT / ".pw-browsers"
-    if local_browsers.is_dir():
-        env["PLAYWRIGHT_BROWSERS_PATH"] = str(local_browsers)
-    else:
-        try:
-            home = env.get("USERPROFILE") or env.get("HOME") or str(Path.home())
-            env.setdefault("USERPROFILE", home)
-            env.setdefault("LOCALAPPDATA", str(Path(home) / "AppData" / "Local"))
-            env.setdefault("PLAYWRIGHT_BROWSERS_PATH",
-                           str(Path(env["LOCALAPPDATA"]) / "ms-playwright"))
-        except (RuntimeError, OSError):
-            pass
-    try:
-        proc = run_capped(
-            cmd, timeout, cwd=str(workspace), text=True,
-            encoding="utf-8", errors="replace", env=env,
-            stdin=subprocess.DEVNULL)
-    finally:
-        ini.unlink(missing_ok=True)
-    if proc.timed_out:
-        return _record(0.0, "checker", f"checker timed out after {timeout}s")
-    out = (proc.stdout or "") + "\n" + (proc.stderr or "")
-    passed, failed = _tally(out)
+    if (config.ROOT / ".pw-browsers").is_dir():
+        env["PLAYWRIGHT_BROWSERS_PATH"] = str(config.ROOT / ".pw-browsers")
+    env.pop("SUITE_GRADING_PROFILE", None)
+    env.pop("SUITE_GRADING_TEMP", None)
+    with tempfile.TemporaryDirectory(prefix="suite-check-") as temp, contextlib.ExitStack() as stack:
+        if kind == "pytest":
+            isolation.require_windows()
+            from .winprocess import profile
+            env["SUITE_GRADING_PROFILE"] = stack.enter_context(profile())
+        env["SUITE_GRADING_TEMP"] = temp
+        env["TMP"] = env["TEMP"] = temp
+        root = Path(temp)
+        work = root / "work"
+        work.mkdir()
+        isolation.copy_files(workspace, work, exclude=("test_checker.py", "_harness_pytest.ini"))
+        target = work / "test_checker.py"
+        target.write_text(source, encoding="utf-8")
+        (work / "_harness_pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+        result = root / "outcomes.json"
+        cmd = [sys.executable, "-I", "-B", "-X", "utf8", str(Path(__file__).with_name("grade.py")),
+               str(target), str(result), kind]
+        proc = run_capped(cmd, task.checker_timeout_s, cwd=str(work), env=env,
+                          stdin=subprocess.DEVNULL)
+        if proc.timed_out:
+            return _record(0.0, "checker", f"checker timed out after {task.checker_timeout_s}s")
+        if sys.platform == "win32":
+            from .winprocess import DISK_EXIT, MONITOR_EXIT
+            if proc.returncode in (DISK_EXIT, MONITOR_EXIT):
+                raise isolation.IsolationError("Checker scratch budget exceeded" if proc.returncode == DISK_EXIT
+                                               else "Checker scratch monitoring failed")
+        if proc.output_exceeded or not result.is_file():
+            raise isolation.IsolationError(f"Checker failed ({proc.returncode}): {proc.stderr[-500:]}")
+        receipt = json.loads(result.read_text(encoding="utf-8"))
+        if receipt.get("exit") != proc.returncode:
+            raise isolation.IsolationError("Checker process and result disagree")
+        receipt["detail"] = proc.stdout + "\n" + proc.stderr
+    saved = isolation.safe_path(workspace, "test_checker.py")
+    saved.write_bytes(checker.read_bytes())
+    return _grade_receipt(task, expected, receipt)
+
+
+def _grade_receipt(task, expected, receipt):
+    out = receipt.get("detail", "")
+    tests = receipt.get("tests")
+    status = receipt.get("exit")
+    if status == 2 and receipt.get("collection") and tests == {}:
+        why = SUBMISSION_BROKE_RE.search("\n".join(receipt["collection"]))
+        if why:
+            return _record(0.0, "checker", f"submission does not import — {why[1].strip()}",
+                           detail=_tail(out))
+    if (type(status) is not int or status not in (0, 1) or not isinstance(tests, dict)
+            or receipt.get("collection") or set(tests) != expected
+            or ("skipped" in tests.values() and not (
+                getattr(task, "id", None) == "web-013-billiards"
+                and tests.get("test_sim_api_present") == "failed"))
+            or any(v not in ("passed", "failed", "skipped") for v in tests.values())
+            or (status == 1) != ("failed" in tests.values())):
+        raise isolation.IsolationError("Incomplete or inconsistent checker receipt")
+    passed = list(tests.values()).count("passed")
+    failed = list(tests.values()).count("failed")
     total = passed + failed
-    if passed == 0 and PYTEST_COLLECT_RE.search(out):
-        why = SUBMISSION_BROKE_RE.search(out)
-        reason = why.group(1).strip() if why else "the test module could not be imported"
-        return _record(0.0, "checker",
-                       f"submission does not import — no test ran ({reason})",
-                       detail=_tail(out))
-    if total == 0:
-        return _record(0.0, "checker", f"no tests ran (exit {proc.returncode})",
-                       detail=_tail(out))
+    if not total:
+        raise isolation.IsolationError("No tests ran")
     cap = float(task.scoring.get("automated_max", 1.0))
     frac = passed / total
     score = frac * cap
@@ -117,7 +138,7 @@ def run_pytest_checker(task: Task, workspace: Path) -> dict:
             if cap < 1.0 else "")
     gate = task.scoring.get("gate") or {}
     sub = gate.get("when_failed", "")
-    if sub and re.search(rf"(?im)^FAILED[^\n]*{re.escape(sub)}", out):
+    if sub and any(sub in name and state == "failed" for name, state in tests.items()):
         gcap = float(gate.get("cap", 0.5))
         if score > gcap:
             score = gcap
@@ -198,24 +219,6 @@ def _to_float(s: str) -> float:
         num, _, den = tok.partition("/")
         return float(num) / float(den)
     return float(tok)
-
-
-def _first_int(pattern: re.Pattern, text: str) -> int:
-    m = pattern.search(text)
-    return int(m.group(1)) if m else 0
-
-
-def _tally(out: str) -> tuple[int, int]:
-    """Counts from pytest's FINAL summary line only. Short-summary lines
-    ("FAILED t - AssertionError: 100 passed") and warnings print before it and
-    carry model-controlled text, so the first match in the output is not the
-    tally."""
-    for line in reversed(out.splitlines()):
-        if PYTEST_SUMMARY_LINE_RE.match(line.strip()):
-            return (_first_int(PYTEST_PASSED_RE, line),
-                    _first_int(PYTEST_FAILED_RE, line)
-                    + _first_int(PYTEST_ERROR_RE, line))
-    return 0, 0
 
 
 def _tail(text: str, lines: int = 30) -> str:

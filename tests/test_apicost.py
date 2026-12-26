@@ -261,7 +261,9 @@ def test_the_probe_only_twin_stays_out_of_normal_runs():
     enabled = {m.name for m in load_models()}
     allm = [m for m in load_models(include_disabled=True)
             if m.name.startswith(("claude-api-", "claude-or-"))]
-    assert len(allm) >= 12, f"expected a twin pair per CLI model, got {len(allm)}"
+    assert {m.compare_key for m in allm if m.name.startswith("claude-or-")} == {
+        "claude-fable-5", "claude-opus-5", "claude-opus-4-8", "claude-sonnet-5",
+        "claude-sonnet-4-6", "claude-haiku-4-5"}
     for m in allm:
         assert m.compare_key, m.name
         if m.name.startswith("claude-or-"):
@@ -270,7 +272,7 @@ def test_the_probe_only_twin_stays_out_of_normal_runs():
             assert m.show_in_reports is False, m.name
 
 
-def test_each_configured_comparison_has_a_full_set_of_avenues():
+def test_comparisons_match_registered_avenues():
     from harness import apicost
     from harness.registry import load_models
     ms = load_models(include_disabled=True)
@@ -278,7 +280,10 @@ def test_each_configured_comparison_has_a_full_set_of_avenues():
     g = apicost.groups(ms)
     assert len(g) <= len(cli)
     for k, per in g.items():
-        assert set(per) == {"cli", "api", "gateway"}, (k, sorted(per))
+        expected = {"cli", "api", "gateway"}
+        if k == "claude-fable-5" and not any(m.name == "claude-api-fable-5" for m in ms):
+            expected.remove("api")
+        assert set(per) == expected, (k, sorted(per))
 
 
 def test_each_avenue_of_a_group_prices_the_same_model_the_same_way():
@@ -534,7 +539,12 @@ def test_every_cost_bearing_page_shows_the_basis_note():
     src = ((config.ROOT / "harness" / "report.py").read_text(encoding="utf-8") + "\n" + "\n".join(p.read_text(encoding="utf-8") for p in sorted((config.ROOT / "harness" / "presentation").glob("*"))))
     assert src.count("{{ cost_note|safe }}") >= 5, (
         "the note belongs under every table that shows a cost")
-    for tpl in ("INDEX_TEMPLATE", "MODEL_TEMPLATE", "COMPARE_TEMPLATE",
+    from harness import report
+    import inspect
+    index = inspect.getsource(report.build_index)
+    assert "cost_note=cost_note()" in index and "template.render(**context" in index
+    assert "{{ cost_note|safe }}" in report.INDEX_TEMPLATE
+    for tpl in ("MODEL_TEMPLATE", "COMPARE_TEMPLATE",
                 "TASK_TEMPLATE", "RUN_TEMPLATE", "INFO_TEMPLATE"):
         i = src.index(f"    return _compiled({tpl}).render(")
         assert "cost_note=cost_note(" in src[i:i + 200], tpl
@@ -692,6 +702,10 @@ def test_a_metered_model_still_reports_its_cost():
         if m not in full or m.startswith(("claude-cli", "codex-cli")):
             continue
         s = rp._summarize(rs)
+        if s["local"]:
+            assert s["cost_basis"] == "gpu_energy", m
+            assert s["cost_val"] == (rp._energy_usd(s["energy_wh_val"]) or None)
+            continue
         assert s["cost_basis"] == "as-run", m
         if s["cost_val"]:
             priced += 1
@@ -704,7 +718,8 @@ def test_the_api_twins_are_scored_entries_and_the_gateway_twins_are_not():
     ms = {m.name: m for m in load_models(include_disabled=True)}
     api = [m for n, m in ms.items() if n.startswith("claude-api-")]
     gw = [m for n, m in ms.items() if n.startswith("claude-or-")]
-    assert len(api) == 6 and len(gw) == 6
+    required = {m.compare_key for m in gw} - {"claude-fable-5"}
+    assert required and required <= {m.compare_key for m in api} <= {m.compare_key for m in gw}
     for m in api:
         assert m.enabled and m.show_in_reports, m.name
         assert m.supports_tools is True, (
@@ -739,7 +754,10 @@ def test_a_cli_and_api_twin_never_share_an_aggregation_key():
     for m in ms:
         by_key.setdefault(m.compare_key, []).append(m.name)
     for key, group in by_key.items():
-        assert len(group) in (1, 3), (key, group)
+        if len(group) == 2:
+            assert set(group) == {"claude-cli-fable-5", "claude-or-fable-5"}
+        else:
+            assert len(group) in (1, 3), (key, group)
         assert len({n.split("-")[1] for n in group}) == len(group), (
             f"{key}: the three avenues must be distinct model names or their "
             f"cells blend into one mean")
@@ -956,7 +974,9 @@ def test_the_checker_does_not_copy_the_whole_environment():
     assert "os.environ.copy()" not in src, (
         "the checker executes the model's own submission; copying the "
         "environment hands it every API key the harness holds")
-    assert "child_env()" in src
+    assert 'env = child_env({"PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1", "PYTEST_ADDOPTS": ""})' in src
+    assert 'env.pop("PYTEST_PLUGINS", None)' in src
+    assert 'cwd=str(work), env=env' in src
 
 
 def test_run_capped_defaults_to_a_scrubbed_environment():
