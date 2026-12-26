@@ -54,3 +54,26 @@ def test_operator_build_is_detected_by_the_private_cli_module():
     from harness import config
 
     assert config.is_operator_build() == (ROOT / "harness" / "_control_cli.py").is_file()
+
+
+def test_pip_constraints_are_discoverable_in_public_export():
+    from harness.boundary import PUBLIC_FILES
+
+    requirements = (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
+    references = [line for line in requirements if line.startswith(("-c", "--constraint"))]
+    assert references == ["-c constraints.txt"]
+    name = references[0].split()[1]
+    assert {"requirements.txt", name} <= set(PUBLIC_FILES)
+    pins = {}
+    for line in (ROOT / name).read_text(encoding="utf-8").splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        match = re.fullmatch(r"([\w.-]+)==([^\s*]+)", line)
+        assert match, line
+        package, version = match.groups()
+        key = re.sub(r"[-_.]+", "-", package.lower())
+        assert key not in pins, package
+        pins[key] = version
+    direct = {re.split(r"[<>=!~]", line)[0].lower() for line in requirements
+              if line and not line.startswith(("#", "-"))}
+    assert direct and direct <= pins.keys()

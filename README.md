@@ -236,4 +236,4 @@ are checked separately against 16 MiB and 1,024 files before copy-back.
 
 New agentic CLI results use harness-mediated tools. Keep them separate from
 historical native-agent measurements when comparing tool behavior and latency.
-Dependency versions for this environment are pinned in requirements.lock.
+Dependency versions for this environment are pinned in constraints.txt.

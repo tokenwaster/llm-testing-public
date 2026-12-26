@@ -68,7 +68,7 @@ PUBLIC_TREES = ["tasks", "tasks-refs", "tests", "runs", "archive",
                 "special", "harness/presentation"]
 
 
-PUBLIC_FILES = ["CHANGELOG.md", "LICENSE", "requirements.txt", "requirements.lock",
+PUBLIC_FILES = ["CHANGELOG.md", "LICENSE", "requirements.txt", "constraints.txt",
                 "harness.ps1", "pytest.ini", "SUITE_VERSION", "directives.yaml",
                 "families.yaml", ".gitignore"]
 

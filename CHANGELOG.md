@@ -26,6 +26,11 @@ that version — there is never an `## Unreleased` stranded between two releases
 
 ## Unreleased
 
+## 0.7.53 — Dependabot constraint discovery
+
+- Move the existing Python pins to constraints.txt so Dependabot can follow the pip constraint reference. All 20 pinned versions remain unchanged.
+- Include the constraints file in the public export and check that every direct dependency has an exact pin.
+
 ## 0.7.52 — Reasoning effort visibility
 
 - Show recorded reasoning effort separately from documented model and provider defaults on public and private profiles. Identify mixed and unrecorded trial settings without inferring historical levels from current CLI settings.
