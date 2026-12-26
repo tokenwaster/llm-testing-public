@@ -13,36 +13,67 @@ _SENSITIVE_NAMES = {'.env', 'interfaces.yaml', 'settings.local.json', 'secrets.l
                     'mirror.json', 'id_rsa', 'id_ed25519', 'credentials.json'}
 
 
-def guard_tree(root: Path) -> None:
-    """Inspect final bytes, never print a credential in error output."""
+def _scan_file(path: Path) -> bool:
+    with path.open('rb') as stream:
+        tail = b''
+        while chunk := stream.read(1024 * 1024):
+            if _CREDENTIALS.search(tail + chunk):
+                return True
+            tail = chunk[-512:]
+    return False
+
+
+def guard_tree(root: Path, *, progress=None) -> None:
+    """Check every final file. Keep disk reads and queued work bounded."""
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    from itertools import islice
+
+    if root.is_symlink() or (hasattr(root, "is_junction") and root.is_junction()):
+        raise RuntimeError("Public export refused: linked root")
     root = root.resolve()
     failures = []
-    for path in root.rglob('*'):
-        rel = path.relative_to(root)
-        if {'.git', '__pycache__', '.pytest_cache'} & set(rel.parts):
-            continue
-        if path.is_symlink() or (hasattr(path, 'is_junction') and path.is_junction()):
-            failures.append(f'{rel}: linked path')
-            continue
-        if not path.is_file():
-            continue
-        if (path.name.lower().startswith("results.sqlite3")
-                or path.name.lower() in _SENSITIVE_NAMES or path.name.lower().startswith('.env.')
-                or path.name.endswith('.local.json') or path.suffix.lower() in {'.pem', '.key', '.pfx'}
-                or rel.parts[0] in {'studio', 'watch', 'scouts', 'private'}
-                or (rel.parts[0] == 'harness' and path.stem in PRIVATE_HARNESS)
-                or rel.as_posix() == 'harness/_control_cli.py'):
-            failures.append(f'{rel}: private file')
-            continue
-        with path.open('rb') as stream:
-            tail = b''
-            while chunk := stream.read(1024 * 1024):
-                if _CREDENTIALS.search(tail + chunk):
-                    failures.append(f'{rel}: credential-shaped content')
-                    break
-                tail = chunk[-512:]
+
+    def files(directory):
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                path = Path(entry.path)
+                rel = path.relative_to(root)
+                if entry.is_symlink() or (hasattr(entry, 'is_junction') and entry.is_junction()):
+                    failures.append(f'{rel}: linked path')
+                    continue
+                if entry.name in {'.git', '__pycache__', '.pytest_cache'}:
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    yield from files(path)
+                    continue
+                if not entry.is_file(follow_symlinks=False):
+                    raise RuntimeError(f'Public export refused: unexpected file type {rel}')
+                if (path.name.lower().startswith("results.sqlite3")
+                        or path.name.lower() in _SENSITIVE_NAMES or path.name.lower().startswith('.env.')
+                        or path.name.endswith('.local.json') or path.suffix.lower() in {'.pem', '.key', '.pfx'}
+                        or rel.parts[0] in {'studio', 'watch', 'scouts', 'private'}
+                        or (rel.parts[0] == 'harness' and path.stem in PRIVATE_HARNESS)
+                        or rel.as_posix() == 'harness/_control_cli.py'):
+                    failures.append(f'{rel}: private file')
+                    continue
+                yield path
+
+    paths = files(root)
+    count = 0
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        while batch := list(islice(paths, 256)):
+            for path, hit in zip(batch, pool.map(_scan_file, batch)):
+                if hit:
+                    failures.append(f'{path.relative_to(root)}: credential-shaped content')
+            count += len(batch)
+            if progress and count % 1024 == 0:
+                progress(f"Checking final files · {count:,} scanned")
     if failures:
         raise RuntimeError('Public export refused:\n' + '\n'.join(failures[:30]))
+    if progress:
+        progress(f"Credential and file checks passed · {count:,} files")
+
 
 PUBLIC_HARNESS = [
     "__init__.py", "__main__.py", "config.py", "util.py", "registry.py",
@@ -87,7 +118,7 @@ NEVER = {".git", ".env", "interfaces.yaml", "CONTENT-PLAN.md", "watch", "scouts"
          "test_export_complete.py",
          "test_thinking_probe.py", "test_probe_topup.py",
          "test_operator_style.py",
-         "test_spend_ui.py", "test_cli_forecast.py", "test_dashboard.py", "test_family_editor.py"}
+         "test_publish.py", "test_spend_ui.py", "test_cli_forecast.py", "test_dashboard.py", "test_family_editor.py"}
 
 
 def _verify_no_private_imports(dst: Path) -> list[str]:
@@ -116,10 +147,21 @@ def _verify_no_private_imports(dst: Path) -> list[str]:
         return None
 
     DATA = {"runs", "archive", "reports", "special"}
-    for py in sorted(dst.rglob("*.py")):
+
+    def sources(folder):
+        for path in folder.iterdir():
+            if path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction()):
+                hits.append(f"{path.relative_to(dst)}: linked path")
+                continue
+            if path.name in DATA or path.name == ".git":
+                continue
+            if path.is_dir():
+                yield from sources(path)
+            elif path.suffix.lower() == ".py":
+                yield path
+
+    for py in sorted(sources(dst)):
         rel = py.relative_to(dst)
-        if DATA & set(rel.parts):
-            continue
         try:
             tree = ast.parse(py.read_text(encoding="utf-8"))
         except SyntaxError as e:

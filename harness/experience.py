@@ -362,16 +362,18 @@ def sharing_footer(source: str, version: str, asof: str, prefix: str) -> str:
     return source.replace('</head>', meta + '</head>', 1).replace('</body>', footer + script + '</body>', 1)
 
 
-def pin_evidence(root: Path, revision: str) -> int:
+def pin_evidence(root: Path, revision: str, *, progress=None) -> int:
     """Bind all report receipts to a committed public snapshot, never private HEAD."""
     from .security import secure_report
     if not re.fullmatch(r'[0-9a-f]{40}', revision):
         raise ValueError('expected a public commit hash')
     pattern = re.compile(r'(https://github\.com/tokenwaster/llm-testing-public/(?:tree|blob)/)(?:main|[0-9a-f]{40})(/(?:runs|archive|special|tasks|tasks-refs)(?:/|["\s]))')
     changed = 0
-    for path in (root / 'reports').rglob('*'):
-        if not path.is_file() or path.suffix not in {'.html', '.json', '.csv'}:
-            continue
+    paths = [p for p in (root / 'reports').rglob('*')
+             if p.suffix in {'.html', '.json', '.csv'} and p.is_file()]
+    for index, path in enumerate(paths, 1):
+        if progress and (index % 100 == 0 or index == len(paths)):
+            progress(f"Pinning report links · {index:,}/{len(paths):,}")
         source = path.read_text(encoding='utf-8-sig')
         pinned = pattern.sub(lambda m: m[1] + revision + m[2], source)
         if path.suffix == '.html':

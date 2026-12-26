@@ -26,6 +26,12 @@ that version — there is never an `## Unreleased` stranded between two releases
 
 ## Unreleased
 
+## 0.7.54 — Publishing performance and live progress
+
+- Review and commit a single verified public export with the CLI's --review option. Refuse to commit if the staged tree changes during review.
+- Show elapsed time, stages and file counts in the CLI and Manage results. Background publishing continues across browser refreshes.
+- Combine report cleanup and script hashing in one pass, scan files with bounded parallel reads and retain the final security checks after pinning evidence links.
+
 ## 0.7.53 — Dependabot constraint discovery
 
 - Move the existing Python pins to constraints.txt so Dependabot can follow the pip constraint reference. All 20 pinned versions remain unchanged.

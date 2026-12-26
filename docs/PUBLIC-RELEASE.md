@@ -138,12 +138,15 @@ modules must not `import` watch / jobs / review / scout / rename / studio.
 `tests/test_boundary.py` fails the build if they do. (The reverse is fine and
 expected: the private layer imports the public instrument freely.)
 
-## How a release happens
+## Standalone export inspection
 
 ```
 python tools/export_public.py            # dry run: shows exactly what ships
 python tools/export_public.py --out dist/public --verify
 ```
+
+Use these commands only when inspecting an export separately. For a release,
+use the publisher below once. It runs this same exporter with verification.
 
 The script copies the allowlist into a clean tree, then **statically checks that
 nothing in it imports a private module** — so an accidental dependency is caught
@@ -172,13 +175,23 @@ commits and optionally pushes from `dist/public`, which is its own repo:
 
 ```
 harness publish -m "message"           # export + verify + commit locally
-harness publish -m "message" --push    # ...and push to origin
+harness publish --review -m "message" --push    # review the staged diff before committing and pushing
 ```
 
 Also on **/manage → Publish to GitHub** (operator-only; `harness/publish.py` is
 in `PRIVATE_HARNESS`, so a public deployment has no publish route at all).
 
-Three rules are enforced in code, not by discipline:
+With `--review`, inspect the staged changes from another terminal with
+`git -C dist/public diff --cached`. The command checks that the reviewed
+index has not changed before committing. Cancel to leave the export staged
+without committing or pushing. Each invocation starts a fresh verified build.
+
+The terminal streams elapsed time and stage updates. Manage results runs its
+publication in the background and reconnects to the same progress log on
+reload. Keep the server running until the job finishes. The log reports Git
+push completion. Check the website deployment separately.
+
+Three rules are enforced in code:
 
 1. **Private history can never travel.** `dist/public` is `git init`-ed fresh;
    publishing refuses if the private repo is ever a remote of it.
