@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Mini Spreadsheet</title>
+<style>
+  body {font-family: sans-serif; margin:0; background:#fafafa;}
+  #sheet {width:630px;height:500px;border-collapse:collapse;table-layout:fixed;}
+  #sheet th, #sheet td {border:1px solid #ccc;box-sizing:border-box;height:30px;}
+  #sheet th.row-header {width:30px;text-align:right;padding-right:5px;}
+  #sheet th.col-header {width:60px;}
+  #sheet td {vertical-align:middle;text-align:center;}
+  .cell {width:100%;height:100%;box-sizing:border-box;font-size:14px;}
+  #csv {width:100%;height:100px;box-sizing:border-box;margin-top:10px;}
+  #export {padding:5px 10px;cursor:pointer;}
+</style>
+</head>
+<body>
+<table id="sheet">
+  <thead>
+    <tr>
+      <th class="row-header"></th>
+      <th class="col-header">A</th><th class="col-header">B</th><th class="col-header">C</th><th class="col-header">D</th><th class="col-header">E</th><th class="col-header">F</th><th class="col-header">G</th><th class="col-header">H</th><th class="col-header">I</th><th class="col-header">J</th>
+    </tr>
+  </thead>
+  <tbody>
+  </tbody>
+</table>
+<textarea id="csv" rows="1" cols="0"></textarea>
+<button id="export">Export CSV</button>
+
+<script>
+(() => {
+  'use strict';
+
+  const COL_START = 'A'.charCodeAt(0);
+
+  const raw = {};
+  const displayed = {};
+  const allCoords = [];
+
+  for (let col = 0; col < 10; col++) {
+    for (let row = 0; row < 10; row++) {
+      const c = String.fromCharCode(COL_START + col) + (row + 1);
+      allCoords.push(c);
+      raw[c] = '';
+    }
+  }
+
+  function coordToId(col, row) {
+    const letter = String.fromCharCode(COL_START + col);
+    return letter + (row + 1);
+  }
+
+  const refRegex = /^[A-J](10|[1-9])$/;
+
+  function tokenize(expr) {
+    const tokens = [];
+    let i = 0;
+    while (i < expr.length) {
+      const ch = expr[i];
+      if (ch === ' ') { i++; continue; }
+      if (/[\d.]/.test(ch)) {
+        let j = i;
+        while (j < expr.length && /[\d.]/.test(expr[j])) j++;
+        const numStr = expr.slice(i, j);
+        tokens.push({type: 'num', value: parseFloat(numStr)});
+        i = j;
+      } else if (/[A-J]/.test(ch) && i+1 < expr.length) {
+        const letter = ch;
+        let j = i+1;
+        while (j < expr.length && /[0-9]/.test(expr[j])) j++;
+        const refStr = letter + expr.slice(i+1, j);
+        if (refRegex.test(refStr)) {
+          tokens.push({type: 'ref', value: refStr});
+        } else {
+          tokens.push({type: 'ref', value: refStr});
+        }
+        i = j;
+      } else if (ch === '(' || ch === ')') {
+        tokens.push({type: 'paren', value: ch});
+        i++;
+      } else if (ch === '+' || ch === '-' || ch === '*' || ch === '/') {
+        tokens.push({type: 'op', value: ch});
+        i++;
+      } else {
+        throw new Error('Invalid character: ' + ch);
+      }
+    }
+    return tokens;
+  }
+
+  function toPostfix(tokens) {
+    const output = [];
+    const ops = [];
+    const prec = { '+':1, '-':1, '*':2, '/':2 };
+    for (const tok of tokens) {
+      if (tok.type === 'num') {
+        output.push(tok.value);
+      } else if (tok.type === 'ref') {
+        output.push(tok.value);
+      } else if (tok.type === 'paren') {
+        if (tok.value === '(') {
+          ops.push(tok);
+        } else {
+          while (ops.length && ops[ops.length-1].value !== '(') {
+            output.push(ops.pop().value);
+          }
+          if (ops.length) ops.pop();
+        }
+      } else if (tok.type === 'op') {
+        const op = tok.value;
+        while (ops.length && ops[ops.length-1].value !== '(' &&
+               prec[ops[ops.length-1].value] >= prec[op]) {
+          output.push(ops.pop().value);
+        }
+        ops.push(op);
+      }
+    }
+    while (ops.length) {
+      output.push(ops.pop().value);
+    }
+    return output;
+  }
+
+  function recomputeAll() {
+    function buildAdj() {
+      const adj = {};
+      for (const c of allCoords) {
+        const r = raw[c];
+        if (r && r.startsWith('=')) {
+          try {
+            const tokens = tokenize(r.slice(1));
+            const refs = new Set();
+            for (const tok of tokens) {
+              if (tok.type === 'ref') {
+                if (refRegex.test(tok.value)) {
+                  refs.add(tok.value);
+                }
+              }
+            }
+            adj[c] = refs;
+          } catch {
+            adj[c] = new Set();
+          }
+        } else {
+          adj[c] = new Set();
+        }
+      }
+      return adj;
+    }
+
+    function findCycleNodes() {
+      const adj = buildAdj();
+      const indexMap = new Map();
+      const lowlinkMap = new Map();
+      const onStack = new Set();
+      const stack = [];
+      let idx = 0;
+      const sccs = [];
+
+      function strongconnect(v) {
+        indexMap.set(v, idx);
+        lowlinkMap.set(v, idx);
+        idx++;
+        stack.push(v);
+        onStack.add(v);
+
+        for (const w of (adj[v] || [])) {
+          if (!indexMap.has(w)) {
+            strongconnect(w);
+            lowlinkMap.set(v, Math.min(lowlinkMap.get(v), lowlinkMap.get(w)));
+          } else if (onStack.has(w)) {
+            lowlinkMap.set(v, Math.min(lowlinkMap.get(v), indexMap.get(w)));
+          }
+        }
+
+        if (lowlinkMap.get(v) === indexMap.get(v)) {
+          const scc = [];
+          let w;
+          do {
+            w = stack.pop();
+            onStack.delete(w);
+            scc.push(w);
+          } while (w !== v);
+          sccs.push(scc);
+        }
+      }
+
+      for (const c of allCoords) {
+        if (!indexMap.has(c)) strongconnect(c);
+      }
+
+      const cycleNodes = new Set();
+      for (const scc of sccs) {
+        if (scc.length > 1) {
+          for (const node of scc) cycleNodes.add(node);
+        } else if (scc.length === 1) {
+          const node = scc[0];
+          if (adj[node] && adj[node].has(node)) {
+            cycleNodes.add(node);
+          }
+        }
+      }
+      return cycleNodes;
+    }
+
+    const cycleNodes = findCycleNodes();
+    const computed = new Set();
+
+    function computeDisplay(coord) {
+      if (computed.has(coord)) return displayed[coord];
+      if (cycleNodes.has(coord)) {
+        displayed[coord] = '#CYCLE';
+        computed.add(coord);
+        return displayed[coord];
+      }
+      const r = raw[coord];
+      if (!r) {
+        displayed[coord] = '0';
+        computed.add(coord);
+        return displayed[coord];
+      }
+      if (!r.startsWith('=')) {
+        displayed[coord] = r;
+        computed.add(coord);
+        return displayed[coord];
+      }
+      try {
+        const expr = r.slice(1);
+        const tokens = tokenize(expr);
+        const postfix = toPostfix(tokens);
+        const stack = [];
+        for (const tok of postfix) {
+          if (typeof tok === 'number') {
+            stack.push(tok);
+          } else if (typeof tok === 'string') {
+            if (refRegex.test(tok)) {
+              if (!computed.has(tok)) {
+                computeDisplay(tok);
+              }
+              const d = displayed[tok];
+              if (d === '#ERR' || d === '#CYCLE') {
+                throw new Error('Non-numeric');
+              }
+              stack.push(Number(d));
+            } else if (tok === '+' || tok === '-' || tok === '*' || tok === '/') {
+              const b = stack.pop();
+              const a = stack.pop();
+              let res;
+              switch(tok) {
+                case '+': res = a + b; break;
+                case '-': res = a - b; break;
+                case '*': res = a * b; break;
+                case '/': 
+                  if (b === 0) throw new Error('Division by zero');
+                  res = a / b; break;
+              }
+              stack.push(res);
+            } else {
+              throw new Error('Unknown token: ' + tok);
+            }
+          }
+        }
+        const result = stack[0];
+        if (!isFinite(result)) {
+          displayed[coord] = '#ERR';
+        } else {
+          displayed[coord] = String(result);
+        }
+      } catch (e) {
+        displayed[coord] = '#ERR';
+      }
+      computed.add(coord);
+      return displayed[coord];
+    }
+
+    for (const c of allCoords) {
+      computeDisplay(c);
+    }
+
+    const inputs = document.querySelectorAll('.cell');
+    inputs.forEach(input => {
+      const coord = input.id.replace('cell-', '');
+      input.value = displayed[coord] || '';
+    });
+  }
+
+  function setupCellEvents() {
+    const inputs = document.querySelectorAll('.cell');
+    inputs.forEach(input => {
+      input.addEventListener('focus', function() {
+        const coord = input.id.replace('cell-', '');
+        input.value = raw[coord] || '';
+      });
+      input.addEventListener('blur', function() {
+        const coord = input.id.replace('cell-', '');
+        const newRaw = input.value;
+        raw[coord] = newRaw;
+        input.dataset.raw = newRaw;
+        recomputeAll();
+      });
+      input.addEventListener('keydown', function(e) {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          input.blur();
+        }
+      });
+    });
+  }
+
+  function init() {
+    const tbody = document.querySelector('#sheet tbody');
+
+    for (let row = 0; row < 10; row++) {
+      const tr = document.createElement('tr');
+      const thRow = document.createElement('th');
+      thRow.className = 'row-header';
+      thRow.textContent = row + 1;
+      tr.appendChild(thRow);
+      for (let col = 0; col < 10; col++) {
+        const c = coordToId(col, row);
+        const td = document.createElement('td');
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.id = 'cell-' + c;
+        input.className = 'cell';
+        input.dataset.raw = '';
+        td.appendChild(input);
+        tr.appendChild(td);
+      }
+      tbody.appendChild(tr);
+    }
+
+    recomputeAll();
+    setupCellEvents();
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
+
+  window.sheet = {
+    set: function(id, text) {
+      raw[id] = text;
+      const input = document.getElementById('cell-' + id);
+      if (input) {
+        input.dataset.raw = text;
+      }
+      recomputeAll();
+    },
+    get: function(id) {
+      return displayed[id] || '';
+    },
+    raw: function(id) {
+      return raw[id] || '';
+    }
+  };
+})();
+</script>
+</body>
+</html>

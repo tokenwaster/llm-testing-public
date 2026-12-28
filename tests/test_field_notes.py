@@ -3,6 +3,33 @@ from types import SimpleNamespace
 from harness import report
 
 
+def test_closing_notes_respect_coverage_frontier_flag_and_exact_pass_boundary():
+    spark = "muse-spark-1.3"
+    ledger = "ctx-014-cascade-ledger-128k"
+    tasks = dict.fromkeys([ledger, *(f"task-{i}" for i in range(57))], 1)
+    rows = {spark: {**tasks, ledger: .8}, "peer": {**tasks, ledger: 0},
+            "partial": {ledger: 1}}
+    registry = {m: SimpleNamespace(enabled=True, frontier=True) for m in rows}
+
+    def notes_by_kind():
+        result = {}
+        report._closing_notes(rows, tasks, registry,
+                              lambda kind, models, weight, title, body, *args, **kw:
+                              result.update({kind: (title, body)}))
+        return result
+
+    result = notes_by_kind()
+    assert "0.800" in result["Frontier entry"][1]
+    assert "57 tasks" in result["Frontier coverage"][0]
+    assert "1 of 2" in result["Ledger challenge"][1]
+    rows[spark][ledger] = .79999
+    assert "Frontier entry" not in notes_by_kind()
+    rows[spark][ledger] = .8
+    registry[spark].frontier = False
+    assert "Frontier coverage" not in notes_by_kind()
+    assert "Frontier entry" not in notes_by_kind()
+
+
 def notes(rows, *, aliases=None, local=(), size=12, estimates=None):
     tasks = {f"task-{i:03}": SimpleNamespace(category="code" if i < 6 else "math",
                                             content_hash="v1", title=f"Puzzle {i}")
@@ -191,3 +218,59 @@ def test_muse_and_ornith_require_verified_full_local_results():
     assert {"Local leader", "Ornith generations"}.isdisjoint(findings())
     results.pop()
     assert "Ornith generations" not in findings()
+
+
+def test_precision_notes_follow_reviewed_scores_and_matched_sweeps():
+    from copy import deepcopy
+    from harness import quantization as q
+
+    defs = {tid: SimpleNamespace(content_hash="v", category="code", title=tid)
+            for tid in ["web-001-a", "rs-001-b", "rs-002-c"]}
+    runs = []
+
+    def sweep(model, quant, size, ctx, scores, peak):
+        group = model.split("-")[0]
+        manifest = dict(model_sampling={model: dict(max_tokens=32768)},
+                        env={"gpu":"GPU"}, mode="serial", suite_version="0.7.54")
+        weights = dict(gguf_file=model+".gguf", gguf_bytes=size, variant_group=group,
+                       quantization=quant, verified=True)
+        results = [dict(model=model, task=tid, task_hash="v", category="code",
+                        score=dict(status="scored", score=value), status="ok",
+                        model_meta=dict(local=True, gpu=dict(vram_peak_mb=peak)),
+                        context=dict(loaded=ctx), sampling_used={}, weights=weights,
+                        tier=1, attempts=[], wall_ms=1, n_retries=0)
+                   for tid, value in zip(defs, scores)]
+        runs.append(dict(run_id=str(len(runs)), results=results, manifest=manifest))
+        return results
+
+    l, b = "lfm3-1.7b-", "bienenelfe-mini-"
+    sweep(l+"q4_k_m", "Q4_K_M", 100, 1000, [0,1,1], 1000)
+    old = sweep(l+"bf16", "BF16", 300, 2000, [0,1,1], 1300)
+    new = sweep(l+"bf16", "BF16", 300, 1000, [.6,1,1], 1200)
+    sweep(b+"q4_k_m", "Q4_K_M", 100, 2000, [.9,1,1], 1300)
+    sweep(b+"q4_k_m", "Q4_K_M", 100, 1000, [.6,1,1], 1100)
+    sweep(b+"q6_k", "Q6_K", 200, 1000, [.9,1,1], 1500)
+
+    def findings(hidden=()):
+        data = report.collect_task_data(runs)
+        pairs = q.comparisons(data, defs, runs, [], hidden)
+        sums = {e["model"]:dict(local=True) for r in runs for e in r["results"]
+                if e["model"] not in hidden}
+        registry = {m:SimpleNamespace(variant_group=m.split("-")[0]) for m in sums}
+        notes = report._field_notes(data, defs, sums, {}, registry, [r["run_id"] for r in runs], [], pairs)
+        return {n["kind"]: n for n in notes}
+
+    before = deepcopy(runs)
+    notes = findings()
+    assert runs == before
+    assert "100%" in notes["Web app partial credit"]["body"]
+    assert "2/3" in notes["Web app partial credit"]["receipt"]
+    assert "1.07 → 1.46 GiB" in notes["Memory tradeoff"]["receipt"]
+    assert notes["Sweep variation"]["href"] == "quantizations.html#sweep-variation"
+    assert "Memory tradeoff" not in findings({b+"q6_k"})
+    old[0]["sampling_used"] = {"temperature": .1}
+    assert "Sweep variation" not in findings()
+    new[0]["score"]["score"] = .9
+    assert "Web app partial credit" not in findings()
+    runs[-1]["results"].pop()
+    assert "Memory tradeoff" not in findings()

@@ -13,8 +13,10 @@ request that produced it.
 
 ## Browsing the results
 
-Start with **Find a model** for a shortlist based on your work, deployment and
-measured constraints. **Stories** pairs saved model submissions with the behavior
+Search tested models on **Overview** or start with **Find a model** for a
+shortlist. In **Rankings**, select two fully scored models and choose
+**Compare selected**. **Analysis** groups hardware, cost and precision
+comparisons. **Evidence** has task results, run history and downloads. **Stories** pairs saved model submissions with the behavior
 required and the checker's actual observations. **Compare** preserves your selected
 work and offers task-matched uncertainty where the recorded conditions support it.
 

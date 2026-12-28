@@ -119,8 +119,15 @@ def test_the_brand_is_self_contained_and_themeable():
     from harness import report
     assert report.BRAND_NAME == "Token Waster"
     assert report.BRAND_SVG.startswith("<svg")
-    assert 'viewBox="0 0 32 32"' in report.BRAND_SVG, "square 32px footprint"
-    assert "currentColor" in report.BRAND_SVG, "must theme for dark and light"
+    assert 'width="32" height="32" viewBox="0 0 64 64"' in report.BRAND_SVG
+    from urllib.parse import unquote
+    from xml.etree import ElementTree
+    for svg, paths in [(report.BRAND_SVG, 5), (report.FAVICON_SVG, 2)]:
+        assert "prefers-color-scheme:light" in svg
+        assert len(ElementTree.fromstring(svg).findall("{*}path")) == paths
+        assert 'fill-rule="evenodd"' in svg
+    assert report.FAVICON_SVG in unquote(report.FAVICON_LINK)
+    assert report.FAVICON_SVG != report.BRAND_SVG
     assert "src=" not in report.BRAND_SVG, (
         "inlined on purpose: model/ and task/ pages sit one level down, so a "
         "file path would need per-page prefixing")

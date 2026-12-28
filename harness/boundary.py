@@ -77,11 +77,11 @@ def guard_tree(root: Path, *, progress=None) -> None:
 
 PUBLIC_HARNESS = [
     "__init__.py", "__main__.py", "config.py", "util.py", "registry.py",
-    "tasks.py", "adapters.py", "scoring.py", "runner.py", "telemetry.py",
+    "tasks.py", "adapters.py", "scoring.py", "runner.py", "telemetry.py", "throughput.py",
     "tools.py", "lmstudio.py", "gguf.py", "vram.py", "quantization.py", "local_tokens.py", "ctxfit.py", "catalog.py", "report.py", "result_index.py", "render_cache.py", "fit.py", "archive.py",
     "assess.py", "rescore.py", "discover.py", "interfaces.py", "viewer.py",
     "prices.py",
-    "validate.py",
+    "validate.py", "standalone.py",
     "mirror.py",
     "thinking.py",
     "apicost.py",
@@ -111,7 +111,7 @@ NEVER = {".git", ".env", "interfaces.yaml", "CONTENT-PLAN.md", "watch", "scouts"
          "models", "__pycache__", ".pytest_cache", "private",
          "settings.local.json", "secrets.local.json", "mirror.json",
          "test_watch.py", "test_studio.py", "test_jobs.py", "test_hardening.py",
-         "test_staging.py",
+         "test_staging.py", "test_run_gaps.py", "test_lan_home.py",
          "test_review_score.py", "test_review_configs.py", "test_parameters.py", "test_regen_banner.py",
          "test_page_scripts_parse.py",
          "test_mirror_leg.py", "test_mirror.py",

@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Maze Game — 24 Explorers</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: #1a1a1b; color: #eee;
+    font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    display: flex; flex-direction: column; align-items: center;
+    padding: 24px; gap: 16px; min-height: 100vh;
+  }
+  h1 { margin: 0; font-size: 1.5rem; }
+  .bar { display: flex; gap: 22px; align-items: center; font-size: 1.1rem; }
+  .bar b { color: #4ade80; font-variant-numeric: tabular-nums; }
+  #maze { position: relative; background: #000; border-radius: 6px;
+          overflow: hidden; box-shadow: 0 10px 30px rgba(0,0,0,.6); }
+  canvas { display: block; background: #fff; width: 560px; height: 560px; }
+  button {
+    background: #3b82f6; color: #fff; border: none; border-radius: 6px;
+    padding: 8px 16px; font-size: 14px; cursor: pointer;
+  }
+  button:hover { background: #2563eb; }
+  .hint { font-size: 0.85rem; color: #9ca3af; margin-top: 6px; }
+</style>
+</head>
+<body>
+<h1>Perfect Maze — 24 Bots (Tremaux/DFS exploration, no global map)</h1>
+<div class="bar">
+  <span>Timer: <b id="timer">0</b> ticks</span>
+  <span>Completed: <b id="completed">0</b> / 24</span>
+  <button id="reset">Reset</button>
+</div>
+<div id="maze"><canvas id="mazeCanvas" width="560" height="560"></canvas></div>
+<p class="hint">Each bot knows only cells it has entered. It probes passages one at a time,
+backtracks at dead ends, and never re-traverses a fully explored branch.</p>
+<script>
+const ROWS = 15, COLS = 15, BOTS = 24;
+// 0:N, 1:E, 2:S, 3:W
+const DIRS = [
+  { r: -1, c: 0, b: 1, opp: 2 },
+  { r: 0,  c: 1, b: 2, opp: 3 },
+  { r: 1,  c: 0, b: 4, opp: 0 },
+  { r: 0,  c: -1, b: 8, opp: 1 }
+];
+const OPPOSITE = [2, 3, 0, 1];
+
+function makeRng(seed) {
+  let x = seed | 0;
+  if (x === 0) x = 0x9E3779B9;
+  return function () {
+    x ^= (x << 13) | 0;
+    x ^= x >>> 17;
+    x ^= (x << 5) | 0;
+    return (x >>> 0) / 4294967296;
+  };
+}
+
+function shuffle(arr, rng) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+function generateMaze(rows, cols, rng) {
+  const grid = Array.from({ length: rows }, () => Array.from({ length: cols }, () => 0));
+  const visited = Array.from({ length: rows }, () => Array.from({ length: cols }, () => false));
+  const stack = [{ r: 0, c: 0 }];
+  visited[0][0] = true;
+  while (stack.length) {
+    const cur = stack[stack.length - 1];
+    const avail = [];
+    for (let d = 0; d < 4; d++) {
+      const nr = cur.r + DIRS[d].r, nc = cur.c + DIRS[d].c;
+      if (nr >= 0 && nr < rows && nc >= 0 && nc < cols && !visited[nr][nc]) avail.push(d);
+    }
+    if (avail.length) {
+      const d = avail[Math.floor(rng() * avail.length)];
+      const nr = cur.r + DIRS[d].r, nc = cur.c + DIRS[d].c;
+      grid[cur.r][cur.c] |= DIRS[d].b;
+      grid[nr][nc] |= DIRS[OPPOSITE[d]].b;
+      visited[nr][nc] = true;
+      stack.push({ r: nr, c: nc });
+    } else {
+      stack.pop();
+    }
+  }
+  return {
+    rows, cols, grid,
+    hasWall(r, c, d) {
+      if (r < 0 || r >= rows || c < 0 || c >= cols) return true;
+      return !(grid[r][c] & DIRS[d].b);
+    },
+    walls(r, c) {
+      if (r < 0 || r >= rows || c < 0 || c >= cols) return { n: true, e: true, s: true, w: true };
+      const g = grid[r][c];
+      return { n: !(g & 1), e: !(g & 2), s: !(g & 4), w: !(g & 8) };
+    }
+  };
+}
+
+function makeBot(id, spawn, dirOrder) {
+  return {
+    id,
+    color: `hsl(${((id * 37) % 360)}, 75%, 55%)`,
+    r: spawn.r, c: spawn.c,
+    renderR: spawn.r, renderC: spawn.c,
+    dirOrder,
+    stack: [],
+    knowledge: new Map(), // key "r,c" -> {tested: bitmask, walls: bitmask}
+    visited: new Set([`${spawn.r},${spawn.c}`]),
+    path: [{ r: spawn.r, c: spawn.c }],
+    deadEnds: [],
+    deadEndSet: new Set(),
+    finished: false,
+    finishTick: null
+  };
+}
+
+function ensureKnowledge(bot, r, c) {
+  const key = r + ',' + c;
+  if (!bot.knowledge.has(key)) bot.knowledge.set(key, { tested: 0, walls: 0 });
+}
+
+// Returns true if the bot actually moved into a new cell.
+function tryMove(bot, d, maze) {
+  const nr = bot.r + DIRS[d].r, nc = bot.c + DIRS[d].c;
+  if (maze.hasWall(bot.r, bot.c, d)) {
+    const e = bot.knowledge.get(bot.r + ',' + bot.c);
+    e.tested |= DIRS[d].b;
+    e.walls |= DIRS[d].b;
+    return false; // sensed a wall, stayed put
+  }
+  const curE = bot.knowledge.get(bot.r + ',' + bot.c);
+  curE.tested |= DIRS[d].b;
+  curE.walls &= ~DIRS[d].b;
+  ensureKnowledge(bot, nr, nc);
+  const nE = bot.knowledge.get(nr + ',' + nc);
+  nE.tested |= DIRS[OPPOSITE[d]].b;
+  nE.walls &= ~DIRS[OPPOSITE[d]].b;
+  bot.stack.push({ r: bot.r, c: bot.c });
+  bot.r = nr; bot.c = nc;
+  bot.path.push({ r: nr, c: nc });
+  return true;
+}
+
+function directionTo(r1, c1, r2, c2) {
+  if (r2 === r1 - 1) return 0;
+  if (c2 === c1 + 1) return 1;
+  if (r2 === r1 + 1) return 2;
+  return 3;
+}
+
+// One exploration tick for a single bot.
+function botStep(bot) {
+  if (bot.finished) return;
+  ensureKnowledge(bot, bot.r, bot.c);
+  const entry = bot.knowledge.get(bot.r + ',' + bot.c);
+  let moved = false;
+
+  // 1) Probe an unknown direction in this bot's preferred order.
+  for (const d of bot.dirOrder) {
+    if (!(entry.tested & DIRS[d].b)) { moved = tryMove(bot, d); break; }
+  }
+
+  // 2) Known passage to an unvisited cell (safety branch; rare in a perfect maze).
+  if (!moved) {
+    for (const d of bot.dirOrder) {
+      if ((entry.tested & DIRS[d].b) && !(entry.walls & DIRS[d].b)) {
+        const nr = bot.r + DIRS[d].r, nc = bot.c + DIRS[d].c;
+        if (!bot.visited.has(nr + ',' + nc)) { moved = tryMove(bot, d); break; }
+      }
+    }
+  }
+
+  // 3) Dead end / fully explored branch: backtrack and record it.
+  if (!moved) {
+    if (bot.stack.length === 0) return;
+    const parent = bot.stack.pop();
+    const key = bot.r + ',' + bot.c;
+    if (!bot.deadEndSet.has(key)) {
+      bot.deadEndSet.add(key);
+      bot.deadEnds.push({ r: bot.r, c: bot.c });
+    }
+    const d = directionTo(bot.r, bot.c, parent.r, parent.c);
+    bot.r = parent.r; bot.c = parent.c;
+    bot.path.push({ r: parent.r, c: parent.c });
+  }
+}
+
+const game = {
+  rows: ROWS,
+  cols: COLS,
+  size: { rows: ROWS, cols: COLS },
+  spawn: { r: 0, c: 0 },
+  exit: { r: ROWS - 1, c: COLS - 1 },
+  elapsed: 0,
+  bots: [],
+  _maze: null,
+
+  tick(n) {
+    if (!this._maze) this.reset();
+    const limit = Math.max(0, n | 0);
+    for (let i = 0; i < limit; i++) {
+      let allDone = true;
+      for (const b of this.bots) if (!b.finished) { allDone = false; break; }
+      if (allDone) break; // timer freezes once the last bot has arrived
+      this.elapsed++;
+      for (const b of this.bots) {
+        if (b.finished) continue;
+        botStep(b);
+        if (b.r === this.exit.r && b.c === this.exit.c && !b.finished) {
+          b.finished = true;
+          b.finishTick = this.elapsed;
+        }
+      }
+    }
+    draw();
+    updateUI();
+  },
+
+  reset(seed) {
+    if (seed === undefined) seed = (Date.now() * 1000 + Math.random()) | 0;
+    seed = seed >>> 0;
+    const rng = makeRng(seed);
+    this._maze = generateMaze(ROWS, COLS, rng);
+    this.elapsed = 0;
+    this.bots = [];
+    for (let i = 0; i < BOTS; i++) {
+      const rng2 = makeRng(((seed * 31 + i + 1) >>> 0));
+      const order = shuffle([0, 1, 2, 3], rng2);
+      const b = makeBot(i, this.spawn, order);
+      this.bots.push(b);
+    }
+    draw();
+    updateUI();
+  }
+};
+
+game.walls = function (r, c) {
+  return game._maze ? game._maze.walls(r, c) : { n: true, e: true, s: true, w: true };
+};
+
+// ---------- Rendering ----------
+const canvas = document.getElementById('mazeCanvas');
+const ctx = canvas.getContext('2d');
+
+function draw() {
+  const maze = game._maze;
+  if (!maze) return;
+  const w = canvas.width, h = canvas.height;
+  const cs = w / maze.cols;
+  ctx.clearRect(0, 0, w, h);
+
+  // Walls
+  ctx.strokeStyle = '#222';
+  ctx.lineWidth = 3;
+  ctx.lineCap = 'square';
+  for (let r = 0; r < maze.rows; r++) {
+    for (let c = 0; c < maze.cols; c++) {
+      const x = c * cs, y = r * cs;
+      const wl = maze.walls(r, c);
+      if (wl.n) { ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + cs, y); ctx.stroke(); }
+      if (wl.w) { ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x, y + cs); ctx.stroke(); }
+      if (wl.s) { ctx.beginPath(); ctx.moveTo(x, y + cs); ctx.lineTo(x + cs, y + cs); ctx.stroke(); }
+      if (wl.e) { ctx.beginPath(); ctx.moveTo(x + cs, y); ctx.lineTo(x + cs, y + cs); ctx.stroke(); }
+    }
+  }
+
+  // Spawn and exit markers
+  const { r: sr, c: sc } = game.spawn;
+  const { r: er, c: ec } = game.exit;
+  ctx.fillStyle = '#60a5fa';
+  ctx.fillRect(sc * cs + 5, sr * cs + 5, cs - 10, cs - 10);
+  ctx.fillStyle = '#4ade80';
+  ctx.fillRect(ec * cs + 5, er * cs + 5, cs - 10, cs - 10);
+
+  // Bots as smoothly interpolated colored dots centered in corridors
+  for (const b of game.bots) {
+    const x = (b.renderC + 0.5) * cs;
+    const y = (b.renderR + 0.5) * cs;
+    ctx.fillStyle = b.color;
+    ctx.beginPath();
+    ctx.arc(x, y, cs * 0.28, 0, Math.PI * 2);
+    ctx.fill();
+    if (b.finished) {
+      ctx.strokeStyle = '#ffffff';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    }
+  }
+}
+
+function updateUI() {
+  document.getElementById('timer').textContent = game.elapsed;
+  const done = game.bots.filter(b => b.finished).length;
+  document.getElementById('completed').textContent = done;
+}
+
+function animate() {
+  for (const b of game.bots) {
+    b.renderR += (b.r - b.renderR) * 0.22;
+    b.renderC += (b.c - b.renderC) * 0.22;
+  }
+  draw();
+  updateUI();
+  requestAnimationFrame(animate);
+}
+
+document.getElementById('reset').addEventListener('click', () => game.reset());
+
+window.game = game;
+game.reset();
+animate();
+</script>
+</body>
+</html>

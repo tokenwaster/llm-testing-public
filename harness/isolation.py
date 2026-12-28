@@ -3,7 +3,9 @@ import os
 from pathlib import Path
 import shutil
 import sys
+import zipfile
 from contextlib import contextmanager
+from functools import lru_cache
 
 
 class IsolationError(RuntimeError):
@@ -79,16 +81,64 @@ def sandbox(root):
         yield work, exe, sid
 
 
-def run_python(root, path, args, timeout):
+@lru_cache(maxsize=1)
+def _pytest_runtime():
+    """Only the test runner and its Python dependencies, outside the writable workspace."""
+    from importlib.metadata import distribution
+    from io import BytesIO
+    data = BytesIO()
+    with zipfile.ZipFile(data, "w") as archive:
+        for name in ("pytest", "pluggy", "iniconfig", "packaging", "colorama", "pygments"):
+            dist = distribution(name)
+            if not dist.files:
+                raise IsolationError(f"Cannot locate installed files for {name}")
+            for file in dist.files:
+                if (file.suffix == ".py" and file.parts[0] in {name, "_pytest", "py.py"}
+                        and ".." not in file.parts):
+                    archive.write(dist.locate_file(file), file.as_posix())
+    return data.getvalue()
+
+
+_AGENT_BOOT = """
+import os, sys
+os.environ['PYTEST_DISABLE_PLUGIN_AUTOLOAD'] = '1'
+sys.path.append(os.path.join(os.path.dirname(sys.executable), 'agent-pytest.zip'))
+"""
+
+_PYTEST_MAIN = _AGENT_BOOT + """
+import pytest
+sys.path.insert(0, os.getcwd())
+raise SystemExit(pytest.main(['-q', '--tb=short', '--color=no', '--noconftest',
+    '--import-mode=importlib', '-p', 'no:cacheprovider', '-c', sys.argv[1],
+    '--rootdir', os.getcwd(), '--', sys.argv[2]]))
+"""
+
+_SCRIPT_MAIN = _AGENT_BOOT + """
+import runpy
+sys.argv = sys.argv[1:]
+sys.path.extend([os.path.dirname(sys.argv[0]), os.getcwd()])
+runpy.run_path(sys.argv[0], run_name='__main__')
+"""
+
+
+def run_python(root, path, args, timeout, *, pytest_mode=False):
     require_windows()
     from . import winprocess
     with sandbox(root) as (work, exe, sid):
-        script = work / path.relative_to(root.resolve())
-        launch = ("import sys,runpy,os;sys.path.insert(0,os.path.dirname(sys.argv[1]));"
-                  "sys.argv=sys.argv[1:];runpy.run_path(sys.argv[0],run_name='__main__')")
-        code, output = winprocess.run(exe, ["-c", launch, str(script), *args], work, sid, timeout)
+        target = work / path.relative_to(root.resolve())
+        try:
+            (exe.parent / "agent-pytest.zip").write_bytes(_pytest_runtime())
+        except (ImportError, OSError) as exc:
+            raise IsolationError("Cannot prepare the isolated pytest runtime") from exc
+        if pytest_mode:
+            ini = exe.parent / "agent.ini"
+            ini.write_text("[pytest]\n", encoding="ascii")
+            cmd = ["-c", _PYTEST_MAIN, str(ini), str(target)]
+        else:
+            cmd = ["-c", _SCRIPT_MAIN, str(target), *args]
+        code, output = winprocess.run(exe, cmd, work, sid, timeout)
         if code is None:
             return f"ERROR: file timed out after {timeout}s"
-        if code == 0:
+        if code == 0 and not pytest_mode:
             copy_files(work, root)
         return f"exit code: {code}\n{output}"

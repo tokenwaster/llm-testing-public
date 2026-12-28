@@ -55,6 +55,23 @@ def list_archives() -> list[dict]:
     return out
 
 
+def needs_render(rel):
+    """Local archive pages generated before request-based throughput need a fresh render."""
+    root = config.REPORTS_DIR.resolve()
+    page = (root / rel).resolve()
+    if not page.is_relative_to(root / "datasets") or page.suffix != ".html":
+        return False
+    if not page.is_file():
+        return True
+    with page.open("rb") as source:
+        for line in source:
+            if b'name="suite-throughput" content="request-v1"' in line:
+                return False
+            if b"</head>" in line:
+                break
+    return True
+
+
 def render_dataset(version: str, progress=print, out_dir=None,
                    public_nav: bool = False):
     from . import report

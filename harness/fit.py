@@ -1,7 +1,7 @@
 
 import yaml
 
-from . import config
+from . import config, throughput
 
 DIRECTIVES_FILE = config.ROOT / "directives.yaml"
 
@@ -57,10 +57,8 @@ def task_fit(by_model: dict[str, list[dict]], categories: list[str],
                 skipped.setdefault(cat, []).append(m)
                 continue
             score = sum(e["score"]["score"] for e in es) / len(es)
-            tpss = [e.get("gen_tokens_per_sec") for e in es
-                    if e.get("gen_tokens_per_sec")]
             stats[m] = {"score": score,
-                        "tps": sum(tpss) / len(tpss) if tpss else None}
+                        "tps": throughput.pooled(es)["effective_tokens_per_sec"]}
         if not stats:
             continue
         best = max(s["score"] for s in stats.values())

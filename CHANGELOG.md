@@ -26,6 +26,67 @@ that version — there is never an `## Unreleased` stranded between two releases
 
 ## Unreleased
 
+## 0.7.65 — Muse Spark 1.3 and closing field notes
+
+- Mark the standard Muse Spark 1.3 configuration as frontier. Keep the Contributor route separate.
+- Add seven overview findings based on saved task means, including frontier saturation, local model tradeoffs and the Nemotron comparison.
+- Expand the story outline with supporting results and distinguish the closing audit from live coverage.
+
+## 0.7.64 — Per-model gaps, Lightning routing and provider failures
+
+- Plan, price and run only the missing tasks for each selected model in Gaps mode. Recheck coverage before launch and skip models with no selected gaps.
+- Route new Nemotron 3.5 Lightning cloud requests through paid CoreWeave BF16 while retaining the original model history.
+- Leave trials with only confirmed provider failures unscored and available for retry. Keep endpoint failures in uptime statistics and preserve scores for model failures.
+
+## 0.7.63 — Streaming fallback and Nemotron Ultra routing
+
+- Prevent duplicate Lightning requests after upstream failures. Only fall back to a non-streaming request when the endpoint explicitly rejects streaming before it starts. Record the fallback and deduct elapsed time from its timeout.
+- Route all new Nemotron 3 Ultra 550B requests through paid KT NVFP4 on OpenRouter. Preserve the existing history and reprice earlier free usage for forecasts.
+
+## 0.7.62 — New cloud and local models
+
+- Register HY4.1 Flash, Kimi K3.2 Flash, Nemotron 3.5 Lightning Free and Super VL Free on OpenRouter with text sampling settings and pricing.
+- Register local Nemotron 3.5 Lightning NVFP4 and Bolt IQ2_XXS. When LM Studio omits precision, read it from the GGUF header and verify the exact file on load.
+
+## 0.7.61 — Moonshot registration and model controls
+
+- Register Kimi K3.2 Flash separately on Moonshot and leave it disabled pending access. Apply documented pricing and fixed sampling settings when adding known K3 models.
+- Preserve Moonshot tool calls across turns and show the inherited K3.2 reasoning default.
+- Add an Enabled checkbox to the model registry and block changes to it during active runs.
+
+## 0.7.60 — Effective throughput and reporting accuracy
+
+- Calculate effective throughput from total output and full request duration across measured attempts. Show separate decode and prefill rates only when the runtime reports phase timings.
+- Recalculate historical speeds from saved evidence across rankings, comparisons, profiles, downloads and archives. Preserve original scores and request records.
+- Correct coverage, retry counts, perfect-trial statistics and comparison displays.
+
+## 0.7.59 — Token Waster branding and Nemotron Ultra routing
+
+- Use the faceted TW token in public and private headers and the bold TW mark in browser tabs. Both adapt to light and dark themes.
+- Route Nemotron 3 Ultra's AG-008 through the paid KT NVFP4 endpoint. Keep the free route for other tasks, show the paid estimate before launch and record the route alongside the shared model history.
+
+## 0.7.58 — OpenRouter balances
+
+- Show the OpenRouter account balance and remaining API key allowance on Run, in cost confirmations, under Balances and spending, and in the run log. The spending guard continues to use the lower available amount.
+
+## 0.7.57 — Dory2 reruns, isolated pytest and API billing links
+
+- Read verified GGUF receipts from earlier standalone Dory2 runs and record precision in new runtime metadata. Reject missing or conflicting precision evidence.
+- Let nested agent scripts import workspace packages and pytest. Add run_pytest for test collection inside the existing Windows sandbox. Record workspace-tools-v2 for matched comparisons.
+- Link provider names to billing or account pages on Run, in cost confirmations and under Balances and spending, including when automatic balance checks fail.
+
+## 0.7.56 — Per-model runtimes, Dory2 and website fixes
+
+- Keep LM Studio as the default local loader. Run Dory2 BF16 on a dedicated llama.cpp server and verify the build, weights, context, loop settings and GPU placement before scoring.
+- Account for Dory2's repeated layers in memory estimates and show its runtime and settings on Run and model profiles.
+- Reduce header height and dismiss menus on outside clicks. Preserve text selection during live log updates, add Copy log and break Run details at separators.
+
+## 0.7.55 — Model discovery, navigation and quantization findings
+
+- Separate public results from private controls, add model search and task score strips to Overview, and support selecting two models across ranking filters.
+- Add workload selection to Compare, simplify mobile rankings and bring live progress to the top of Run and Dashboard.
+- Show LFM3 web app partial credit, the Bienenelfe memory tradeoff and score shifts between sweeps in field notes and story outlines. Link to matched comparisons and flag the shared GPU session without changing scores.
+
 ## 0.7.54 — Publishing performance and live progress
 
 - Review and commit a single verified public export with the CLI's --review option. Refuse to commit if the staged tree changes during review.

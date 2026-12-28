@@ -9,6 +9,17 @@ from . import config
 
 INTERFACES_FILE = config.ROOT / "interfaces.yaml"
 
+MOONSHOT_RATES = {
+    "kimi-k3": (3.0, 15.0, 0.30),
+    "kimi-k3.1-pro": (2.0, 10.0, 0.20),
+    "kimi-k3.1-pro-highspeed": (4.0, 20.0, 0.20),
+    "kimi-k3.2-flash": (0.30, 1.20, 0.006),
+}
+
+
+def _moonshot(iface):
+    return (iface.get("base_url") or "").rstrip("/") == "https://api.moonshot.ai/v1"
+
 PRESETS = {
     "openrouter": {
         "kind": "openai", "base_url": "https://openrouter.ai/api/v1",
@@ -142,6 +153,8 @@ def list_remote_models(iface: dict) -> list[dict]:
         if not mid or "embed" in mid.lower():
             continue
         entry = {"id": mid}
+        if _moonshot(iface) and mid in MOONSHOT_RATES:
+            entry["in_price"], entry["out_price"], _ = MOONSHOT_RATES[mid]
         pricing = e.get("pricing") or {}
         try:
             if pricing.get("prompt") is not None:
@@ -201,7 +214,7 @@ def add_api_model(iface: dict, model_id: str,
         if existing:
             progress(f"  = {existing.name}  (already registered, untouched)")
             return None
-        name = registration_name(model_id, models, "cloud")
+        name = registration_name(model_id, models, "moonshot" if _moonshot(iface) else "cloud")
     else:
         name = _slug(name)
         if not name or name.startswith((".", "_")):
@@ -215,6 +228,30 @@ def add_api_model(iface: dict, model_id: str,
         return None
     router = (iface.get("base_url") or "").rstrip("/") == "https://openrouter.ai/api/v1"
     automatic = not in_price and not out_price
+    if _moonshot(iface) and model_id in MOONSHOT_RATES:
+        inp, out, cached = MOONSHOT_RATES[model_id]
+        if not automatic:
+            inp, out = in_price, out_price
+        try:
+            listed = any(row["id"] == model_id for row in list_remote_models(iface))
+        except RuntimeError:
+            listed = False
+        if not listed:
+            enabled = False
+            progress("Saved disabled. Check Moonshot access before enabling in Model registry.")
+        entry = dict(name=name, provider="openai", base_url=iface["base_url"], model=model_id,
+                     key_env=iface.get("key_env"), local=False, stream=True, supports_tools=True,
+                     max_tokens=config.CLOUD_MAX_TOKENS, context_length=1048576, temperature=None,
+                     sampling_settable=False, sampling_unsettable_reason=(
+                         "Moonshot fixes temperature at 1.0, top_p at 0.95 and both penalties at zero."),
+                     sampling_source="https://platform.kimi.ai/docs/api/models-overview",
+                     pricing=dict(input_per_mtok=inp, output_per_mtok=out,
+                                  cache_read_per_mtok=cached, cache_write_per_mtok=inp),
+                     pricing_asof="2026-12-26", family="Kimi", enabled=enabled)
+        with path.open("x", encoding="utf-8") as stream:
+            yaml.safe_dump(entry, stream, default_flow_style=None, sort_keys=False, width=1000)
+        progress(f"  + {name}  ({model_id} via Moonshot)")
+        return path
     direct = {"https://api.openai.com/v1": "codex-cli",
               "https://api.anthropic.com": "claude-cli"}.get((iface.get("base_url") or "").rstrip("/"))
     reference = next((m for m in models if direct and m.provider == direct

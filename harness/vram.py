@@ -223,7 +223,7 @@ def placement_speed(runs):
             w = row.get("weights") or {}
             model = row["model"]
             budget = ((manifest.get("model_sampling") or {}).get(model) or {}).get("max_tokens")
-            speed = row.get("gen_tokens_per_sec")
+            speed = row.get("effective_tokens_per_sec")
             if (not w.get("verified") or not budget or not row.get("task_hash")
                     or not w.get("gguf_file") or not w.get("gguf_bytes") or not w.get("quantization")
                     or not actual.get("runtime_build") or not actual.get("context_length")

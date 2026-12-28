@@ -19,6 +19,8 @@ def _openrouter_balance(key: str) -> dict | None:
         granted = float(d.get("total_credits") or 0)
         used = float(d.get("total_usage") or 0)
         out["remaining"] = round(granted - used, 4)
+        out["account_balance"] = out["remaining"]
+        out["key_allowance"] = "Key allowance unavailable"
         out["detail"] = f"${granted:,.2f} granted, ${used:,.2f} used"
     except (httpx.HTTPError, ValueError) as e:
         return {"provider": "openrouter", "error": f"{type(e).__name__}: {e}"}
@@ -30,13 +32,20 @@ def _openrouter_balance(key: str) -> dict | None:
             lim = d.get("limit_remaining")
             if lim is not None:
                 lim = float(lim)
-                out["detail"] += (f"; key limit {d.get('limit_reset') or 'period'} "
-                                  f"${lim:,.2f} left")
+                period = d.get("limit_reset")
+                label = f"{period.capitalize()} key" if period in ("daily", "weekly", "monthly") else "Key"
+                out["key_allowance"] = f"{label} allowance ${lim:,.2f}"
                 if out.get("remaining") is None or lim < out["remaining"]:
                     out["remaining"] = round(lim, 4)
                     out["binding"] = "key limit"
-    except (httpx.HTTPError, ValueError):
+                if isinstance(d.get("limit"), (int, float)):
+                    out["key_allowance"] += f" of ${d['limit']:,.2f}"
+                out["key_allowance"] += " remaining"
+            elif "limit" in d and d["limit"] is None:
+                out["key_allowance"] = "No key limit"
+    except (httpx.HTTPError, TypeError, ValueError):
         pass
+    out["balance_summary"] = f"Account ${out['account_balance']:,.2f} · {out['key_allowance']}"
     return out
 
 
@@ -170,8 +179,10 @@ def _output_scales(samples, model, registry, tasks):
             for k, v in ratios.items() if len(v) >= 2}
 
 
-def _quote(model, row, scale):
-    if row["model"] == model.name and row.get("cost_source") == "billed" and row.get("cost_usd") is not None:
+def _quote(model, row, scale, *, default_route=None):
+    if (row["model"] == model.name and row.get("cost_source") == "billed"
+            and row.get("cost_usd") is not None
+            and row.get("route_model", default_route or model.model) == model.model):
         return row["cost_usd"]
     total = 0.0
     for a in row.get("attempts") or [row]:
@@ -196,16 +207,19 @@ def _api_forecast(model, tasks, td, registry, sampling, calibration):
     risk = None
     high = 0.0
     for tid in tasks:
+        route = model.for_task(tid) if getattr(model, "paid_task", None) else model
         group = samples[tid]
         task = tasks[tid]
         own = group.get(model.name)
         sources = {model.name: own} if own else _peers(group, model, registry)
         scale = 1 if own else scales.get(getattr(task, "category", None), 1)
-        quotes = [[_quote(model, row, scale) for row in rows] for rows in sources.values()]
+        previous = getattr(model, "legacy_route", "") or model.model
+        quotes = [[_quote(route, row, scale, default_route=previous) for row in rows]
+                  for rows in sources.values()]
         if not quotes or any(None in values for values in quotes):
             info = td.get(tid, {})
             saved = info.get("agg", {}).get(model.name, {}).get("cost_usd")
-            if "history" not in info and saved is not None:
+            if "history" not in info and saved is not None and route.model == previous:
                 high += saved
                 cells[tid] = {"cost": saved, "basis": "known"}
             else:
@@ -215,13 +229,14 @@ def _api_forecast(model, tasks, td, registry, sampling, calibration):
                        or registry[k].provider != model.provider for k in sources)
         cost = (median if fallback else fmean)(map(fmean, quotes))
         high += max(map(fmean, quotes))
-        cells[tid] = {"cost": round(cost, 6), "basis": "known" if own else "projected",
+        matched = own and all(r.get("route_model", previous) == route.model for r in own)
+        cells[tid] = {"cost": round(cost, 6), "basis": "known" if matched else "projected",
                       "fallback": fallback,
                       "sources": len(sources), "output_scale": round(scale, 3)}
         if getattr(task, "max_retries", 0) > 0:
             prompt = round(fmean(fmean((r.get("attempts") or [r])[0]["tokens_in"]
                                        for r in rows) for rows in sources.values()))
-            price = model.cost_usd(prompt, model.max_tokens)
+            price = route.cost_usd(prompt, route.max_tokens)
             if price is not None and 2 * price - cost > (risk or {}).get("extra", 0):
                 risk = {"task": tid, "cost": round(2 * price, 6),
                         "extra": round(2 * price - cost, 6)}
@@ -256,14 +271,15 @@ def _subscription_forecast(model, task_ids, task_data, providers, repeats):
             "total": subtotal * repeats if measured + projected else None}
 
 
-def estimate(models, tasks, repeat: int = 1) -> dict:
+def estimate(models, tasks, repeat: int = 1, *, mirror_ids=()) -> dict:
     from . import report
     from .registry import load_models
+    from .tasks import tasks_for
     runs = report.load_all_runs()
     td = report.collect_task_data(runs)
     sampling = {r["run_id"]: (r.get("manifest") or {}).get("model_sampling") or {}
                 for r in runs}
-    want = {t.id: t for t in tasks}
+    selected = {m.name: {t.id: t for t in tasks_for(m, tasks)} for m in models}
     reps = max(1, repeat)
     registry, calibration = {}, {}
     if any(not m.local and not m.is_cli for m in models):
@@ -271,11 +287,23 @@ def estimate(models, tasks, repeat: int = 1) -> dict:
         registry = {m.name: m for m in load_models(include_disabled=True)}
         registry.update({m.name: m for m in models})
         calibration = {t.id: t for t in load_tasks() if t.id in td}
-    calibration.update(want)
+    calibration.update({t.id: t for t in tasks})
     by_provider = _providers() if any(m.is_cli for m in models) else {}
     rows = []
     unknown = []
+    cli_rows = []
+    cells = unpriced = 0
     for m in models:
+        want = selected[m.name]
+        mirrored = set(want).intersection(mirror_ids)
+        cells += len(want) + len(mirrored)
+        if m.is_cli:
+            cli = _subscription_forecast(m, want, td, by_provider, reps)
+            if mirrored:
+                other = _subscription_forecast(m, mirrored, td, by_provider, reps)
+                if other["total"] is not None:
+                    cli["total"] += other["total"]
+            cli_rows.append(cli)
         billed = not m.local and not m.is_cli
         risk = None
         high = None
@@ -286,6 +314,8 @@ def estimate(models, tasks, repeat: int = 1) -> dict:
         measured = [v["cost"] for v in per_task.values() if v["basis"] == "known"]
         estimates = [v["cost"] for v in per_task.values() if v["basis"] == "projected"]
         known, projected = sum(measured), sum(estimates)
+        mirror_known = sum(per_task[t]["cost"] for t in mirrored if per_task[t]["basis"] == "known")
+        mirror_projected = sum(per_task[t]["cost"] for t in mirrored if per_task[t]["basis"] == "projected")
         priced, modelled = len(measured), len(estimates)
         blind = sum(v["basis"] == "blind" for v in per_task.values())
         missing = len(want) - priced
@@ -294,27 +324,31 @@ def estimate(models, tasks, repeat: int = 1) -> dict:
                  "peer" if modelled else "none")
         if billed and blind:
             unknown.append(m.name)
+            unpriced += blind + sum(per_task[t]["basis"] == "blind" for t in mirrored)
         rows.append({"model": m.name, "priced": priced, "tasks": len(want),
+                     **({"paid_route": f"All tasks paid via {m.pricing_endpoint}"}
+                        if getattr(m, "legacy_route", "") else {}),
+                     **({"paid_route": m.paid_task_note} if getattr(m, "paid_task", None)
+                        and m.paid_task["id"] in want else {}),
                      "missing": missing, "modelled": modelled, "blind": blind,
                      "basis": basis, "retry_scenario": risk, "high_peer": high,
                      "fallback": sum(bool(v.get("fallback")) for v in per_task.values()),
-                     "known": round(known * reps, 6),
-                     "projected": round(projected * reps, 6),
+                     "known": round((known + mirror_known) * reps, 6),
+                     "projected": round((projected + mirror_projected) * reps, 6),
                      "per_sweep": round(known + projected, 6),
-                     "total": round((known + projected) * reps, 6),
+                     "total": round((known + projected + mirror_known + mirror_projected) * reps, 6),
                      "local": bool(m.local),
                      "subscription": m.is_cli,
                      "per_task": per_task})
     billed_rows = [r for r in rows
                    if not r["local"] and not r["subscription"]]
     return {"rows": rows,
-            "cli_rows": [_subscription_forecast(m, want, td, by_provider, reps)
-                         for m in models if m.is_cli],
+            "cli_rows": cli_rows,
             "billable": round(sum(r["total"] for r in billed_rows), 4),
             "known": round(sum(r["known"] for r in billed_rows), 4),
             "projected": round(sum(r["projected"] for r in billed_rows), 4),
-            "cells": len(want) * len(models) * reps,
-            "unpriced_cells": sum(r["blind"] for r in billed_rows) * reps,
+            "cells": cells * reps,
+            "unpriced_cells": unpriced * reps,
             "unknown_models": unknown, "repeat": reps}
 
 
@@ -364,8 +398,8 @@ class SpendTracker:
         return None if self.cap is None else round(self.cap - self.spent, 4)
 
 
-def preflight(models, tasks, repeat: int = 1) -> dict:
-    est = estimate(models, tasks, repeat)
+def preflight(models, tasks, repeat: int = 1, *, mirror_ids=()) -> dict:
+    est = estimate(models, tasks, repeat, mirror_ids=mirror_ids) if mirror_ids else estimate(models, tasks, repeat)
     bal = balances(models)
     cap = max_spend_usd()
     problems = []

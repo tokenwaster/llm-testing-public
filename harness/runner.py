@@ -5,13 +5,13 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import vram
+from . import vram, throughput
 from .vram import _footprint_mib, history as _vram_history, estimate as _vram_estimate
 from . import config, gguf, isolation, profiles, scoring
 from .adapters import (AdapterError, BaseAdapter, ChatResult, OpenAICompatAdapter, _fmt_epoch,
                        make_adapter)
 from .registry import Model
-from .tasks import Task, display_id
+from .tasks import Task, display_id, tasks_for
 from .tools import TOOL_DEFS, execute_tool
 from .util import append_jsonl, now_iso, now_ms, write_json
 
@@ -479,7 +479,12 @@ class TaskRunner:
                 rec["identity"] = e.identity
             if e.stream:
                 rec["stream"] = e.stream
+            if e.stream_fallback:
+                rec["stream_fallback"] = True
+            if e.provider_failure:
+                rec["provider_failure"] = True
             self._log(task_dir, "error", {"attempt": n, "kind": e.kind,
+                                          **({"provider_failure": True} if e.provider_failure else {}),
                                           "retryable": rec["retryable"],
                                           "message": str(e),
                                           **({"identity": e.identity} if e.identity else {}),
@@ -501,6 +506,8 @@ class TaskRunner:
             "cost_usd": res.cost_usd, "served_by": res.served_by,
             **({"identity": res.identity} if res.identity else {}),
             "tool_attempts": res.tool_attempts,
+            **({"stream_fallback": True} if getattr(res, "stream_fallback", False) else {}),
+            **({"timings": res.timings} if getattr(res, "timings", None) else {}),
         })
         self._log(task_dir, "response", {
             "attempt": n, "text": res.text, "stop_reason": res.stop_reason,
@@ -531,6 +538,7 @@ class TaskRunner:
             res, rec = self._attempt(task_dir, messages, system, tools, timeout,
                                      len(attempts) + 1, max_tokens, n <= task.max_retries)
             attempts.append(rec)
+            rec["retry_index"] = n - 1
             last_try = n == task.max_retries + 1
             if res is None:
                 if rec.get("reservation_retry_tokens"):
@@ -598,6 +606,12 @@ class TaskRunner:
 
 
     def run_task(self, task: Task) -> dict:
+        route = self.model.for_task(task.id)
+        if route is not self.model:
+            self._say(f"{task.id} · {self.model.paid_task_note}")
+            routed = TaskRunner(self.run_dir, route, make_adapter(route), cancel=self.cancel)
+            routed.progress = self.progress
+            return routed.run_task(task)
         self.adapter.task_category = task.category
         task_dir = self._task_dir(task)
         workspace = task_dir / "workspace"
@@ -628,18 +642,23 @@ class TaskRunner:
             from . import lmstudio
             from .quantization import WeightError
             try:
-                self.actual_after = lmstudio.verified_info(
+                loader = self.adapter.runtime if self.model.runtime != "default" else lmstudio
+                self.actual_after = loader.verified_info(
                     self.model, self.weights["instance"], self.weight_pin).get("actual", {})
             except (WeightError, OSError) as exc:
                 self._log(task_dir, "weight_mismatch", {"error": str(exc)})
                 raise RequestRejected(str(exc), "weight_mismatch") from exc
-        unreachable = never_reached_provider(attempts)
-        if unreachable:
+        reason = None
+        if never_reached_provider(attempts):
+            reason = "connect"
+        elif provider_failure_only(attempts):
+            reason = "provider_failure"
+        if reason:
             score = {"status": "unscored", "score": None,
-                     "summary": "never reached the provider — every attempt "
-                                "failed before a request was sent, so nothing "
-                                "was measured"}
+                     "summary": "No model answer delivered due to endpoint errors"}
             (task_dir / "score.json").unlink(missing_ok=True)
+            _record_dropped(self.run_dir, self.model.name, task.id, reason)
+            self._say(f"{task.id}: UNSCORED ({reason}) — remains in Gaps")
         else:
             score = self._score(task, workspace, response_text, status)
             write_json(task_dir / "score.json", score)
@@ -649,8 +668,6 @@ class TaskRunner:
         reasoning_tokens = _sum_tokens(attempts, "reasoning_tokens")
         cache_read = _sum_tokens(attempts, "cache_read_tokens")
         cache_write = _sum_tokens(attempts, "cache_write_tokens")
-        gen_ms = sum(a["total_ms"] - (a["ttft_ms"] or 0)
-                     for a in attempts if a.get("total_ms"))
         per_attempt = [
             a.get("cost_usd") if a.get("cost_usd") is not None
             else self.model.cost_usd(a.get("tokens_in"), a.get("tokens_out"),
@@ -666,15 +683,17 @@ class TaskRunner:
                             if a.get("served_by")})
         metrics = {
             "run_id": self.run_dir.name, "model": self.model.name,
+            **({"route_model": self.model.model, "pricing_endpoint": self.model.pricing_endpoint}
+               if "openrouter.ai" in (self.model.base_url or "") else {}),
             **({"weights": self.weights} if self.weights else {}),
             "task": task.id, "task_hash": task.content_hash,
             "category": task.category, "tier": task.tier,
             "started": started, "finished": now_iso(),
             "status": status,
-            "failure_mode": _failure_mode(attempts, status),
+            "failure_mode": reason or _failure_mode(attempts, status),
             "wall_ms": round(wall_ms, 1),
             "turns": turns,
-            "agent_harness": "workspace-tools-v1" if task.tier >= 2 else None,
+            "agent_harness": "workspace-tools-v2" if task.tier >= 2 else None,
             **({"cli_tool_parser": 2} if task.tier >= 2 and self.model.is_cli else {}),
             "attempts": attempts,
             "n_attempts": len(attempts),
@@ -690,10 +709,8 @@ class TaskRunner:
             "thinking_off": self.model.thinking_off or None,
             "cost_usd": cost_usd, "cost_source": cost_source,
             "served_by": served_by or None,
-            "gen_tokens_per_sec": (round(tokens_out / (gen_ms / 1000), 2)
-                                   if tokens_out and gen_ms > 0 else None),
-            "prefill_tokens_per_sec": _prefill_tps(attempts),
         }
+        throughput.refresh(metrics)
         write_json(task_dir / "metrics.json", metrics)
         return metrics
 
@@ -785,15 +802,14 @@ class TaskRunner:
         return scoring.pending_manual()
 
 
-def _prefill_tps(attempts: list[dict]) -> float | None:
-    pre = [a for a in attempts if a.get("ttft_ms") and a.get("tokens_in")]
-    if not pre:
-        return None
-    return round(sum(a["tokens_in"] for a in pre)
-                 / (sum(a["ttft_ms"] for a in pre) / 1000), 1)
-
-
 NEVER_REACHED_KINDS = ("connect",)
+
+
+def provider_failure_only(attempts):
+    """Only confirmed endpoint failures, with no successful or model-failed attempt."""
+    return any(a.get("provider_failure") for a in attempts) and all(
+        a.get("error") and (a.get("provider_failure") or never_reached_provider([a]))
+        for a in attempts)
 
 
 def never_reached_provider(attempts: list[dict]) -> bool:
@@ -1074,12 +1090,21 @@ def run_model_cycles(run_dirs: list[Path], model: Model, tasks: list[Task],
     from .util import read_json
     from .quantization import WeightError, check_pin, pin_fields
     pinned = model.local and model.provider == "openai" and bool(model.source_file or model.gguf_file)
+    standalone = None
+    if model.runtime != "default":
+        from .standalone import Server, configuration_error
+        error = configuration_error(model)
+        if error:
+            progress(f"[{model.name}] UNSCORED: {error}")
+            _stop_all(run_dirs, model.name, "weight_mismatch")
+            return
+        standalone = Server()
     instance = None
     if pinned:
         from . import lmstudio as lms
         from .discover import same_route, LMSTUDIO_DEFAULT_URL
         try:
-            if not same_route(model, LMSTUDIO_DEFAULT_URL, local=True) or not lms.lms_exe():
+            if not standalone and (not same_route(model, LMSTUDIO_DEFAULT_URL, local=True) or not lms.lms_exe()):
                 raise WeightError("Pinned weights require the local LM Studio loader")
             pin = check_pin(model)
         except (OSError, WeightError) as exc:
@@ -1110,7 +1135,9 @@ def run_model_cycles(run_dirs: list[Path], model: Model, tasks: list[Task],
     try:
         if not model.local and "openrouter" in (model.base_url or ""):
             from .interfaces import endpoint_quants
-            quants = endpoint_quants(model.model)
+            quants = {}
+            for mid in sorted({model.for_task(t.id).model for t in tasks}):
+                quants.update(endpoint_quants(mid))
             if quants:
                 for rd in run_dirs:
                     write_json(rd / model.name / "model_meta.json", {
@@ -1120,7 +1147,8 @@ def run_model_cycles(run_dirs: list[Path], model: Model, tasks: list[Task],
         lms_ctl = False
         if model.local:
             from . import lmstudio as lms
-            lms_ctl = bool(lms.lms_exe())
+            lms_ctl = bool(standalone or lms.lms_exe())
+        loader = standalone or lms
         _vram = _gpu_vram_mb() if lms_ctl else None
         _fp = _load_footprint(model, _vram) if lms_ctl else None
         try:
@@ -1174,7 +1202,9 @@ def run_model_cycles(run_dirs: list[Path], model: Model, tasks: list[Task],
                     loads[loaded_ctx]["telemetry"] = windows[loaded_ctx]
                     sample_start = None
                 unloaded = False
-                if manage_memory:
+                if standalone:
+                    standalone.close()
+                elif manage_memory:
                     progress(f"[{model.name}] lms: unloading to free VRAM...")
                     unloaded = lms.unload_all(
                         progress=lambda m: progress(f"[{model.name}] {m}"))
@@ -1191,23 +1221,29 @@ def run_model_cycles(run_dirs: list[Path], model: Model, tasks: list[Task],
                     progress(f"[{model.name}] VRAM: {estimate['base_mib']:,} MiB model + cache, "
                              f"{estimate['reserve_mib']:,} MiB reserve "
                              f"({estimate['basis']}, n={estimate['samples']})")
-                progress(f"[{model.name}] lms: loading {model.model} @ context "
+                engine = model.runtime if standalone else "lms"
+                progress(f"[{model.name}] {engine}: loading {model.model} @ context "
                          f"{bctx:,} ({gpu} GPU offload) for {len(live)} task(s)"
                          f"{f' x {n_cycles} cycles' if n_cycles > 1 else ''}...")
                 if pinned:
-                    offsets = lms.log_offsets()
                     instance = "suite-" + load["load_id"]
-                preload_ms = lms.load_model(
-                    model.model, progress=lambda m: progress(f"[{model.name}] {m}"),
-                    context_length=bctx, gpu_offload=gpu,
-                    **({"identifier": instance, "model": model, "pin": pin} if pinned else {}))
+                if standalone:
+                    preload_ms = standalone.start(model, instance, bctx, gpu, cancel)
+                    adapter.runtime = standalone
+                else:
+                    if pinned:
+                        offsets = lms.log_offsets()
+                    preload_ms = lms.load_model(
+                        model.model, progress=lambda m: progress(f"[{model.name}] {m}"),
+                        context_length=bctx, gpu_offload=gpu,
+                        **({"identifier": instance, "model": model, "pin": pin} if pinned else {}))
                 if preload_ms is None:
                     if pinned:
                         _stop_all(run_dirs, model.name, "weight_mismatch")
                     progress(f"[{model.name}] explicit load failed, skipping model to avoid a JIT load")
                     return
                 if pinned:
-                    info = lms.verified_info(model, instance, pin)
+                    info = loader.verified_info(model, instance, pin)
                     adapter.instance_id = instance
                     for r in runners:
                         r.weight_pin = pin
@@ -1216,7 +1252,7 @@ def run_model_cycles(run_dirs: list[Path], model: Model, tasks: list[Task],
                     info = lms.model_info(model.base_url or "http://localhost:1234/v1",
                                           model.key_env, model.model)
                 actual = dict((info or {}).get("actual") or {})
-                if pinned:
+                if pinned and not standalone:
                     actual.update(lms.load_evidence(offsets, gguf._MODELS_DIR / model.gguf_file))
                 actual.setdefault("placement", "unknown")
                 load.update(actual=actual, gpu=gpu, ram_free_loaded_mib=available_ram_mib())
@@ -1233,7 +1269,7 @@ def run_model_cycles(run_dirs: list[Path], model: Model, tasks: list[Task],
                 progress(f"[{model.name}] loaded @ {bctx:,} "
                          f"(cold {meta['cold_start_ms'] / 1000:.1f}s)")
                 loaded_ctx = bctx
-                if sampler and unloaded:
+                if sampler and (unloaded or standalone):
                     sample_start = sampler.mark()
             for cycle in range(n_cycles):
                 runner = runners[cycle]
@@ -1263,7 +1299,7 @@ def run_model_cycles(run_dirs: list[Path], model: Model, tasks: list[Task],
                     try:
                         if pinned:
                             try:
-                                before = lms.verified_info(model, instance, pin).get("actual", {})
+                                before = loader.verified_info(model, instance, pin).get("actual", {})
                             except WeightError as exc:
                                 raise RequestRejected(str(exc), "weight_mismatch") from exc
                         if sampler:
@@ -1422,9 +1458,12 @@ def run_model_cycles(run_dirs: list[Path], model: Model, tasks: list[Task],
                     actual_str = (f", {label} ${actual:,.4f}"
                                   if actual is not None
                                   and not model.local and not model.is_cli else "")
+                    pace = m.get("effective_tokens_per_sec")
+                    speed = f", {pace:,.1f} effective tok/s" if pace is not None else ""
                     progress(f"[{model.name}] {task.id}: {m['status']}, {score_str}, "
                              f"{m['wall_ms'] / 1000:.1f}s, "
-                             f"tok {m['tokens_in'] or '?'}/{m['tokens_out'] or '?'}, "
+                             f"tok {m['tokens_in'] if m['tokens_in'] is not None else '?'}/"
+                             f"{m['tokens_out'] if m['tokens_out'] is not None else '?'}{speed}, "
                              f"retries {m['n_retries']}{pred_str}{actual_str}"
                              f"{_context_str(m.get('context'))}")
                     if actual_str and forecast:
@@ -1439,6 +1478,8 @@ def run_model_cycles(run_dirs: list[Path], model: Model, tasks: list[Task],
         _stop_all(run_dirs, model.name, "weight_mismatch")
         return
     finally:
+        if standalone:
+            standalone.close()
         if sampler:
             gpu = sampler.stop()
             if sample_start is not None:
@@ -1456,7 +1497,7 @@ def run_model_cycles(run_dirs: list[Path], model: Model, tasks: list[Task],
                 progress(f"[{model.name}] gpu: peak {gpu['vram_peak_mb']:,} MiB "
                          f"VRAM · avg {gpu['power_avg_w']:.0f} W · "
                          f"{gpu['energy_wh']:.2f} Wh")
-        if model.local and manage_memory:
+        if model.local and manage_memory and not standalone:
             try:
                 from . import lmstudio as _lms
                 if _lms.lms_exe():
@@ -1508,6 +1549,10 @@ def run_suite(models: list[Model], tasks: list[Task], run_dir: Path | None = Non
     import threading
 
     from .validate import validate_models
+    if any(getattr(t, "selected_for", None) is not None for t in tasks):
+        models = [m for m in models if tasks_for(m, tasks)]
+        if not models:
+            raise ValueError("No missing tasks remain for the selected models.")
     problems = validate_models(models)
     if parallel and sum(m.local for m in models) > 1:
         problems.append("Use serial mode to compare local weights without concurrent GPU loads.")
@@ -1551,12 +1596,16 @@ def run_suite(models: list[Model], tasks: list[Task], run_dir: Path | None = Non
 
     from .util import keep_awake, read_json
     log = _persisting_progress(run_dirs, progress)
+    for name, ids in manifests[0].get("model_tasks", {}).items():
+        log(f"[{name}] Gaps · {len(ids)} selected · {', '.join(ids)}")
     if pre["estimate"]["billable"]:
         log(f"estimated billable spend: "
             f"${pre['estimate']['billable']:,.2f}"
             + (f" (ceiling ${pre['cap']:,.2f})" if pre["cap"] else
                " (no ceiling set; put max_spend_usd in settings.local.json)"))
     for row in pre["estimate"]["rows"]:
+        if row.get("paid_route"):
+            log(f"[{row['model']}] {row['paid_route']}")
         if row.get("blind"):
             log(f"[{row['model']}] {row['blind']} tasks excluded from forecast due to missing usage")
         risk = row.get("retry_scenario")
@@ -1570,7 +1619,9 @@ def run_suite(models: list[Model], tasks: list[Task], run_dir: Path | None = Non
         _k = _b.get("pool") or _b.get("provider")
         if _k not in _seen_bal:
             _seen_bal.add(_k)
-            log(f"{_b['provider']}: ${_b['remaining']:,.2f} available")
+            detail = _b.get("balance_summary")
+            log(f"{_b['provider']}: ${_b['remaining']:,.2f} available" +
+                (f" · {detail}" if detail else ""))
     try:
         predicted = {r["model"]: r["per_task"] for r in pre["estimate"]["rows"]}
         with keep_awake():
@@ -1607,7 +1658,7 @@ def _forecast_record(pre: dict, n_cycles: int) -> dict:
         rows.append({k: r[k] for k in
                      ("model", "basis", "priced", "tasks", "missing",
                       "modelled", "blind", "known", "projected", "total",
-                      "per_sweep", "high_peer", "retry_scenario", "fallback")
+                      "per_sweep", "high_peer", "retry_scenario", "fallback", "paid_route")
                      if k in r})
     bal = {}
     for b in (pre.get("balances") or {}).values():
@@ -1647,6 +1698,7 @@ def _manifest(models, tasks, run_dir: Path, tag: str, parallel: bool,
                                 else None)}
             for m in models},
         "local_weights": {m.name: {"gguf_file": m.gguf_file, "quantization": m.quantization,
+                                    "runtime": m.runtime,
                                     "gguf_bytes": m.gguf_bytes, "variant_group": m.variant_group}
                           for m in models if getattr(m, "gguf_file", "")},
         "cli_effort_default": _cli_effort_default(),
@@ -1656,6 +1708,8 @@ def _manifest(models, tasks, run_dir: Path, tag: str, parallel: bool,
         "owner": _owner(),
         "finished": None,
     }
+    if any(getattr(t, "selected_for", None) is not None for t in tasks):
+        manifest["model_tasks"] = {m.name: [t.id for t in tasks_for(m, tasks)] for m in models}
     if n_cycles > 1:
         manifest["cycle"] = index + 1
         manifest["cycles"] = n_cycles
@@ -1667,9 +1721,7 @@ def cycling_models(models: list[Model], repeat: int) -> list[Model]:
     if repeat < 2:
         return []
     from . import lmstudio as lms
-    if not lms.lms_exe():
-        return []
-    return [m for m in models if m.local]
+    return [m for m in models if m.local and (m.runtime != "default" or lms.lms_exe())]
 
 
 def cycles_for(model: Model, run_dirs: list[Path]) -> list[Path]:
@@ -1686,9 +1738,12 @@ def cycle_plan_summary(models: list[Model], tasks: list[Task],
     lines = []
     pinned = [m for m in cycling if getattr(m, "gguf_file", None)]
     from . import ctxfit
-    fits = ctxfit.plan(pinned, tasks) if pinned else {}
     for m in cycling:
-        plan = load_plan(m, tasks, _load_footprint(m, vram), vram, fits.get(m.name))
+        selected = tasks_for(m, tasks)
+        if not selected:
+            continue
+        fit = ctxfit.plan([m], selected).get(m.name) if m in pinned else None
+        plan = load_plan(m, selected, _load_footprint(m, vram), vram, fit)
         detail = " + ".join(f"{c:,} {o} ({len(g)} task"
                             f"{'' if len(g) == 1 else 's'})"
                             for c, o, g in plan)
@@ -1707,7 +1762,10 @@ def _run_all(models, tasks, run_dirs, progress, parallel, cancel,
 
         def _guarded(m):
             try:
-                run_model(run_dir, m, tasks, progress, False, cancel,
+                selected = tasks_for(m, tasks)
+                if not selected:
+                    return
+                run_model(run_dir, m, selected, progress, False, cancel,
                           spend=spend, predicted=predicted)
             except _budget.SpendExceeded as e:
                 tripped.append(e)
@@ -1724,13 +1782,16 @@ def _run_all(models, tasks, run_dirs, progress, parallel, cancel,
         for model in models:
             if cancel is not None and cancel.is_set():
                 break
+            selected = tasks_for(model, tasks)
+            if not selected:
+                continue
             mine = cycles_for(model, run_dirs)
             if len(mine) > 1:
-                run_model_cycles(mine, model, tasks, progress, cancel=cancel,
+                run_model_cycles(mine, model, selected, progress, cancel=cancel,
                                  spend=spend, predicted=predicted)
             else:
                 for rd in run_dirs:
                     if cancel is not None and cancel.is_set():
                         break
-                    run_model(rd, model, tasks, progress, cancel=cancel,
+                    run_model(rd, model, selected, progress, cancel=cancel,
                               spend=spend, predicted=predicted)

@@ -256,34 +256,29 @@ def test_the_cheapest_selector_stays_inside_the_probe():
 
 
 @OPERATOR_ONLY
-def test_the_probe_only_twin_stays_out_of_normal_runs():
+def test_claude_registry_uses_direct_routes_only():
     from harness.registry import load_models
-    enabled = {m.name for m in load_models()}
-    allm = [m for m in load_models(include_disabled=True)
-            if m.name.startswith(("claude-api-", "claude-or-"))]
-    assert {m.compare_key for m in allm if m.name.startswith("claude-or-")} == {
-        "claude-fable-5", "claude-opus-5", "claude-opus-4-8", "claude-sonnet-5",
-        "claude-sonnet-4-6", "claude-haiku-4-5"}
-    for m in allm:
-        assert m.compare_key, m.name
-        if m.name.startswith("claude-or-"):
-            assert m.name not in enabled, (
-                f"{m.name} is the avenue probe's billed-receipt leg only")
-            assert m.show_in_reports is False, m.name
+    claude = [m for m in load_models(include_disabled=True)
+              if m.name.startswith("claude-") or m.model.startswith("anthropic/claude")]
+    assert claude
+    for m in claude:
+        if m.name.startswith(("claude-cli-", "claude-api-")):
+            assert m.compare_key, m.name
+        assert "openrouter" not in (m.base_url or "").lower(), m.name
+        assert apicost.avenue_of(m) in {"cli", "api"}, m.name
 
 
 def test_comparisons_match_registered_avenues():
     from harness import apicost
     from harness.registry import load_models
     ms = load_models(include_disabled=True)
-    cli = [m for m in ms if m.provider == "claude-cli"]
+    cli = {m.compare_key for m in ms if m.provider == "claude-cli" and m.compare_key}
+    api = {m.compare_key for m in ms if m.provider == "anthropic" and m.compare_key}
     g = apicost.groups(ms)
-    assert len(g) <= len(cli)
+    assert set(g) == cli & api
     for k, per in g.items():
-        expected = {"cli", "api", "gateway"}
-        if k == "claude-fable-5" and not any(m.name == "claude-api-fable-5" for m in ms):
-            expected.remove("api")
-        assert set(per) == expected, (k, sorted(per))
+        assert set(per) == {"cli", "api"}, (k, sorted(per))
+        assert per["cli"].model == per["api"].model, k
 
 
 def test_each_avenue_of_a_group_prices_the_same_model_the_same_way():
@@ -713,22 +708,18 @@ def test_a_metered_model_still_reports_its_cost():
 
 
 @OPERATOR_ONLY
-def test_the_api_twins_are_scored_entries_and_the_gateway_twins_are_not():
+def test_direct_api_twins_are_scored_entries():
     from harness.registry import load_models
     ms = {m.name: m for m in load_models(include_disabled=True)}
     api = [m for n, m in ms.items() if n.startswith("claude-api-")]
-    gw = [m for n, m in ms.items() if n.startswith("claude-or-")]
-    required = {m.compare_key for m in gw} - {"claude-fable-5"}
-    assert required and required <= {m.compare_key for m in api} <= {m.compare_key for m in gw}
+    assert {m.compare_key for m in api} == {
+        "claude-opus-5", "claude-opus-4-8", "claude-sonnet-5",
+        "claude-sonnet-4-6", "claude-haiku-4-5"}
     for m in api:
         assert m.enabled and m.show_in_reports, m.name
         assert m.supports_tools is True, (
             f"{m.name} must run in this harness's tool loop, which is the whole "
             f"point of measuring it alongside the other models")
-    for m in gw:
-        assert not m.enabled and not m.show_in_reports, (
-            f"{m.name} is the billed-receipt leg for the avenue probe; scoring it "
-            f"would put a third Claude entry per model on the board")
 
 
 @OPERATOR_ONLY
@@ -752,15 +743,12 @@ def test_a_cli_and_api_twin_never_share_an_aggregation_key():
     assert len(names) == len(set(names))
     by_key = {}
     for m in ms:
-        by_key.setdefault(m.compare_key, []).append(m.name)
+        if m.compare_key:
+            by_key.setdefault(m.compare_key, []).append(m.name)
     for key, group in by_key.items():
+        assert len(group) in (1, 2), (key, group)
         if len(group) == 2:
-            assert set(group) == {"claude-cli-fable-5", "claude-or-fable-5"}
-        else:
-            assert len(group) in (1, 3), (key, group)
-        assert len({n.split("-")[1] for n in group}) == len(group), (
-            f"{key}: the three avenues must be distinct model names or their "
-            f"cells blend into one mean")
+            assert {apicost.avenue_of(m) for m in ms if m.compare_key == key} == {"cli", "api"}
 
 
 def test_an_api_twin_stays_out_of_rankings_until_the_suite_is_complete():

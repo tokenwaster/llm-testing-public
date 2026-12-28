@@ -73,7 +73,7 @@ def tree(base, suffixes=None, *, evidence=False):
 
 def shared_inputs():
     code = Path(__file__).parent
-    return digest(list(tree(code, (".py", ".css", ".html", ".js", "gguf_sources.json"))),
+    return digest(list(tree(code, (".py", ".css", ".html", ".js", ".svg", "gguf_sources.json"))),
                   list(tree(config.TASKS_DIR)), list(tree(config.STAGING_DIR)),
                   list(tree(config.MODELS_DIR, (".yaml",))),
                   list(tree(config.ARCHIVE_DIR, ("run.json", "metrics.json", "score.json",

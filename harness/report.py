@@ -9,7 +9,7 @@ from urllib.parse import quote
 
 from jinja2 import Environment, BaseLoader
 
-from . import config, render_cache, quantization, vram, profiles
+from . import config, render_cache, quantization, vram, profiles, throughput
 from .security import isolated_preview
 from .experience import model_label, model_name
 from .tasks import display_id
@@ -50,17 +50,14 @@ _DATASET_KEY = "live"
 
 BRAND_NAME = "Token Waster"
 
-BRAND_SVG = (
-    '<svg viewBox="0 0 32 32" role="img" aria-label="Token Waster" '
-    'fill="none" xmlns="http://www.w3.org/2000/svg">'
-    '<circle cx="16" cy="16" r="13" stroke="currentColor" stroke-width="2.5"/>'
-    '<path d="M9.5 22.5 L22.5 9.5" stroke="currentColor" stroke-width="2.5" '
-    'stroke-linecap="round"/>'
-    '</svg>')
+BRAND_SVG = _asset("token.svg").strip()
+FAVICON_SVG = _asset("favicon.svg")
+FAVICON_LINK = ('<link rel="icon" type="image/svg+xml" sizes="any" '
+                f'href="data:image/svg+xml,{quote(FAVICON_SVG, safe="")}">')
 
 
 def _brand(prefix: str = "") -> str:
-    return (f'<a class="brand" href="{prefix}index.html" '
+    return (f'<a class="brand" href="{prefix}index.html" aria-label="{BRAND_NAME}" '
             f'title="{BRAND_NAME}">{BRAND_SVG}'
             f'<span class="bw">{BRAND_NAME}</span></a>')
 
@@ -151,50 +148,79 @@ REPORT_FILES = frozenset(name + ".html" for name in (*REPORT_PAGES, "quantizatio
 
 
 def _nav(prefix: str = "", *, operator=None, live=None, markup_only=False) -> str:
-    def link(label, href):
-        return f'<a href="{href}">{label}</a>'
+    def link(label, href, hint=""):
+        detail = f'<small>{hint}</small>' if hint else ""
+        return f'<a href="{href}"><span>{label}</span>{detail}</a>'
 
-    def menu(label, items):
-        links = "".join(link(*item) for item in items)
+    def menu(label, sections):
+        columns = []
+        for title, items in sections:
+            columns.append(f'<div class="nav-column"><strong>{title}</strong>'
+                           + "".join(link(*item) for item in items) + '</div>')
         return (f'<details class="nav-group" name="suite-menu"><summary>{label}</summary>'
-                f'<div class="nav-items">{links}</div></details>')
+                f'<div class="nav-items">{"".join(columns)}</div></details>')
 
     private = not _PUBLIC_NAV if operator is None else operator
     if live is None:
         live = operator is True or _DATASET_KEY == "live"
-    def page_links(keys):
-        return [(REPORT_PAGES[key], prefix + key + ".html") for key in keys]
 
-    analysis = [("GGUF comparisons", prefix + "quantizations.html"),
-                ("Model families", prefix + "family.html"),
-                *page_links(("hardware", "efficiency", "value", "categories", "reliability",
-                             "telemetry", "matrix")), ("Task difficulty", prefix + "discriminate.html")]
-    reference = [("Stories", prefix + "stories.html"), *page_links(("tasks", "history", "versions")),
-                 ("Methodology", prefix + "info.html")]
+    def page(key, hint):
+        return REPORT_PAGES[key], prefix + key + ".html", hint
+
+    analysis = menu("Analysis", [
+        ("Models and hardware", [
+            ("Model families", prefix + "family.html", "Compare generations"),
+            ("GGUF comparisons", prefix + "quantizations.html", "Precision and raw outputs"),
+            page("hardware", "Fit a model to your GPU"),
+            page("telemetry", "Memory, energy and timing")]),
+        ("Quality and cost", [
+            page("categories", "Strengths by type of work"),
+            page("value", "Quality versus cost or speed"),
+            page("efficiency", "What each pass costs"),
+            page("reliability", "Consistency across repeat trials")])])
+    evidence = [page("matrix", "Every model against every task"),
+                page("tasks", "Prompts and test results"),
+                ("Task difficulty", prefix + "discriminate.html", "Which tasks separate models?"),
+                page("history", "Inspect individual runs")]
+    reading = [("Stories", prefix + "stories.html", "Examples from real submissions"),
+               ("Methodology", prefix + "info.html", "Scoring and limitations"),
+               page("versions", "Changes across suite versions")]
     if live:
         if not private:
-            reference.append(("Experiments", prefix + "special.html"))
-        reference.append(("Resources", prefix + "links.html"))
-    reference.extend([("Download CSV", prefix + "downloads/results.csv"),
-                      ("Download JSON", prefix + "downloads/results.json")])
-    links = [link("Overview", prefix + "index.html"), link("Find a model", prefix + "choose.html"),
-             link("Rankings", prefix + "rankings.html"), link("Compare", prefix + "compare.html"),
-             menu("Analysis", analysis), menu("Reference", reference)]
+            reading.append(("Experiments", prefix + "special.html"))
+        reading.append(("Resources", prefix + "links.html"))
+    evidence.extend([("Download CSV", prefix + "downloads/results.csv"),
+                     ("Download JSON", prefix + "downloads/results.json")])
+    links = [link("Overview", prefix + "index.html"), link("Rankings", prefix + "rankings.html"),
+             link("Compare", prefix + "compare.html"), link("Find a model", prefix + "choose.html"),
+             analysis, menu("Evidence", [("Tests and data", evidence), ("Understand the results", reading)])]
+    operator_row = ""
     if private:
-        links.extend([
-            link("Dashboard", "/dashboard"), link("Run", "/run"),
-            menu("Testing", [("Review scores", "/review"), ("Manage results", "/manage"),
-                             ("Held-out tests", "/mirror"), ("Experiments", "/special")]),
-            menu("Models", [("Model registry", "/registry"), ("Browse API models", "/interfaces"),
-                            ("Model watch", "/watch"), ("Organize families", "/families-edit"),
-                            ("Model parameters", "/parameters"), ("Model pricing", "/pricing")]),
-            menu("System", [("Backend", "/backend"), ("API keys and providers", "/providers"),
-                            ("Balances and spending", "/spend"), ("Server controls", "/server")]),
-        ])
+        operations = [link("Dashboard", "/dashboard"), link("Run", "/run"),
+            menu("Testing", [
+                ("Results", [("Review scores", "/review", "Grade web apps"),
+                             ("Manage results", "/manage", "Rescore, remove or publish")]),
+                ("Extra tests", [("Held-out tests", "/mirror", "Check unseen variants"),
+                                 ("Experiments", "/special", "Investigate model behavior")])]),
+            menu("Models", [
+                ("Add and organize", [("Model registry", "/registry", "Local, CLI and saved models"),
+                                      ("Browse API models", "/interfaces", "Find and register a provider model"),
+                                      ("Model watch", "/watch", "Discover candidates")]),
+                ("Configure", [("Organize families", "/families-edit", "Groups and colors"),
+                               ("Model parameters", "/parameters", "Sampling and output limits"),
+                               ("Model pricing", "/pricing", "Review per-token rates")])]),
+            menu("System", [
+                ("Connections", [("API keys and providers", "/providers", "Connect or test a provider"),
+                                 ("Balances and spending", "/spend", "Check credits and set limits")]),
+                ("This machine", [("Backend", "/backend", "Check local model updates"),
+                                  ("Server controls", "/server", "Status and restart")])])]
+        operator_row = ('<div class="nav-operator"><strong>Private workspace</strong>'
+                        + "".join(operations) + '</div>')
     return ('<!--navlinks--><nav class="suite-links" aria-label="Main">'
             '<button type="button" class="nav-toggle" hidden aria-expanded="false" '
-            'aria-controls="suite-menu">Menu</button><div id="suite-menu">' +
-            "".join(links) + '</div></nav><!--/navlinks-->' +
+            'aria-controls="suite-menu">Menu</button><div id="suite-menu">'
+            '<div class="nav-research">' + "".join(links) + '</div>' + operator_row +
+            '</div></nav><!--/navlinks-->' +
             ('' if markup_only else '<script>' + _NAV_SCRIPT + '</script>'))
 
 
@@ -203,6 +229,11 @@ def served_navigation(data: bytes, rel: str, *, operator: bool) -> bytes:
     if b"<!--navlinks-->" not in data:
         return data
     archived = rel.startswith("datasets/")
+    if archived and b'class="brand"' in data and b'class="tw-token"' not in data:
+        data = re.sub(rb'<svg [^>]*aria-label="Token Waster"[^>]*>.*?</svg>',
+                      lambda _: BRAND_SVG.encode(), data, count=1, flags=re.S)
+        if b'rel="icon"' not in data:
+            data = data.replace(b"</head>", FAVICON_LINK.encode() + b"</head>", 1)
     depth = rel.count("/") - (2 if archived else 0)
     prefix = "../" * depth if archived or not operator else "/"
     markup = _nav(prefix, operator=operator, live=not archived, markup_only=True)
@@ -221,7 +252,7 @@ def load_run(run_dir: Path) -> dict | None:
             metrics = read_json(task_dir / "metrics.json")
             score = read_json(task_dir / "score.json", {})
             if metrics:
-                results.append({**metrics, "score": score, "model_meta": meta})
+                results.append({**throughput.refresh(metrics), "score": score, "model_meta": meta})
     return {"manifest": manifest, "results": results, "run_id": run_dir.name}
 
 
@@ -265,14 +296,12 @@ def _read_snapshot(runs_dir, *, indexed, rebuild=False):
 
 def dashboard_snapshot():
     """One refresh for coverage, repeatability, sampling drift and timing warnings."""
-    runs, counts = _read_snapshot(config.RUNS_DIR, indexed=True)
-    if counts is None:
-        from collections import Counter
-        by_cell = Counter((p.parents[1].name, p.parent.name)
-                          for p in config.RUNS_DIR.glob("*/*/*/score.json") if p.is_file())
-        counts = [(model, task, n) for (model, task), n in by_cell.items()]
-    mixed = {e["receipt_model"] for run in runs for e in run["results"] if "receipt_model" in e}
-    return runs, [row for row in counts if row[0] not in mixed]
+    from collections import Counter
+    runs, _ = _read_snapshot(config.RUNS_DIR, indexed=True)
+    by_cell = Counter((e["model"], e["task"]) for run in runs for e in run["results"]
+                      if "receipt_model" not in e and e["score"].get("status") == "scored"
+                      and e["score"].get("score") is not None)
+    return runs, [(model, task, n) for (model, task), n in sorted(by_cell.items())]
 
 
 def load_all_runs(runs_dir: Path | None = None) -> list[dict]:
@@ -757,10 +786,10 @@ def _score_cell(v: float | None) -> str:
 
 
 def _att_per_pass(rs: list[dict]) -> dict:
-    attempts = sum(r.get("n_attempts") or 1 for r in rs)
+    attempts = sum(r.get("n_attempts", 1) for r in rs)
     scored = [r["score"]["score"] for r in rs
               if r["score"].get("status") == "scored"]
-    perfect = sum(1 for v in scored if v >= 0.999)
+    perfect = sum(1 for v in scored if v == 1)
     ratio = attempts / perfect if perfect else None
     return {
         "att_per_pass_val": ratio,
@@ -878,6 +907,8 @@ MODEL_PHRASES = (
 def attempt_blame(attempt: dict) -> str:
     if not attempt.get("error"):
         return "clean"
+    if attempt.get("provider_failure"):
+        return "endpoint"
     kind = attempt.get("error_kind")
     if kind in ENDPOINT_KINDS:
         return "endpoint"
@@ -923,9 +954,8 @@ def _avail_cell(s: dict) -> tuple[str, str, str]:
     more = "" if a.get("n_cells", 0) <= 6 else f" +{a['n_cells'] - 6} more"
     return (f"{pct:.1f}%", f"{a['availability']:.4f}",
             f"{a['endpoint_failures']} of {a['attempts']} attempts failed at "
-            f"the endpoint, not in the model ({kinds}) — affected tasks: "
-            f"{cells}{more}. These still cost the model its score: a model you "
-            f"cannot get an answer out of is a worse model to buy.")
+            f"the endpoint ({kinds}) — affected tasks: {cells}{more}. "
+            "Confirmed provider-only failures count against uptime and remain unscored.")
 
 
 def _gpu_shares(runs):
@@ -996,9 +1026,13 @@ def _summarize(rs: list[dict]) -> dict:
     scored_pairs = [(r["score"]["score"], r.get("task", "")) for r in rs
                     if r["score"].get("status") == "scored"]
     lowest_val, lowest_task = min(scored_pairs) if scored_pairs else (None, "")
-    ttfts = [a["ttft_ms"] for r in rs for a in r["attempts"] if a.get("ttft_ms")]
-    tps = _avg([r.get("gen_tokens_per_sec") for r in rs])
-    prefill = _avg([r.get("prefill_tokens_per_sec") for r in rs])
+    ttfts = [a["ttft_ms"] for r in rs for a in r["attempts"]
+             if 0 < (a.get("ttft_ms") or 0) <= (a.get("total_ms") or 0)]
+    rates = throughput.pooled(rs)
+    tps = rates["effective_tokens_per_sec"]
+    prefill = rates["prefill_tokens_per_sec"]
+    decode = rates["gen_tokens_per_sec"]
+    trials = [trial for r in rs for trial in r.get("_trial_stats", [r])]
     tin = sum(r["tokens_in"] or 0 for r in rs)
     tout = sum(r["tokens_out"] or 0 for r in rs)
     prices = [r.get("cost_usd") for r in rs]
@@ -1021,7 +1055,7 @@ def _summarize(rs: list[dict]) -> dict:
 
     scored_rs = [r for r in rs if r["score"].get("status") == "scored"]
     first_try = (sum(1 for r in scored_rs
-                     if r["score"]["score"] == 1.0 and r["n_retries"] == 0)
+                     if r["score"]["score"] == 1.0 and r.get("_clean", r["n_retries"] == 0))
                  / len(scored_rs)) if scored_rs else None
     score_sum = sum(r["score"]["score"] for r in scored_rs)
     wall_min = sum(r["wall_ms"] for r in rs) / 60000 if rs else 0
@@ -1044,14 +1078,16 @@ def _summarize(rs: list[dict]) -> dict:
         "lowest_task": lowest_task,
         "chip": _score_cell(avg),
         "pending": sum(1 for r in rs if r["score"].get("status") == "pending"),
-        "errors": sum(1 for r in rs if r["status"] != "ok"),
+        "errors": sum(1 for r in trials if r.get("status") == "error"),
         "avail": avail,
         "avail_pct": (None if avail["availability"] is None
                       else round(avail["availability"] * 100, 1)),
         "wall": fmt_ms(sum(r["wall_ms"] for r in rs)),
         "ttft": fmt_ms(_avg(ttfts)),
-        "tps": f"{tps:.1f}" if tps else "—",
+        "tps": f"{tps:.1f}" if tps is not None else "—",
         "tps_val": tps,
+        "decode": f"{decode:.1f}" if decode else "—",
+        "timing_coverage": f"{rates['timed_requests']}/{rates['total_requests']}",
         "prefill": f"{prefill:,.0f}" if prefill else "—",
         "quant": quantization.recorded(newest) or None,
         "weights_label": quantization.describe(rs) if local else "",
@@ -1068,10 +1104,10 @@ def _summarize(rs: list[dict]) -> dict:
         "cost_asrun_val": cost_asrun,
         "cost_asrun": fmt_cost(cost_asrun),
         "scaffold_tokens": scaffold,
-        "retries": sum(r["n_retries"] for r in rs),
-        "tries": sum(r.get("n_attempts") or 1 for r in rs),
+        "retries": sum(r.get("n_retries", 0) for r in trials),
+        "tries": sum(r.get("n_attempts", 1) for r in trials),
         "wall_ms_sum": sum(r["wall_ms"] for r in rs),
-        **_att_per_pass(rs),
+        **_att_per_pass(trials),
         "cold": fmt_ms(cold),
         "local": local,
         "first_try": f"{first_try:.0%}" if first_try is not None else "—",
@@ -1194,7 +1230,6 @@ def leaderboard(runs: list[dict] | None = None,
 
 
 _MEAN_FIELDS = ("wall_ms", "tokens_in", "tokens_out", "cost_usd",
-                "gen_tokens_per_sec", "prefill_tokens_per_sec",
                 "reasoning_tokens", "n_retries")
 
 
@@ -1217,6 +1252,8 @@ def _aggregate(entries: list[dict]) -> dict:
                    and e["score"].get("score") is not None)
     agg = {**newest, "n_runs": len(entries), "n_scored": n_scored,
            "run_ids": [e["run_id"] for e in entries], "score_sigma": None}
+    agg.update(throughput.pooled(entries))
+    agg["_clean"] = all(e.get("n_retries") == 0 for e in entries if e["score"].get("status") == "scored")
     if len(entries) == 1:
         return agg
     vals = [e["score"]["score"] for e in entries
@@ -1249,6 +1286,8 @@ def _aggregate(entries: list[dict]) -> dict:
         agg["_energy_wh"] = wh / len(entries) if wh is not None else None
         agg["_peak_mib"] = peak
     agg["attempts"] = [a for e in entries for a in e.get("attempts") or []]
+    agg["_trial_stats"] = [{k: e[k] for k in ("n_attempts", "n_retries", "score", "status") if k in e}
+                           for e in entries]
     return agg
 
 
@@ -1806,7 +1845,7 @@ def _rank_key(entry: dict):
     s = entry["score"].get("score") if entry["score"].get("status") == "scored" else None
     return (-(s if s is not None else -1),
             entry["cost_usd"] if entry.get("cost_usd") is not None and not _is_subscription([entry]) else float("inf"),
-            -(entry.get("gen_tokens_per_sec") or 0))
+            -(entry.get("effective_tokens_per_sec") or 0))
 
 
 LENS_LABEL = {"frontier": "◆◆ frontier", "hard": "◆ hard",
@@ -1869,8 +1908,8 @@ def build_task_report(task_id: str, info: dict, tdef,
             "ttft": fmt_ms(_avg(ttfts)),
             "tin": fmt_tok(e["tokens_in"]), "tout": fmt_tok(e["tokens_out"]),
             "tout_bar": bar(e["tokens_out"] or 0, tout_max, width=90),
-            "tps": (f"{e['gen_tokens_per_sec']:.1f}"
-                    if e.get("gen_tokens_per_sec") else "—"),
+            "tps": (f"{e['effective_tokens_per_sec']:.1f}"
+                    if e.get("effective_tokens_per_sec") is not None else "—"),
             "cost": _task_cost(e),
             "retries": e["n_retries"],
             "summary": html.escape(
@@ -1980,6 +2019,9 @@ def build_run_report(run: dict, tdefs: dict | None = None) -> str:
         {"v": str(pending), "k": "pending review"},
     ]
 
+    assignments = run["manifest"].get("model_tasks", {})
+    if assignments:
+        tiles.append({"v": str(sum(map(len, assignments.values()))), "k": "planned gaps"})
     cli_rows = [s for s in summaries if s["cost_basis"] == "subscription"]
     if cli_rows:
         estimates = [s["cli_estimate"] for s in cli_rows if s["cli_estimate"]]
@@ -1997,7 +2039,8 @@ def build_run_report(run: dict, tdefs: dict | None = None) -> str:
         for m in models:
             r = info["cells"].get(m)
             if not r:
-                cells.append({"chip": '<span class="muted">skipped</span>', "time": ""})
+                label = "not selected" if m in assignments and task_id not in assignments[m] else "skipped"
+                cells.append({"chip": f'<span class="muted">{label}</span>', "time": ""})
                 continue
             tok = ""
             if r["tokens_out"] is not None:
@@ -2134,7 +2177,13 @@ def _model_detail_rows(mo, mi: dict, fp, hosts: list,
     add = lambda k, v: rows.append({"k": k, "v": v})
     if mo:
         add("Model id", html.escape(mo.model))
-        add("Runs as", "local · LM Studio (OpenAI-compatible API)" if mo.local
+        if getattr(mo, "paid_task", None):
+            add("OpenRouter routing", "Free by default · " + html.escape(mo.paid_task_note))
+        if getattr(mo, "legacy_route", ""):
+            add("OpenRouter routing", "All new requests paid via " + html.escape(mo.pricing_endpoint)
+                + ". Historical scores and costs include the previous free route.")
+        add("Runs as", "local · llama.cpp (Dory2, two loops)" if getattr(mo, "runtime", "") == "llama.cpp-dory2"
+            else "local · LM Studio (OpenAI-compatible API)" if mo.local
             else f"hosted · {html.escape(mo.provider)}")
     if mi.get("weight_verified"):
         add("Load verification", "Matched precision and byte size on the loaded instance")
@@ -2418,11 +2467,8 @@ def _availability_row(s: dict) -> dict | None:
                   f'{a["endpoint_failures"]} of {a["attempts"]} requests failed '
                   f'at the endpoint ({kinds})'
                   '<div class="note" style="font-size:11.5px;margin-top:2px">'
-                  'These failed <em>before</em> the model could answer: the '
-                  'provider throttled, refused for capacity, returned an empty '
-                  'body, or dropped the connection. They still cost this model '
-                  'its score, because a model you cannot get an answer out of is '
-                  'a worse model to buy — this row says whose fault it was. '
+                  'Endpoint errors reduce uptime. Confirmed provider-only failures '
+                  'leave the task unscored and available to retry. '
                   f'Affected: {cells}{more}. '
                   '<a href="../info.html#availability">How this is counted</a>.'
                   '</div>')}
@@ -2488,7 +2534,7 @@ def build_model_report(model: str, runs: list[dict], tdefs: dict,
         {"v": f"{completion['rate']:.1%}" if completion["rate"] is not None else "—", "k": "completion"},
         {"v": _fmt_score(completion["score"]) if completion["score"] is not None else "—",
          "k": "score when completed"},
-        {"v": s["tps"], "k": "gen tok/s"},
+        {"v": s["tps"], "k": "effective tok/s"},
         {"v": s["cost"] if not s["cli_label"] else fmt_cost((s["cli_estimate"] or {}).get("usd")),
          "k": ("API estimate for measured tasks" +
                (" (partial)" if (s["cli_estimate"] or {}).get("missing") else "")
@@ -2740,8 +2786,95 @@ def _flint_timeout_streak(task_data, tdefs, run_ids):
     return best
 
 
+_CLOSING_NOTES = ("Frontier coverage", "Perfect finish", "Local reliability",
+                  "Ledger challenge", "Frontier entry", "Snake score", "Nemotron comparison")
+
+
+def _closing_notes(scores, tdefs, registry, offer):
+    from statistics import fmean
+
+    if len(tdefs) != 58:
+        return
+    complete = {m: v for m, v in scores.items() if v.keys() == tdefs.keys()}
+    means = {m: fmean(v.values()) for m, v in complete.items()}
+    marked = [m for m in complete if getattr(registry.get(m), "frontier", False)
+              and getattr(registry[m], "enabled", True)]
+    if len(marked) >= 2:
+        perfect = sum(all(complete[m][t] == 1 for m in marked) for t in tdefs)
+        hard = sum(any(complete[m][t] < .8 for m in marked) for t in tdefs)
+        if perfect > len(tdefs) / 2:
+            offer("Frontier coverage", (), perfect, f"Perfect agreement on {perfect} tasks",
+                  f"All {len(marked)} marked configurations earned full credit on these tasks. "
+                  f"Only {hard} tasks put any of them below 0.80.",
+                  f"{len(tdefs) - perfect} tasks with any deduction",
+                  "Complete configurations only. Historical task revisions can differ.",
+                  href="discriminate.html")
+
+    fable, sol = "claude-cli-fable-5-2", "codex-cli-gpt-6.1-sol"
+    pool = "web-013-billiards"
+    if (means.get(fable) == 1 and sol in complete and pool in tdefs
+            and {t for t, v in complete[sol].items() if v < 1} == {pool}):
+        offer("Perfect finish", (fable, sol), 1, "Billiards separated two near-perfect runs",
+              "Claude Fable 5.2 CLI earned full credit throughout. GPT 6.1 Sol on Codex "
+              "matched it everywhere except the reviewed billiards app.",
+              f"WEB-013 · 1.000 vs {_fmt_score(complete[sol][pool])}",
+              "Historical task revisions differ. This gap alone cannot establish a repeatable lead.",
+              href=f"compare.html?a={fable}&b={sol}")
+
+    spark = "muse-spark-1.3"
+    if spark in marked and min(complete[spark].values()) >= .8:
+        offer("Frontier entry", (spark,), means[spark], "Muse Spark 1.3 cleared every task",
+              f"Even its lowest task mean reached {_fmt_score(min(complete[spark].values()))}. "
+              "The pass threshold includes exactly 0.800.",
+              f"{sum(v == 1 for v in complete[spark].values())} perfect · {_fmt_score(means[spark])} overall",
+              "This is the standard route. Contributor results are separate.")
+
+    flash, snake = "mistral-5-flash", "web-008-snake"
+    if (flash in complete and snake in tdefs and means[flash] < .985
+            and complete[flash][snake] == min(complete[flash].values())
+            and sum(v == 1 for v in complete[flash].values()) == len(tdefs) - 2):
+        offer("Snake score", (flash,), means[flash], "56 perfect tasks, then Snake",
+              f"Mistral 5 Flash scored {_fmt_score(complete[flash][snake])} on Snake. "
+              "Only one other task lost credit.",
+              f"{means[flash]:.5f} overall · {.985 - means[flash]:.5f} below the frontier cutoff",
+              "The cutoff uses the unrounded mean.", task=snake)
+
+    ledger = "ctx-014-cascade-ledger-128k"
+    if len(complete) >= 2 and ledger in tdefs:
+        by_task = {t: fmean(v[t] for v in complete.values()) for t in tdefs}
+        if by_task[ledger] == min(by_task.values()):
+            zeros = sum(v[ledger] == 0 for v in complete.values())
+            offer("Ledger challenge", (), zeros, "The lowest mean came from CTX-014",
+                  f"{zeros} of {len(complete)} complete configurations scored zero while tracking "
+                  "transfers, reversals and amendments.",
+                  f"{_fmt_score(by_task[ledger])} average · {len(tdefs)} tasks compared",
+                  "Includes retired configurations. A zero can also reflect a timeout or token limit.",
+                  task=ledger, href=f"tasks/{ledger}.html")
+
+    glimmer, gemma = "muse-glimmer-1.5-local", "gemma-4-31b"
+    if all(m in complete and getattr(registry.get(m), "local", False) for m in (glimmer, gemma)):
+        a, b = (list(complete[m].values()) for m in (glimmer, gemma))
+        if means[glimmer] > means[gemma] and a.count(0) > b.count(0) and a.count(1) > b.count(1):
+            offer("Local reliability", (glimmer, gemma), means[glimmer], "More perfect scores, more zeros",
+                  f"Muse Glimmer 1.5 earned {a.count(1)} perfect scores to Gemma 4 31B’s {b.count(1)}. "
+                  f"Glimmer scored zero on {a.count(0)} tasks and Gemma on {b.count(0)}.",
+                  f"Glimmer {_fmt_score(means[glimmer])} · Gemma {_fmt_score(means[gemma])}",
+                  "Task means across local runs. Revisions and weights differ.",
+                  href=f"compare.html?a={glimmer}&b={gemma}")
+
+    vl, ultra, bolt = ("nemotron-3.5-super-vl-free", "nemotron-3-ultra-550b-a55b-free",
+                       "nvidia-nemotron-3.5-bolt-74b-a9b-24gb")
+    if all(m in complete for m in (vl, ultra, bolt)) and means[vl] > means[ultra] > means[bolt]:
+        offer("Nemotron comparison", (vl, ultra, bolt), means[vl], "Super VL finished ahead of Ultra",
+              f"Nemotron 3.5 Super VL earned {sum(v == 1 for v in complete[vl].values())} perfect scores. "
+              f"Local Bolt finished {means[ultra] - means[bolt]:.4f} behind Ultra 550B.",
+              f"Super VL {means[vl]:.4f} · Ultra {means[ultra]:.4f} · Bolt {means[bolt]:.4f}",
+              "Routes, hardware and task revisions differ. These are overall scores.",
+              href="rankings.html")
+
+
 def _field_notes(task_data, tdefs, summaries, families, registry, run_ids, frontier, pairs=()):
-    """Choose up to three pages of distinct findings, newest evidence first."""
+    """Choose up to three pages of distinct findings."""
     from collections import defaultdict
     from statistics import fmean
 
@@ -2753,11 +2886,12 @@ def _field_notes(task_data, tdefs, summaries, families, registry, run_ids, front
     candidates = []
 
     def offer(kind, models, weight, title, body, receipt, caveat, *, task=None, href=None):
-        if kind not in ("Weight precision", "Smaller weights", "Quality per GiB") and (
+        if kind not in ("Weight precision", "Smaller weights", "Quality per GiB",
+                        "Web app partial credit", "Memory tradeoff") and (
                 len({_note_identity(m, registry) for m in models}) != len(models)):
             return
-        m = models[0]
         if not href:
+            m = models[0]
             href = (f"tasks/{task}.html#m-{_slug_name(m)}" if task
                     else f"models/{_slug_name(m)}.html")
         candidates.append(dict(kind=kind, models=models, weight=weight, title=title,
@@ -2913,10 +3047,10 @@ def _field_notes(task_data, tdefs, summaries, families, registry, run_ids, front
                   "Only recent repeats with matching task hashes count. This does not establish future reliability.")
         pace = summary.get("tps_val")
         if pace and avg >= PASS_LINE and total >= 10:
-            offer("Generation speed", (m,), pace, f"{pace:,.1f} tokens per second",
+            offer("Effective throughput", (m,), pace, f"{pace:,.1f} tokens per second",
                   f"{name} averaged {_fmt_score(avg)} across {total} tasks.",
                   f"{sum(v >= PASS_LINE for v in values.values())} tasks passed",
-                  "Mean reported generation speed. Tokenizers and hardware vary.")
+                  "Output tokens divided by full request time, including reasoning. Tokenizers and hardware vary.")
 
     fast = [(s["wall_ms_sum"] / len(scores[m]), m) for m, s in summaries.items()
             if len(scores.get(m, {})) == len(tdefs) and len(tdefs) >= 10
@@ -3072,11 +3206,46 @@ def _field_notes(task_data, tdefs, summaries, families, registry, run_ids, front
                   f"Run {rid} · billed cost including retries",
                   "Enabled, fully scored APIs with complete receipts only.", task=tid)
 
-    findings = ("Local leader", "Ornith generations")
+    examples = quantization.sweep_examples(pairs, len(tdefs))
+    if len(examples) == 2 and all(e["gap"] > 0 and .75 <= abs(e["shift"]) / e["gap"] <= 1.25
+                                  for e in examples):
+        offer("Sweep variation", (), 1, "A rerun can rival the precision gap",
+              "For two models, the score shift between sweeps of the same file "
+              "was close to the gap between precisions.",
+              " · ".join(f"{abs(e['shift']):.4f} shift vs {e['gap']:.4f} gap" for e in examples),
+              "Context changed between sweeps. These shifts cannot isolate random variation.",
+              href="quantizations.html#sweep-variation")
+    findings = ("Web app partial credit", "Memory tradeoff", "Sweep variation",
+                "Local leader", "Ornith generations")
     featured = [*findings, "Cost of failure", "Close finishes", "Agent efficiency",
                 "Difficulty gap", "Passes after retries", "Smaller weights", "Quality per GiB", "Weight precision"]
     for index, pair in enumerate(pairs, 1):
         a, b = pair["left"], pair["right"]
+        if pair["count"] == len(tdefs) and (a["model"], b["model"]) == (
+                "lfm3-1.7b-q4_k_m", "lfm3-1.7b-bf16"):
+            apps = [c for c in pair["changes"] if c["task"].startswith("web-")]
+            gain = sum(c["delta"] for c in apps)
+            total_gain = pair["delta"] * pair["count"]
+            if (apps and total_gain > 0 and 0.5 * total_gain <= gain <= total_gain
+                    and a["passed"] == b["passed"] and not a["web_passes"] and not b["web_passes"]):
+                offer("Web app partial credit", (a["model"], b["model"]), gain,
+                      "LFM3 scored higher without more passes",
+                      f"Web apps accounted for {gain / total_gain:.0%} of the net gain from Q4_K_M "
+                      f"to BF16. Neither passed any of the {len(apps)} apps.",
+                      f"{a['score']} → {b['score']} · both passed {a['passed']}/{pair['count']}",
+                      "Partial credit counts toward the mean. A pass requires 0.800.",
+                      href=f"quantizations.html#quant-{index}")
+        if pair["count"] == len(tdefs) and (a["model"], b["model"]) == (
+                "bienenelfe-mini-q4_k_m", "bienenelfe-mini-q6_k"):
+            if (a["peak"] and b["peak"] and b["peak"] > a["peak"]
+                    and b["passed"] == a["passed"] + 1 and pair["delta"] > 0):
+                offer("Memory tradeoff", (a["model"], b["model"]), pair["delta"],
+                      "Bienenelfe Mini gained one pass at Q6",
+                      f"Q4_K_M passed {a['passed']}/{pair['count']} and Q6_K passed {b['passed']}. "
+                      f"Q6 scored higher on {pair['up']} tasks and lower on {pair['down']}.",
+                      f"{a['score']} → {b['score']} · peak {a['peak']:.2f} → {b['peak']:.2f} GiB",
+                      "Peaks cover the whole GPU, including other applications.",
+                      href=f"quantizations.html#quant-{index}")
         change = quantization.finding(pair)
         task_word = "task" if pair["count"] == 1 else "tasks"
         if pair["count"] >= 10 and pair["delta"] < 0 and a["size"] < b["size"]:
@@ -3147,19 +3316,23 @@ def _field_notes(task_data, tdefs, summaries, families, registry, run_ids, front
                       "Billed API totals. Close averages do not establish equivalent results.",
                       href=f"compare.html?a={quote(cheap)}&b={quote(expensive)}")
 
+    _closing_notes(scores, tdefs, registry, offer)
+    featured = [*_CLOSING_NOTES, *featured]
     featured += ["Completion gap", "Coding workflows", "Output limit", "Recall vs. reconciliation",
                  "Price gap", "Time to pass", "Stable repeats"]
     featured += ["Local alternative", "GPU fit", "Cost per pass", "Expensive perfect score", "Expensive failure"]
     priority_order = featured + ["Repeatability", "Early results", "Frontier tasks", "Retry recovery", "Category gap",
                       "Reasoning budget", "Local vs. cloud", "Category sweep", "Single miss",
-                      "First try", "Consistency", "Generation speed"]
+                      "First try", "Consistency", "Effective throughput"]
     chosen, used, kinds, tasks = [], set(), set(), set()
     page_families = set()
 
     def priority(note):
         models = note["models"]
-        last = max(latest.get(m, "") for m in models)
+        last = max((latest.get(m, "") for m in models),
+                   default=max((e["last"] for e in examples), default=""))
         return (not any(families.get(m) in page_families for m in models),
+                -_CLOSING_NOTES.index(note["kind"]) if note["kind"] in _CLOSING_NOTES else -len(_CLOSING_NOTES),
                 note["kind"] in findings or (note["kind"] == "Cost of failure"
                                              and note["weight"] >= .25 and last in recent),
                 note["kind"] in featured and (last in recent or note["kind"] in
@@ -3176,6 +3349,8 @@ def _field_notes(task_data, tdefs, summaries, families, registry, run_ids, front
         note["video"] = profiles.video(registry.get(note["models"][0])) if len(note["models"]) == 1 else ""
         note["costs"] = []
         for model in note["models"]:
+            if note["kind"] in ("Web app partial credit", "Memory tradeoff"):
+                continue
             summary = summaries[model]
             if summary.get("weights_label"):
                 base = quantization.base_name(model, summary.get("quant") or "")
@@ -3305,7 +3480,11 @@ def _overview_picks(complete, summaries, by_model, registry, free, footprint):
         rows = by_model[m]
         passed = sum(e["score"]["score"] >= PASS_LINE for e in rows)
         repeats = sum(e.get("n_scored", 1) > 1 for e in rows)
-        picks.append(dict(label=label, name=model_name(m), slug=_slug_name(m),
+        strip = ["pass" if e["score"]["score"] >= PASS_LINE else
+                 "partial" if e["score"]["score"] > 0 else "zero"
+                 for e in sorted(rows, key=lambda e: e["task"])]
+        picks.append(dict(label=label, name=model_name(m), slug=_slug_name(m), strip=strip,
+                          where="Local" if s["local"] else "CLI" if s["cost_basis"] == "subscription" else "API",
                           score=_fmt_score(s["avg_score_val"]), detail=detail,
                           coverage=f"{passed}/{len(rows)} passed · {repeats} repeated",
                           cost=s["cli_label"] or s["cost"], weights=s["weights_label"]))
@@ -3421,6 +3600,8 @@ def build_index(runs: list[dict], tasks_dir: Path | None = None,
     _ids = _model_ids()
     _free_tier = {m for m in all_models
                   if str(_ids.get(m, "")).endswith(":free")}
+    _mixed_tier = {m for m in all_models if getattr(_reg.get(m), "paid_task", None)
+                   or getattr(_reg.get(m), "legacy_route", "")}
 
     _cat_task_n = {c: sum(1 for t in tdefs.values() if t.category == c)
                    for c in all_cats}
@@ -3448,13 +3629,15 @@ def build_index(runs: list[dict], tasks_dir: Path | None = None,
                 return sorted(vals, key=lambda x: ((-x[1] if reverse else x[1]),
                                                    -cands[x[0]]))[0]
 
-            durable = {m: v for m, v in ok.items() if m not in _free_tier}
+            durable = {m: v for m, v in ok.items() if m not in _free_tier | _mixed_tier}
             cheap = _pick(durable, "cost_val")
-            freebie = _pick({m: v for m, v in ok.items() if m in _free_tier},
+            freebie = _pick({m: v for m, v in ok.items() if m in _free_tier - _mixed_tier},
                             "cost_val")
             fast = _pick(ok, "tps_val", reverse=True)
 
             def _tag(m):
+                if m in _mixed_tier:
+                    return " <span class='muted'>mixed billing history</span>"
                 if m in _free_tier:
                     return (" <a href='info.html#freetier' class='muted'"
                             " title='promotional free variant on OpenRouter"
@@ -3519,6 +3702,7 @@ def build_index(runs: list[dict], tasks_dir: Path | None = None,
             "model": _mlink(m), "tps": s["tps"],
             "tps_bar": bar(s["tps_val"] or 0, tps_max),
             "prefill": s["prefill"],
+            "decode": s["decode"], "timing_coverage": s["timing_coverage"],
             "ttft": s["ttft"], "tokens": f"{s['tokens_total']:,}",
             "cost": s["cli_label"] or s["cost"] + (" ✓" if s.get("billed") else ""),
             "cold": s["cold"],
@@ -3604,7 +3788,7 @@ def build_index(runs: list[dict], tasks_dir: Path | None = None,
             "kind": "local" if s["local"] else "remote",
             "completion": s["completion"], "video": profiles.video(_reg.get(m)),
             "model": _mlink(m), "model_sort": m,
-            "where": "local ⚡" if s["local"] else "API / CLI",
+            "where": "Local" if s["local"] else "CLI" if s["cost_basis"] == "subscription" else "API",
             "score": (_fmt_score(s['avg_score_val'])
                       if s["avg_score_val"] is not None else "—"),
             "score_v": f"{s['avg_score_val'] or 0:.4f}",
@@ -3642,7 +3826,7 @@ def build_index(runs: list[dict], tasks_dir: Path | None = None,
     easy_mean = {h["model"]: h["mean"] for h in _dstats["easy_rank"]}
     frontier_mean = {h["model"]: h["mean"] for h in _dstats["frontier_rank"]}
     efficiency = _efficiency(summaries, complete)
-    picks, hardware = _overview_picks(complete, summaries, by_model, _reg, _free_tier, _footprint)
+    picks, hardware = _overview_picks(complete, summaries, by_model, _reg, _free_tier | _mixed_tier, _footprint)
     if dataset_key == "live":
         for name, mo in _reg.items():
             if not mo.local or not mo.enabled or name in summaries or name in hidden:
@@ -3701,7 +3885,7 @@ def build_index(runs: list[dict], tasks_dir: Path | None = None,
         "dashed = best score per dollar", x_minimize=True, x_fmt="${:,.0f}")
     cost_scatter = {"all": _cost_chart, "remote": _cost_chart, "local": ""}
     speed_scatter = {k: pareto_scatter(
-        v, "generation speed (tok/s) — faster is right; dashed = best score "
+        v, "effective throughput (tok/s) — faster is right, dashed = best score "
         "per tok/s", x_minimize=False, x_fmt="{:,.0f}") for k, v in spd.items()}
 
     task_rows = []
@@ -3711,7 +3895,7 @@ def build_index(runs: list[dict], tasks_dir: Path | None = None,
                   if e["score"].get("status") == "scored"}
         vals = list(scored.values())
         n = len(vals)
-        aced = sum(1 for v in vals if v >= 0.999)
+        aced = sum(1 for v in vals if v == 1)
         spread = (max(vals) - min(vals)) if n >= 2 else 0.0
         task_rows.append({
             "id": tid,
@@ -3977,8 +4161,21 @@ def build_index(runs: list[dict], tasks_dir: Path | None = None,
         mast_stats.append({"n": "—", "k": "No ranked models" if runs else "No runs yet",
                            "d": "Full coverage required" if runs else "Awaiting results"})
 
+    from urllib.parse import urlsplit
+    lookup = []
+    for m, item, standing in zip(complete + incomplete, podium, standings):
+        route = standing["where"]
+        name = quantization.report_name(m, summaries[m].get("quant") or "")
+        host = urlsplit(getattr(_reg.get(m), "base_url", "") or "").hostname or ""
+        provider = {"api.openai.com": "OpenAI", "api.anthropic.com": "Anthropic",
+                    "api.moonshot.ai": "Moonshot", "openrouter.ai": "OpenRouter"}.get(host, "")
+        search = " ".join((m, name, route, provider, fam_of.get(m) or "", item["model_id"] or "")).lower()
+        standing["search"] = search
+        standing["display"] = name
+        lookup.append(dict(name=name, slug=item["slug"], where=route, search=search,
+                           result=f"{_cover[m]}/{_n_suite} tasks" if item["partial"] else item["score"]))
     context = dict(
-        cost_note=cost_note(),
+        lookup=lookup, cost_note=cost_note(),
         nav=_nav(""), brand=_brand(""), public_nav=_PUBLIC_NAV,
         sort_js=_SORT_JS,
         css=BASE_CSS, tiles=tiles, runs=runs_view, run_ids=run_ids,
@@ -4121,17 +4318,18 @@ LANE_BLURBS = [
 
 METRIC_GLOSSARY = [
     ("Score", "0–1. Pass fraction for pytest/webapp lanes; 1 or 0 for the "
-     "answer lane. The leaderboard averages a model's <em>latest</em> score per "
-     "task. One render task splits its score with a human reviewer — see "
+     "answer lane. The leaderboard averages all scored trials per task, then gives each task equal weight. One "
+     "render task splits its score with a human reviewer — see "
      "<a href=\"#human\">Human-graded craft</a>."),
     ("Wall", "Total elapsed time for the task <strong>including every "
      "retry</strong>. The clock never lies — a model that needed three attempts "
      "pays for three attempts."),
-    ("TTFT", "Time to first token (streaming only). How long the model thinks "
-     "before it starts speaking."),
-    ("tok/s", "Generation speed: output tokens ÷ generation time."),
-    ("prefill tok/s", "Prompt-processing speed: input tokens ÷ time-to-first-"
-     "token. This is what long-context tasks stress."),
+    ("TTFT", "Mean time to the first streamed content or reasoning chunk. This includes network and queue delays."),
+    ("Effective tok/s", "Total reported output, including reasoning and any CLI overrun, divided by total "
+     "request seconds. Counts timed retries and agent turns. Excludes tool execution, retry waits and grading. "
+     "Requests missing duration or usage are excluded from both totals."),
+    ("Decode and prefill", "Backend token counts divided by measured time in each phase. Prefill counts "
+     "only freshly processed prompt tokens. A dash means the runtime supplied no usable phase measurements."),
     ("Tokens in/out", "Taken from the provider's own <code>usage</code> field — "
      "never estimated."),
     ("Cost", "Billed cost when the gateway reports it (OpenRouter), otherwise "
@@ -4139,14 +4337,13 @@ METRIC_GLOSSARY = [
      "is recorded per result."),
     ("Retries", "Extra attempts consumed. Errors AND format failures (no ANSWER "
      "line, no code block) both burn an attempt."),
-    ("Tries/pass", "Attempts spent per <em>perfect</em> (1.0) result — an "
-     "efficiency measure. Lower is better; a model that one-shots everything "
-     "sits at 1.0."),
+    ("Requests / perfect trial", "Total requests across trials, including agent turns and retries, "
+     "divided by the number of trials scoring exactly 1.0."),
     ("Attributed score", "The score with failures that were <strong>not the "
      "model's fault</strong> (harness bugs, infrastructure errors) removed. The "
      "gap between raw and attributed score is how much the harness cost that "
      "model."),
-    ("Cold start", "Local models only: the measured LM Studio load time "
+    ("Cold start", "Local models only: the measured runtime load time "
      "before timing begins."),
 ]
 
@@ -4397,7 +4594,7 @@ def _pearson(a: dict, b: dict) -> float | None:
     xa = [a[k] for k in keys]
     xb = [b[k] for k in keys]
     if st.pstdev(xa) == 0 or st.pstdev(xb) == 0:
-        return 1.0 if xa == xb else None
+        return None
     ma, mb = sum(xa) / len(xa), sum(xb) / len(xb)
     num = sum((x - ma) * (y - mb) for x, y in zip(xa, xb))
     den = (sum((x - ma) ** 2 for x in xa) * sum((y - mb) ** 2 for y in xb)) ** 0.5
@@ -4428,8 +4625,8 @@ def _marked_flag(frontier_scores: list, sc: dict, vals: list) -> str:
         return "frontier"
     reg = _registry()
     cloud = [v for m, v in sc.items() if m in reg and not reg[m].local]
-    if cloud and sum(v >= 0.999 for v in cloud) / len(cloud) >= EASY_SHARE:
-        return "dead" if min(vals) >= 0.999 else "ceiling"
+    if cloud and sum(v == 1 for v in cloud) / len(cloud) >= EASY_SHARE:
+        return "dead" if min(vals) == 1 else "ceiling"
     return "discriminator"
 
 
@@ -4482,8 +4679,8 @@ def discrimination_stats(runs: list[dict], tdefs: dict) -> dict:
         gap = (top_mean - bot_mean) if top_mean is not None and bot_mean is not None else None
         mean = sum(vals) / n
         sd = st.pstdev(vals) if n > 1 else 0.0
-        pct1 = sum(1 for v in vals if v >= 0.999) / n
-        pct0 = sum(1 for v in vals if v <= 0.001) / n
+        pct1 = sum(1 for v in vals if v == 1) / n
+        pct0 = sum(1 for v in vals if v == 0) / n
         t = tdefs[tid]
         if marked:
             flag = _marked_flag(tvv, sc, vals)
@@ -4786,8 +4983,7 @@ def family_stats(runs: list[dict], tdefs: dict) -> dict:
         local = bool(mo.local) if mo else bool(
             (es[0].get("model_meta") or {}).get("local"))
         fp = _hardware_fp(runs, mo)
-        tps_vals = [e.get("gen_tokens_per_sec") for e in es
-                    if e.get("gen_tokens_per_sec")]
+        tps = throughput.pooled(es)["effective_tokens_per_sec"]
         weights = (fp or {}).get("weights_gb")
         vram_ref = vram.required_gib(fp, VRAM_REF_CTX)
         cat_values: dict[str, list[float]] = {}
@@ -4804,7 +5000,7 @@ def family_stats(runs: list[dict], tdefs: dict) -> dict:
             "weights_label": quantization.describe(es) if local else "",
             "native_ctx": (fp or {}).get("native_ctx"),
             "quant": quantization.recorded(es[-1]) or (fp or {}).get("quant"),
-            "tps": (sum(tps_vals) / len(tps_vals)) if tps_vals else None,
+            "tps": tps,
             "categories": {c: sum(v) / len(v) for c, v in cat_values.items()},
             "trials": sum(e.get("n_scored", 1) for e in es),
             "repeat_cells": sum(e.get("n_scored", 1) > 1 for e in es),
@@ -5489,7 +5685,7 @@ def _comparison_payload(runs, tdefs):
             "pass": npass, "graded": graded,
             "costVal": round(s["cost_val"], 6) if s.get("cost_val") is not None else None,
             "costStr": s["cli_label"] or s["cost"],
-            "tps": (float(s["tps"]) if s["tps"] not in ("—", None) else None),
+            "tps": s["tps_val"],
             "wall": s["wall_ms_sum"],
             "timeStr": fmt_span(s["wall_ms_sum"]),
             "ft": s.get("first_try_val"),
@@ -5532,6 +5728,7 @@ def build_compare_page(runs: list[dict], tdefs: dict, dataset_label: str = "",
     return _compiled(COMPARE_TEMPLATE).render(
         shared_js=_asset("experience.js"), quant_only=quant_only,
         cost_note=cost_note(), quant_pairs=quant_pairs, effects=effects, views=views,
+        sweep_examples=quantization.sweep_examples(quant_pairs, len(tdefs)),
         task_names={tid: t.title for tid, t in tdefs.items()},
         output_data=json_for_script(views), quant_js=_asset("quant_compare.js"),
         quant_css=_asset("quant_compare.css"), group_count=len({p["group"] for p in quant_pairs}),
@@ -5553,7 +5750,7 @@ def _model_files():
 def _render_fingerprint(runs_dir: Path):
     from . import lmstudio
     from .render_cache import digest, stamp, tree
-    shared = render_cache.shared_inputs()
+    shared = digest("request-v1", render_cache.shared_inputs())
     return shared, digest(shared, list(tree(runs_dir, ("run.json", "model_meta.json", "metrics.json",
                                                        "score.json", "transcript.jsonl", "app.html",
                                                        "cli-delivery.audit.json"), evidence=True)),
@@ -5648,6 +5845,9 @@ def generate_all(runs_dir: Path | None = None, out_dir: Path | None = None,
             pages.record(path)
 
         def _w(path, html, date=asof):
+            if path.suffix == ".html":
+                html = html.replace("<head>", '<head><meta name="suite-throughput" content="request-v1">', 1)
+                html = html.replace("</head>", FAVICON_LINK + "</head>", 1)
             if "</body>" in html and 'class="srail"' not in html:
                 html = html.replace("</body>", _social_rail() + "</body>", 1)
             prefix = "../" * len(path.relative_to(out_dir).parts[:-1])

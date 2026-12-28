@@ -197,6 +197,8 @@ def classify(result: dict, tdef, cfg: dict, suspect: dict | None = None) -> dict
         return pack("runaway",
                     f"burned {tok_out:,} tokens, produced no usable answer"
                     if tok_out else "produced no usable answer")
+    if result.get("failure_mode") == "provider_failure":
+        return pack("transport-drop", "confirmed upstream failure, unscored")
     if errored and ("connect" in kinds or "transport" in errs
                     or "stream broke" in errs or "peer closed" in errs):
         return pack("transport-drop")

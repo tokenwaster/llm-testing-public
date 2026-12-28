@@ -13,6 +13,8 @@ from .security import isolated_preview, json_for_script, preview_hashes
 
 def model_label(name: str) -> str:
     return {
+        "nemotron-3-ultra-550b-a55b-free": "Nemotron 3 Ultra 550B A55B (paid)",
+        "nemotron-3.5-lightning-free": "Nemotron 3.5 Lightning (paid)",
         "muse-glimmer": "Muse Glimmer (Original)",
         "muse-glimmer-1.5": "Muse Glimmer 1.5 (OpenRouter)",
         "muse-glimmer-1.5-local": "Muse Glimmer 1.5 (Local)",
@@ -89,6 +91,12 @@ def dataset(runs, tdefs):
                 cost = None
             delivered = profiles.completion(history)
             cells[tid] = {'effort': profiles.effort_summary(history),
+                          'timed_output': e['timed_output_tokens'], 'request_ms': e['request_ms'],
+                          'effective_tokens_per_sec': e['effective_tokens_per_sec'],
+                          'timed_requests': e['timed_requests'], 'total_requests': e['total_requests'],
+                          'decode_tokens_per_sec': e['gen_tokens_per_sec'],
+                          'prefill_tokens_per_sec': e['prefill_tokens_per_sec'],
+                          'first_try': bool(history) and all(_score(h) == 1 and h.get('n_retries') == 0 for h in history),
                           'submitted': delivered['done'], 'known': delivered['total'],
                           'completed_score': delivered['score'], 'score': _score(e), 'n': len(history), 'sigma': e.get('score_sigma'),
                           'wall': e.get('wall_ms'), 'cost': cost, 'condition': condition,
@@ -264,10 +272,13 @@ def write_choices(out: Path, runs, tdefs, key, label, write, save, comparison):
     save(downloads / 'results.json', json.dumps(d, ensure_ascii=False, indent=2), encoding='utf-8')
     table = io.StringIO(newline='')
     writer = csv.writer(table)
-    writer.writerow(['dataset', 'as_of', 'model', 'task', 'score', 'scored_runs', 'wall_ms', 'cost_usd', 'task_hash', 'receipt', 'weights', 'reasoning_effort'])
+    timing = ['effective_tokens_per_sec', 'timed_output', 'request_ms', 'timed_requests',
+              'total_requests', 'decode_tokens_per_sec', 'prefill_tokens_per_sec']
+    writer.writerow(['dataset', 'as_of', 'model', 'task', 'score', 'scored_runs', 'wall_ms', 'cost_usd', 'task_hash', 'receipt', 'weights', 'reasoning_effort', *timing])
     for m, entry in d['models'].items():
         for tid, c in entry['cells'].items():
             row = [d['version'], d['asof'], m, tid, c['score'], c['n'], c['wall'], c['cost'], c['hash'], c['receipt'], entry.get('weights', ''), c['effort']]
+            row.extend(c[key] for key in timing)
             writer.writerow(["'" + v if isinstance(v, str) and v.startswith(('=', '+', '-', '@', '\t', '\r')) else v for v in row])
     save(downloads / 'results.csv', table.getvalue(), encoding='utf-8-sig')
     import itertools

@@ -48,6 +48,73 @@ def _tok(n_chars):
 KEEPALIVE = ": OPENROUTER PROCESSING"
 
 
+@pytest.fixture
+def lightning():
+    return adapters.OpenAICompatAdapter(Model(
+        name="lightning", provider="openai", model="nvidia/nemotron-3.5-lightning:free",
+        base_url="https://openrouter.ai/api/v1", max_tokens=65536))
+
+
+@pytest.mark.parametrize("last", [
+    {"choices": [{"delta": {}, "finish_reason": "error"}], "usage": {"completion_tokens": 25342}},
+    {"error": {"code": 502, "message": "Upstream provider failed"}},
+    {"error": {"code": 400, "message": "Streaming is not supported"}},
+])
+def test_lightning_stream_failure_never_replays_plain(monkeypatch, lightning, last):
+    clock = _Clock()
+    monkeypatch.setattr(adapters, "now_ms", clock)
+    events = [(1, _tok(50)), (2, "data: " + json.dumps(last)), (3, "data: [DONE]")]
+    monkeypatch.setattr(adapters.httpx, "stream", lambda *a, **kw: _Stream(clock, events))
+    monkeypatch.setattr(lightning, "_chat_plain", lambda *_: pytest.fail("untracked second request"))
+    with pytest.raises(AdapterError) as exc:
+        lightning.chat([])
+    if "choices" in last:
+        assert exc.value.retryable and "finish_reason=error" in str(exc.value)
+
+
+@pytest.mark.parametrize("status,error,allowed", [
+    (400, {"message": "This endpoint does not support streaming."}, True),
+    (422, {"param": "stream_options", "code": "unsupported_parameter"}, True),
+    (400, {"message": "Upstream not supported"}, False),
+    (400, {"message": "Streaming is not supported", "param": "temperature"}, False),
+    (400, {"message": "Maximum context length exceeded upstream"}, False),
+    (429, {"message": "Streaming disabled"}, False),
+    (503, {"message": "Streaming is not supported"}, False),
+])
+def test_only_explicit_handshake_rejection_allows_fallback(monkeypatch, lightning, status, error, allowed):
+    from contextlib import nullcontext
+    clock = _Clock()
+    monkeypatch.setattr(adapters, "now_ms", clock)
+    def stream(*args, **kw):
+        clock.ms = 250
+        return nullcontext(adapters.httpx.Response(status, json={"error": error}))
+    def plain(payload, timeout):
+        assert allowed and timeout == 1.75
+        assert "stream" not in payload and "stream_options" not in payload
+        return adapters.ChatResult(text="ok", total_ms=100)
+    monkeypatch.setattr(adapters.httpx, "stream", stream)
+    monkeypatch.setattr(lightning, "_chat_plain", plain)
+    if allowed:
+        result = lightning.chat([], timeout_s=2)
+        assert result.stream_fallback and result.total_ms == 350
+    else:
+        with pytest.raises(AdapterError):
+            lightning.chat([], timeout_s=2)
+
+
+def test_rejected_stream_cannot_restart_expired_deadline(monkeypatch, lightning):
+    clock = _Clock()
+    monkeypatch.setattr(adapters, "now_ms", clock)
+    def reject(*args):
+        clock.ms = 2000
+        raise adapters._stream_handshake_error(400, "Streaming is not supported", {})
+    monkeypatch.setattr(lightning, "_chat_stream", reject)
+    monkeypatch.setattr(lightning, "_chat_plain", lambda *_: pytest.fail("expired deadline"))
+    with pytest.raises(AdapterError) as exc:
+        lightning.chat([], timeout_s=2)
+    assert exc.value.kind == "timeout"
+
+
 def _run(monkeypatch, events, timeout_s=300):
     clock = _Clock()
     monkeypatch.setattr(adapters, "now_ms", clock)

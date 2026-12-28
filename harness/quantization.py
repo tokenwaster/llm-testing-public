@@ -4,7 +4,7 @@ from pathlib import Path
 import re
 from statistics import fmean, pstdev
 
-from . import config, gguf
+from . import config, gguf, throughput
 from .util import read_json
 
 
@@ -46,6 +46,8 @@ def catalog():
         except ValueError:
             continue
         quant = precision(item.get("quant"))
+        if not quant and item.get("indexedModelIdentifier") == relative:
+            quant = gguf.nemotron_precision(gguf.read_meta(path))
         if not quant or entry.get("sizeBytes", path.stat().st_size) != path.stat().st_size:
             continue
         record = result.setdefault(path, dict(gguf_file=relative, quantization=quant,
@@ -96,15 +98,23 @@ def check_pin(model, root=None):
         saved = read_json(meta, {}) or {}
         if not saved and next(folder.glob("*/score.json"), None):
             raise WeightError("Historical model metadata missing. Use a new registry name.")
+        receipt = saved.get("weights") or {}
         old = recorded({"model_meta": saved})
-        old_file = (saved.get("weights") or {}).get("gguf_file")
-        old_bytes = (saved.get("weights") or {}).get("gguf_bytes") or saved.get("gguf_bytes")
+        old_file = receipt.get("gguf_file")
+        old_bytes = receipt.get("gguf_bytes") or saved.get("gguf_bytes")
+        if receipt.get("verified") is True:
+            quant = precision(receipt.get("quantization"))
+            if old and quant and old != quant:
+                raise WeightError("Conflicting precision in saved model metadata and verified weights.")
+            if old_file and receipt.get("gguf_bytes"):
+                old = old or quant
         if saved.get("local") and not old and not saved.get("warmup_error"):
             raise WeightError("A prior local result has no recorded precision. Use a new registry name.")
         if ((old and old != expected) or (old_file and old_file != model.gguf_file)
                 or (old_bytes and old_bytes != model.gguf_bytes)):
             raise WeightError("Saved weights differ. Register a separate variant to preserve history.")
-    if (not model.model.casefold().endswith("@" + expected.casefold())
+    exact = model.model == model.gguf_file and gguf.nemotron_precision(gguf.read_meta(path)) == expected
+    if (not (model.model.casefold().endswith("@" + expected.casefold()) or exact)
             or model.model.casefold() not in {alias.casefold() for alias in match["aliases"]}
             or gguf.find_gguf(model.model, exact=True) != path):
         raise WeightError("Configured model ID is ambiguous or does not match the pinned file.")
@@ -329,6 +339,60 @@ def write_outputs(root, out, views, pages, save, public):
                     save(target, json.dumps(events, ensure_ascii=False, separators=(",", ":")))
 
 
+def _sweep_change(trials, paired, side):
+    """Compare one matched sweep to its most recent earlier sweep at another window."""
+    chosen = {}
+    for tid, matches in paired.items():
+        rows = [row for match in matches for row in match[side]]
+        if len(rows) != 1:
+            return None
+        chosen[tid] = rows[0]
+    runs = {row["run_id"] for row in chosen.values()}
+    if len(runs) != 1:
+        return None
+    current = runs.pop()
+    previous = defaultdict(dict)
+    windows = set()
+    for tid, row in chosen.items():
+        settings = next(key for key, entry in trials[tid] if entry is row)
+        windows.add(settings[-1])
+        for key, entry in trials[tid]:
+            if (key and entry["run_id"] < current and key[:-1] == settings[:-1]
+                    and key[-1] != settings[-1]):
+                previous[entry["run_id"]][tid] = (key[-1], entry["score"]["score"])
+    if len(windows) != 1:
+        return None
+    for rid in sorted(previous, reverse=True):
+        old = previous[rid]
+        if len(old) == len(chosen) and len({ctx for ctx, _ in old.values()}) == 1:
+            before = fmean(value for _, value in old.values())
+            after = fmean(row["score"]["score"] for row in chosen.values())
+            return dict(before=before, after=after, first=rid, last=current,
+                        old_ctx=next(iter(old.values()))[0], new_ctx=windows.pop(),
+                        changed=sum(old[tid][1] != row["score"]["score"] for tid, row in chosen.items()))
+
+
+def sweep_examples(pairs, task_count):
+    """One contrast per model family, restricted to the two documented comparisons."""
+    examples = []
+    for pair in pairs:
+        a, b = pair["left"], pair["right"]
+        if pair["count"] != task_count:
+            continue
+        ids = (a["model"], b["model"])
+        if ids == ("lfm3-1.7b-q4_k_m", "lfm3-1.7b-bf16"):
+            side, label = b, "LFM3 1.7B BF16"
+        elif ids == ("bienenelfe-mini-q4_k_m", "bienenelfe-mini-q6_k"):
+            side, label = a, "Bienenelfe Mini Q4_K_M"
+        else:
+            continue
+        if change := side.get("sweep_change"):
+            examples.append(dict(**change, label=label, gap=abs(pair["delta"]),
+                                 shift=change["after"] - change["before"],
+                                 precisions=f"{a['quant']} vs {b['quant']}"))
+    return examples
+
+
 def comparisons(task_data, tdefs, runs, frontier, hidden=(), *, views=None):
     """Only compare verified trials on the same task revision and recorded settings."""
     from itertools import combinations
@@ -414,11 +478,17 @@ def comparisons(task_data, tdefs, runs, frontier, hidden=(), *, views=None):
                 samples = [match[index] for matches in paired.values() for match in matches]
                 means = values(score)
                 front = values(score, frontier)
-                speed = values(lambda e: e.get("gen_tokens_per_sec"))
+                timed = {id(e): throughput.pooled([e]) for group in samples for e in group}
+                tokens = values(lambda e: timed[id(e)]["timed_output_tokens"]
+                                if timed[id(e)]["timed_requests"] else None)
+                elapsed = values(lambda e: timed[id(e)]["request_ms"])
+                speed = 1000 * sum(tokens) / sum(elapsed) if tokens and sum(elapsed) else None
                 energy = values(lambda e: e.get("_energy_wh"))
                 reasoning = values(lambda e: e.get("reasoning_tokens"))
                 walls = values(lambda e: e.get("wall_ms"))
                 peak = values(lambda e: ((e.get("model_meta") or {}).get("gpu") or {}).get("vram_peak_mb"))
+                shared_gpu = any(e["run_id"] == "2026-12-24_170240" and name == "lfm3-1.7b"
+                                 for group in samples for e in group)
                 repeats = [pstdev(score(e) for e in group) for group in samples if len(group) > 1]
                 repeated = sum(any(len(match[index]) > 1 for match in matches) for matches in paired.values())
                 size = members[name]["gguf_bytes"] / 2**30
@@ -426,7 +496,7 @@ def comparisons(task_data, tdefs, runs, frontier, hidden=(), *, views=None):
                 return dict(name=report_name(name, members[name]["quantization"]), model=name, slug=_slug_name(name),
                             quant=members[name]["quantization"], size=size, mean=avg,
                             score=_fmt_score(avg), frontier=_fmt_score(fmean(front)) if front else "—",
-                            speed=fmean(speed) if speed else None, energy=sum(energy) if energy else None,
+                            speed=speed, energy=sum(energy) if energy else None,
                             electricity=(_energy_usd(sum(energy)) or None) if energy else None,
                             wall=sum(walls)/1000 if walls else None,
                             reasoning=round(sum(reasoning)) if reasoning else None,
@@ -434,6 +504,10 @@ def comparisons(task_data, tdefs, runs, frontier, hidden=(), *, views=None):
                                      for e in group)/1024 if peak else None,
                             repeated=repeated, sigma=fmean(repeats) if repeats else None,
                             passed=sum(v >= .8 for v in means), efficiency=avg / size,
+                            shared_gpu=shared_gpu,
+                            web_passes=sum(v >= .8 for tid, v in zip(paired, means) if tid.startswith("web-")),
+                            sweep_change=_sweep_change(trials[name], paired, index)
+                            if len(paired) == len(tdefs) else None,
                             loops=sum(any(a.get("error_kind") == "repetition_loop" for a in e.get("attempts", []))
                                       for group in samples for e in group),
                             samples=sum(map(len, samples)))

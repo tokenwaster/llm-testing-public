@@ -48,6 +48,35 @@ def test_sync_pins_individual_files_and_deduplicates_aliases(weights):
         q.check_pin(a)
 
 
+@pytest.mark.parametrize("file_type,quant", [(39, "NVFP4"), (19, "IQ2_XXS")])
+def test_nemotron_unknown_lms_quant_requires_exact_file(weights, monkeypatch, file_type, quant):
+    import dataclasses
+    file = gguf._MODELS_DIR / "example/tiny-GGUF/novel.gguf"
+    file.write_bytes(b"fixture")
+    relative = file.relative_to(gguf._MODELS_DIR).as_posix()
+    item = dict(domain="llm", defaultIdentifier="novel", indexedModelIdentifier=relative,
+                autoIdentifiers=["novel@?"], entryPoint=dict(absPath=str(file), sizeBytes=7))
+    write_json(gguf._MODELS_DIR.parent / ".internal/model-index-cache.json", dict(models=[item]))
+    meta = {"general.architecture": "nemotron_h_moe", "general.file_type": file_type}
+    monkeypatch.setattr(gguf, "read_meta", lambda _: meta)
+    created, remaining = discover._sync_variants([{"id": "novel"}], weights,
+        discover.LMSTUDIO_DEFAULT_URL, "LMSTUDIO_API_KEY", lambda _: None)
+    assert len(created) == 1 and not remaining
+    model = next(m for m in registry.load_models(config.MODELS_DIR) if m.gguf_file == relative)
+    assert model.model == relative and model.quantization == quant
+    pin = q.check_pin(model)
+    with pytest.raises(q.WeightError):
+        q.check_pin(dataclasses.replace(model, model="novel"))
+    pin["exact_file"] = True
+    info = dict(identifier="test", modelKey="novel", indexedModelIdentifier=relative, sizeBytes=7)
+    assert lmstudio._instance_row(info, "test", pin)["quantization"] == quant
+    with pytest.raises(q.WeightError):
+        lmstudio._instance_row(dict(info, indexedModelIdentifier="novel"), "test", pin)
+    meta["general.file_type"] = 999
+    with pytest.raises(q.WeightError):
+        q.check_pin(model)
+
+
 def test_reject_historical_substitution(weights):
     a, b = weights
     path = config.RUNS_DIR / "old" / a.name / "model_meta.json"
@@ -56,6 +85,26 @@ def test_reject_historical_substitution(weights):
     with pytest.raises(q.WeightError, match="history"):
         q.check_pin(a)
     assert path.read_bytes() == before
+
+
+def test_standalone_rerun_reads_verified_weight_receipt(weights):
+    a, b = weights
+    path = config.RUNS_DIR / "prior" / a.name / "model_meta.json"
+    receipt = dict(q.pin_fields(q.check_pin(a)), verified=True)
+    saved = dict(local=True, model_info={"runtime": "llama.cpp-dory2"}, weights=receipt)
+    write_json(path, saved)
+    before = path.read_bytes()
+    assert q.check_pin(a)["quantization"] == a.quantization
+    assert path.read_bytes() == before
+    for change in ({"verified": False}, {"gguf_file": ""}, {"gguf_bytes": 0},
+                   {"quantization": b.quantization}, {"gguf_file": b.gguf_file},
+                   {"gguf_bytes": b.gguf_bytes}):
+        write_json(path, dict(saved, weights={**receipt, **change}))
+        with pytest.raises(q.WeightError):
+            q.check_pin(a)
+    write_json(path, dict(saved, model_info={"quantization": b.quantization}))
+    with pytest.raises(q.WeightError, match="Conflicting precision"):
+        q.check_pin(a)
 
 
 def runtime(monkeypatch, model, *, size=45, quant="Q4_K_M", instance="selected", key=None):
@@ -457,8 +506,8 @@ def test_historical_trials_match_by_settings_and_leave_scores_intact(weights):
                    weights=dict(**q.pin_fields(q.check_pin(model)), verified=True),
                    model_meta=dict(local=True, gpu=dict(vram_peak_mb=1024, energy_wh=1)),
                    sampling_used={"temperature": temp}, context={"loaded":context},
-                   score=dict(status="scored", score=score), attempts=[], wall_ms=1000,
-                   gen_tokens_per_sec=speed)
+                   score=dict(status="scored", score=score), wall_ms=1000,
+                   attempts=[dict(tokens_out=speed, total_ms=1000)])
         runs.append(dict(run_id=str(len(runs)), manifest=manifest, results=[row]))
 
     trial(a, 262144, 1, speed=100)

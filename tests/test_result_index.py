@@ -54,6 +54,23 @@ def direct():
     return report._read_snapshot(config.RUNS_DIR, indexed=False)[0]
 
 
+def test_historical_timing_recalculated_without_rewriting_evidence(dataset):
+    cell = result("r1", "sample", "rs-001", .75)
+    path = cell / "metrics.json"
+    metrics = json.loads(path.read_bytes())
+    metrics.update(gen_tokens_per_sec=50000, prefill_tokens_per_sec=99999,
+                   attempts=[dict(tokens_out=5, tokens_in=10, ttft_ms=29.9, total_ms=30)])
+    write_json(path, metrics)
+    before = [p.read_bytes() for p in (path, cell / "score.json")]
+    runs, _ = report.dashboard_snapshot()
+    assert runs == direct()
+    row = runs[0]["results"][0]
+    assert row["effective_tokens_per_sec"] == pytest.approx(5000 / 30)
+    assert row["gen_tokens_per_sec"] is row["prefill_tokens_per_sec"] is None
+    assert row["score"]["score"] == .75
+    assert before == [p.read_bytes() for p in (path, cell / "score.json")]
+
+
 def test_index_matches_json_through_edit_delete_and_repeat(dataset):
     a = result("r1", "alpha", "rs-001", 1)
     b = result("r2", "alpha", "rs-001", 0)
@@ -197,10 +214,28 @@ def test_unfinished_result_and_missing_score_do_not_count(dataset):
     score.unlink()
     runs, counts = report.dashboard_snapshot()
     assert not counts and runs[0]["results"][0]["score"] == {}
+    for status in ("pending", "unscored"):
+        write_json(score, {"status": status, "score": None})
+        assert report.dashboard_snapshot()[1] == []
+    write_json(score, {"status": "scored", "score": 0})
+    assert report.dashboard_snapshot()[1] == [("alpha", "rs-001", 1)]
     score.write_text('{"status":')
     assert report.load_all_runs() == direct()
     write_json(score, {"score": .75, "status": "scored"})
     assert report.load_all_runs()[0]["results"][0]["score"]["score"] == .75
+
+
+def test_archive_invalidates_legacy_speed_pages(dataset):
+    from harness import archive
+    rel = "datasets/v0.6/models/fixture.html"
+    page = config.REPORTS_DIR / rel
+    assert archive.needs_render(rel)
+    page.parent.mkdir(parents=True)
+    page.write_text("<head></head>")
+    assert archive.needs_render(rel)
+    page.write_text('<head>' + ' ' * 8000 + '<meta name="suite-throughput" content="request-v1"></head>')
+    assert not archive.needs_render(rel)
+    assert not archive.needs_render("datasets/v0.6/../../unrelated.html")
 
 
 def test_archive_and_special_are_not_live_scores(dataset):
@@ -433,7 +468,8 @@ def test_overview_navigation_offline(dataset, monkeypatch):
         assert not page.locator("#standings").count()
         page.locator('.jump-bar a[href="rankings.html"]').click()
         assert page.locator("#standings").is_visible()
-        page.get_by_text("Efficiency", exact=True).click()
+        page.select_option("#rank-by","eff")
+        assert "frontier" in page.locator("#rankwhat").inner_text()
         page.fill("#rank-search","paid")
         assert page.locator("#standings tr[data-kind]:visible").count() == 1
         page.fill("#rank-search","")
@@ -732,7 +768,7 @@ def test_standalone_report_navigation(dataset, monkeypatch):
             page.route("**/*", serve)
             for name in sorted(report.REPORT_FILES | {"compare.html"}):
                 page.goto("http://fixture.invalid/" + name)
-                assert page.locator(".suite-links [aria-current]").text_content() == page.locator("h1").text_content(), name
+                assert page.locator(".suite-links [aria-current] > span").text_content() == page.locator("h1").text_content(), name
                 assert page.locator(".suite-links a[href*='#']").count() == 0
                 assert page.locator("#standings").count() == int(name == "rankings.html")
                 assert page.locator("#quantizations").count() == int(name == "quantizations.html")
@@ -777,3 +813,59 @@ def test_effort_reports_preserve_old_trials_and_current_defaults(dataset, monkey
         cell = json.loads(page("downloads/results.json"))["models"]["kimi"]["cells"]["rs-001"]
         assert cell["score"] == .5 and "Mixed" in cell["effort"]
     assert output(config.RUNS_DIR) == original
+
+
+def test_lookup_to_rankings_and_compare_on_both_sites(dataset, monkeypatch):
+    from urllib.parse import parse_qs, urlsplit
+    from playwright.sync_api import sync_playwright
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(config.ROOT / ".pw-browsers"))
+    for name in ("alpha","beta","partial"):
+        result(name+"1",name,"rs-001",1)
+        if name != "partial":
+            result(name+"2",name,"rs-002",0)
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(args=["--disable-gpu"])
+        for public in (True,False):
+            root = dataset / ("public-nav" if public else "private-nav")
+            report.generate_all(out_dir=root,public_nav=public)
+            page = browser.new_page(offline=True)
+            page.set_default_timeout(3500)
+            errors=[]
+            page.on("pageerror",lambda e:errors.append(str(e)))
+
+            def serve(route):
+                path=root / urlsplit(route.request.url).path.lstrip("/")
+                if path.is_file():
+                    route.fulfill(path=path)
+                else:
+                    route.abort()
+
+            page.route("**/*",serve)
+            for w,theme in [(390,"dark"),(1440,"light")]:
+                page.set_viewport_size(dict(width=w,height=850))
+                page.emulate_media(color_scheme=theme)
+                page.goto("http://fixture.invalid/index.html")
+                assert page.locator(".nav-operator").count() == int(not public)
+                assert page.locator(".strip").first.locator("i").count() == 2
+                page.fill("#model-lookup","no-such-model")
+                assert "No tested models" in page.locator("#lookup-results").inner_text()
+                page.fill("#model-lookup","partial")
+                assert "1/2 tasks" in page.locator("#lookup-results").inner_text()
+                page.press("#model-lookup","ArrowDown")
+                page.keyboard.press("Enter")
+                page.wait_for_url("**/models/partial.html")
+                page.locator(".profile-actions a",has_text="All rankings").click()
+                assert page.locator(".pair-check").count()==2
+                page.fill("#rank-search","alpha")
+                page.locator('.pair-check[value=alpha]').check()
+                page.fill("#rank-search","beta")
+                page.locator('.pair-check[value=beta]').check()
+                assert page.locator("#pair-go").is_visible()
+                page.locator("#pair-go").click()
+                page.wait_for_url("**/compare.html?**")
+                assert {page.input_value("#selA"),page.input_value("#selB")}=={"alpha","beta"}
+                assert parse_qs(urlsplit(page.url).query)["a"][0]==page.input_value("#selA")
+                assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
+                assert not errors
+            page.close()
+        browser.close()

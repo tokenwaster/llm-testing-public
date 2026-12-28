@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Mini Spreadsheet</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: 'Courier New', monospace; margin: 0; padding: 20px; background: #f5f5f5; }
+  #app { min-width: 600px; min-height: 400px; background: white; padding: 20px; border-radius: 8px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); }
+  #toolbar { margin-bottom: 15px; display: flex; gap: 10px; align-items: center; }
+  #export { padding: 8px 16px; font-size: 14px; cursor: pointer; background: #4a90e2; color: white; border: none; border-radius: 4px; font-family: inherit; }
+  #export:hover { background: #357abd; }
+  #grid {
+    display: grid;
+    grid-template-columns: 30px repeat(10, 57px);
+    grid-template-rows: 30px repeat(10, 36px);
+    gap: 0;
+    border: 1px solid #999;
+    margin-bottom: 15px;
+  }
+  .corner { width: 30px; height: 30px; border: 1px solid #999; background: #e0e0e0; }
+  .col-header { height: 30px; border: 1px solid #999; border-top: none; background: #e0e0e0; display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: bold; }
+  .row-header { width: 30px; border: 1px solid #999; border-left: none; background: #e0e0e0; display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: bold; }
+  input.cell { width: 100%; height: 100%; border: 1px solid #999; font-size: 13px; padding: 0 4px; outline: none; text-align: right; font-family: inherit; }
+  input.cell:focus { border-color: #4a90e2; background: #fff; }
+  #csv { width: 100%; height: 80px; font-family: inherit; font-size: 12px; padding: 8px; border: 1px solid #999; border-radius: 4px; resize: vertical; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="toolbar">
+    <button id="export">Export CSV</button>
+  </div>
+  <div id="grid"></div>
+  <textarea id="csv" readonly></textarea>
+</div>
+<script>
+const COLUMNS = ['A','B','C','D','E','F','G','H','I','J'];
+const ROWS = [1,2,3,4,5,6,7,8,9,10];
+
+let rawValues = {};
+let computedValues = {};
+let editingCell = null;
+
+function addr(col, row) { return col + String(row); }
+function normalizeAddr(a) { return String(a).toUpperCase(); }
+function isValidAddr(a) { return /^[A-J]([1-9]|10)$/.test(a); }
+
+function tokenize(expr) {
+  const tokens = [];
+  let i = 0;
+  while (i < expr.length) {
+    const ch = expr[i];
+    if (/\s/.test(ch)) { i++; continue; }
+    if (ch === '+' || ch === '-' || ch === '*' || ch === '/' || ch === '(' || ch === ')') {
+      tokens.push({type: ch});
+      i++;
+    } else if (ch === '.' || /[0-9]/.test(ch)) {
+      let num = '';
+      while (i < expr.length && (/[0-9.]/.test(expr[i]))) {
+        num += expr[i++];
+      }
+      const v = parseFloat(num);
+      if (isNaN(v)) return null;
+      tokens.push({type: 'NUM', value: v});
+    } else if (/[A-Ja-j]/.test(ch)) {
+      let ref = ch.toUpperCase();
+      i++;
+      while (i < expr.length && /[0-9]/.test(expr[i])) {
+        ref += expr[i++];
+      }
+      tokens.push({type: 'REF', value: ref});
+    } else {
+      return null;
+    }
+  }
+  return tokens;
+}
+
+function evalFormula(expr, lookupRef) {
+  const tokens = tokenize(expr);
+  if (!tokens) throw new Error('Invalid character');
+  let pos = 0;
+  function peek() { return pos < tokens.length ? tokens[pos] : null; }
+  function consume() { return tokens[pos++]; }
+  function parseExpression() {
+    let left = parseTerm();
+    while (true) {
+      const t = peek();
+      if (t && (t.type === '+' || t.type === '-')) {
+        consume();
+        const right = parseTerm();
+        left = t.type === '+' ? left + right : left - right;
+      } else break;
+    }
+    return left;
+  }
+  function parseTerm() {
+    let left = parseFactor();
+    while (true) {
+      const t = peek();
+      if (t && (t.type === '*' || t.type === '/')) {
+        consume();
+        const right = parseFactor();
+        left = t.type === '*' ? left * right : left / right;
+      } else break;
+    }
+    return left;
+  }
+  function parseFactor() {
+    const t = peek();
+    if (!t) throw new Error('Unexpected end');
+    if (t.type === '(') {
+      consume();
+      const val = parseExpression();
+      const t2 = consume();
+      if (!t2 || t2.type !== ')') throw new Error('Missing )');
+      return val;
+    }
+    if (t.type === '-') { consume(); return -parseFactor(); }
+    if (t.type === '+') { consume(); return parseFactor(); }
+    if (t.type === 'NUM') { consume(); return t.value; }
+    if (t.type === 'REF') {
+      consume();
+      const refAddr = normalizeAddr(t.value);
+      if (!isValidAddr(refAddr)) throw new Error('Invalid ref: ' + t.value);
+      const val = lookupRef(refAddr);
+      if (val === '#CYCLE' || val === '#ERR') throw new Error('Bad ref');
+      if (val === undefined || val === '') return 0;
+      const num = parseFloat(val);
+      if (isNaN(num)) throw new Error('Non-numeric ref');
+      return num;
+    }
+    throw new Error('Unexpected token');
+  }
+  const result = parseExpression();
+  if (pos < tokens.length) throw new Error('Extra tokens');
+  return result;
+}
+
+function extractRefs(expr) {
+  const refs = new Set();
+  const tokens = tokenize(expr);
+  if (!tokens) return refs;
+  for (const t of tokens) {
+    if (t.type === 'REF') {
+      const a = normalizeAddr(t.value);
+      if (isValidAddr(a)) refs.add(a);
+    }
+  }
+  return refs;
+}
+
+function buildDepGraph() {
+  const deps = {};
+  for (const col of COLUMNS) for (const row of ROWS) {
+    const a = addr(col, row);
+    const raw = rawValues[a] || '';
+    deps[a] = raw.startsWith('=') ? extractRefs(raw.slice(1)) : new Set();
+  }
+  return deps;
+}
+
+function findCycleCells(deps) {
+  const WHITE=0, GRAY=1, BLACK=2;
+  const color = {};
+  const stack = [];
+  const cycleCells = new Set();
+  const allAddrs = Object.keys(deps);
+  for (const a of allAddrs) color[a] = WHITE;
+  function dfs(u) {
+    color[u] = GRAY;
+    stack.push(u);
+    for (const v of deps[u]) {
+      if (!color[v]) continue;
+      if (color[v] === GRAY) {
+        const idx = stack.indexOf(v);
+        for (let i = idx; i < stack.length; i++) cycleCells.add(stack[i]);
+      } else if (color[v] === WHITE) {
+        dfs(v);
+      }
+    }
+    stack.pop();
+    color[u] = BLACK;
+  }
+  for (const a of allAddrs) if (color[a] === WHITE) dfs(a);
+  return cycleCells;
+}
+
+function recalculate() {
+  const deps = buildDepGraph();
+  const cycleCells = findCycleCells(deps);
+  const computed = {};
+  for (const c of cycleCells) computed[c] = '#CYCLE';
+
+  function compute(addr) {
+    if (computed[addr] !== undefined) return computed[addr];
+    const rawVal = rawValues[addr] || '';
+    if (rawVal.startsWith('=')) {
+      try {
+        const result = evalFormula(rawVal.slice(1), (refAddr) => compute(refAddr));
+        computed[addr] = String(result);
+      } catch (e) {
+        computed[addr] = '#ERR';
+      }
+    } else {
+      computed[addr] = rawVal;
+    }
+    return computed[addr];
+  }
+
+  const allAddrs = [];
+  for (const col of COLUMNS) for (const row of ROWS) allAddrs.push(addr(col, row));
+  for (const a of allAddrs) compute(a);
+
+  computedValues = computed;
+}
+
+function render() {
+  for (const col of COLUMNS) {
+    for (const row of ROWS) {
+      const a = addr(col, row);
+      const input = document.getElementById('cell-' + a);
+      if (!input) continue;
+      if (editingCell === a) {
+        input.value = rawValues[a] || '';
+      } else {
+        input.value = computedValues[a] !== undefined ? computedValues[a] : '';
+      }
+    }
+  }
+}
+
+function initGrid() {
+  const grid = document.getElementById('grid');
+  grid.innerHTML = '';
+  const corner = document.createElement('div');
+  corner.className = 'corner';
+  grid.appendChild(corner);
+  for (const col of COLUMNS) {
+    const h = document.createElement('div');
+    h.className = 'col-header';
+    h.textContent = col;
+    grid.appendChild(h);
+  }
+  for (const row of ROWS) {
+    const rh = document.createElement('div');
+    rh.className = 'row-header';
+    rh.textContent = row;
+    grid.appendChild(rh);
+    for (const col of COLUMNS) {
+      const a = addr(col, row);
+      const input = document.createElement('input');
+      input.id = 'cell-' + a;
+      input.className = 'cell';
+      input.type = 'text';
+      input.value = '';
+      input.addEventListener('focus', () => {
+        editingCell = a;
+        render();
+      });
+      input.addEventListener('blur', () => {
+        if (editingCell === a) {
+          rawValues[a] = input.value;
+          editingCell = null;
+          recalculate();
+          render();
+        }
+      });
+      input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          if (editingCell === a) {
+            rawValues[a] = input.value;
+            editingCell = null;
+            recalculate();
+            render();
+            input.blur();
+          }
+        }
+      });
+      grid.appendChild(input);
+    }
+  }
+}
+
+window.sheet = {
+  set(addr, value) {
+    addr = normalizeAddr(addr);
+    if (!isValidAddr(addr)) return;
+    rawValues[addr] = value;
+    if (editingCell === addr) {
+      const input = document.getElementById('cell-' + addr);
+      if (input) input.value = value;
+    }
+    recalculate();
+    render();
+  },
+  get(addr) {
+    addr = normalizeAddr(addr);
+    return computedValues[addr] !== undefined ? computedValues[addr] : '';
+  },
+  raw(addr) {
+    addr = normalizeAddr(addr);
+    return rawValues[addr] !== undefined ? rawValues[addr] : '';
+  }
+};
+
+document.getElementById('export').addEventListener('click', () => {
+  const lines = [];
+  for (const row of ROWS) {
+    const cells = [];
+    for (const col of COLUMNS) {
+      const a = addr(col, row);
+      cells.push(computedValues[a] !== undefined ? computedValues[a] : '');
+    }
+    lines.push(cells.join(','));
+  }
+  document.getElementById('csv').value = lines.join('\n');
+});
+
+initGrid();
+recalculate();
+render();
+</script>
+</body>
+</html>

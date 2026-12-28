@@ -1,0 +1,646 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Maze Discovery</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    min-height: 100%;
+    background: #08101f;
+    color: #edf4ff;
+    font-family: system-ui, sans-serif;
+  }
+  body {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 18px;
+  }
+  h1 {
+    margin: 0 0 5px;
+    font-size: 25px;
+    letter-spacing: .03em;
+  }
+  .subtitle {
+    margin: 0 0 14px;
+    color: #a9b8d0;
+    font-size: 14px;
+    text-align: center;
+  }
+  .hud {
+    width: 840px;
+    max-width: 96vw;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 12px;
+    padding: 10px 12px;
+    background: #111e35;
+    border: 1px solid #293b5c;
+    border-radius: 10px;
+  }
+  .stats {
+    display: flex;
+    align-items: center;
+    gap: 20px;
+    flex-wrap: wrap;
+  }
+  .stat {
+    display: flex;
+    align-items: baseline;
+    gap: 7px;
+  }
+  .label {
+    color: #b6c5dc;
+    font-size: 13px;
+    text-transform: uppercase;
+    letter-spacing: .06em;
+  }
+  strong {
+    color: #ffffff;
+    font-size: 23px;
+    font-variant-numeric: tabular-nums;
+  }
+  .suffix {
+    color: #aabbd4;
+    font-size: 14px;
+  }
+  button {
+    border: 1px solid #6ba5ff;
+    border-radius: 7px;
+    background: #246bce;
+    color: white;
+    padding: 9px 15px;
+    font: inherit;
+    font-weight: 650;
+    cursor: pointer;
+  }
+  button:hover { background: #2e7be5; }
+  button:active { transform: translateY(1px); }
+  #status {
+    flex-basis: 100%;
+    color: #9fc4ff;
+    font-size: 13px;
+  }
+  #maze {
+    width: min(840px, 94vw);
+    min-width: 400px;
+    aspect-ratio: 1 / 1;
+    background: #101c31;
+    border: 4px solid #31476d;
+    border-radius: 8px;
+    overflow: hidden;
+    box-shadow: 0 14px 42px rgba(0,0,0,.35);
+  }
+  #maze canvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+  }
+  .note {
+    max-width: 840px;
+    margin: 10px 0 0;
+    color: #879ab9;
+    font-size: 12px;
+    text-align: center;
+  }
+</style>
+</head>
+<body>
+  <h1>Maze Discovery</h1>
+  <p class="subtitle">24 independent explorers. Each bot remembers only what it has seen and backtracks when a branch is exhausted.</p>
+
+  <div class="hud">
+    <div class="stats">
+      <div class="stat">
+        <span class="label">Completed</span>
+        <strong id="completed">0</strong>
+        <span class="suffix">/ 24</span>
+      </div>
+      <div class="stat">
+        <span class="label">Time (ticks)</span>
+        <strong id="timer">0</strong>
+      </div>
+    </div>
+    <button id="reset" type="button">New maze / Reset</button>
+    <div id="status">Bots are searching…</div>
+  </div>
+
+  <div id="maze">
+    <canvas id="mazeCanvas" width="840" height="840" aria-label="Randomly generated maze with exploring bots"></canvas>
+  </div>
+  <p class="note">Green marks the exit. Dots move continuously between cell centers; the timer freezes when the final bot arrives.</p>
+
+<script>
+(function () {
+  'use strict';
+
+  const ROWS = 21;
+  const COLS = 21;
+  const BOT_COUNT = 24;
+  const TICK_MS = 30;
+  const CANVAS_SIZE = 840;
+  const PAD = 24;
+  const DIRS = [
+    { name: 'n', dr: -1, dc: 0, opposite: 's' },
+    { name: 'e', dr: 0, dc: 1, opposite: 'w' },
+    { name: 's', dr: 1, dc: 0, opposite: 'n' },
+    { name: 'w', dr: 0, dc: -1, opposite: 'e' }
+  ];
+
+  const completedEl = document.getElementById('completed');
+  const timerEl = document.getElementById('timer');
+  const statusEl = document.getElementById('status');
+  const resetButton = document.getElementById('reset');
+  const canvas = document.getElementById('mazeCanvas');
+  const ctx = canvas.getContext('2d');
+
+  function mulberry32(seed) {
+    let a = seed >>> 0;
+    return function () {
+      a = (a + 0x6D2B79F5) >>> 0;
+      let t = a;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function normalizeSeed(seed) {
+    const buffer = new ArrayBuffer(8);
+    new Float64Array(buffer)[0] = seed;
+    const words = new Uint32Array(buffer);
+    return (words[0] ^ words[1] ^ 0x9E3779B9) >>> 0;
+  }
+
+  function makeAllOrders() {
+    const result = [];
+    function build(prefix, remaining) {
+      if (remaining.length === 0) {
+        result.push(prefix.slice());
+        return;
+      }
+      for (let i = 0; i < remaining.length; i++) {
+        const next = remaining.slice();
+        const value = next.splice(i, 1)[0];
+        prefix.push(value);
+        build(prefix, next);
+        prefix.pop();
+      }
+    }
+    build([], [0, 1, 2, 3]);
+    return result;
+  }
+
+  const ALL_ORDERS = makeAllOrders();
+  let randomCounter = 0x13579BDF;
+  let mazeWalls = [];
+  let startCell = null;
+  let exitCell = null;
+  let runtimeBots = [];
+  let visuals = [];
+  let completedCount = 0;
+  let autoRunning = false;
+  let accumulator = 0;
+  let lastFrame = performance.now();
+
+  function cellKey(r, c) {
+    return r * COLS + c;
+  }
+
+  function generateMaze(seedInt) {
+    const grid = Array.from({ length: ROWS }, function () {
+      return Array.from({ length: COLS }, function () {
+        return { n: true, e: true, s: true, w: true };
+      });
+    });
+    const visited = new Uint8Array(ROWS * COLS);
+    const stack = [{ r: 0, c: 0 }];
+    visited[0] = 1;
+    const rng = mulberry32(seedInt);
+
+    while (stack.length) {
+      const current = stack[stack.length - 1];
+      const options = [];
+      for (let i = 0; i < DIRS.length; i++) {
+        const d = DIRS[i];
+        const nr = current.r + d.dr;
+        const nc = current.c + d.dc;
+        if (nr >= 0 && nr < ROWS && nc >= 0 && nc < COLS &&
+            !visited[nr * COLS + nc]) {
+          options.push({ dir: d, nr: nr, nc: nc });
+        }
+      }
+
+      if (!options.length) {
+        stack.pop();
+        continue;
+      }
+
+      const choice = options[Math.floor(rng() * options.length)];
+      const d = choice.dir;
+      grid[current.r][current.c][d.name] = false;
+      grid[choice.nr][choice.nc][d.opposite] = false;
+      visited[choice.nr * COLS + choice.nc] = 1;
+      stack.push({ r: choice.nr, c: choice.nc });
+    }
+    return grid;
+  }
+
+  function passageCount(cell) {
+    let count = 0;
+    if (!cell.n) count++;
+    if (!cell.e) count++;
+    if (!cell.s) count++;
+    if (!cell.w) count++;
+    return count;
+  }
+
+  function chooseEndpoints(rng) {
+    const all = [];
+    for (let r = 0; r < ROWS; r++) {
+      for (let c = 0; c < COLS; c++) {
+        all.push({ r: r, c: c });
+      }
+    }
+
+    const junctions = all.filter(function (p) {
+      return passageCount(mazeWalls[p.r][p.c]) >= 3;
+    });
+    const spawnChoices = junctions.length ? junctions : all;
+    const spawn = spawnChoices[Math.floor(rng() * spawnChoices.length)];
+
+    let maxDistance = 0;
+    for (const p of all) {
+      const distance = Math.abs(p.r - spawn.r) + Math.abs(p.c - spawn.c);
+      if (distance > maxDistance) maxDistance = distance;
+    }
+
+    const farCells = all.filter(function (p) {
+      const distance = Math.abs(p.r - spawn.r) + Math.abs(p.c - spawn.c);
+      return distance >= maxDistance * 0.65 &&
+        !(p.r === spawn.r && p.c === spawn.c);
+    });
+    const exitChoices = farCells.length ? farCells : all.filter(function (p) {
+      return p.r !== spawn.r || p.c !== spawn.c;
+    });
+    const exit = exitChoices[Math.floor(rng() * exitChoices.length)];
+    return {
+      spawn: { r: spawn.r, c: spawn.c },
+      exit: { r: exit.r, c: exit.c }
+    };
+  }
+
+  function shuffledOrders(seedInt) {
+    const orders = ALL_ORDERS.map(function (order) { return order.slice(); });
+    const rng = mulberry32((seedInt ^ 0xA5A5A5A5) >>> 0);
+    for (let i = orders.length - 1; i > 0; i--) {
+      const j = Math.floor(rng() * (i + 1));
+      const temporary = orders[i];
+      orders[i] = orders[j];
+      orders[j] = temporary;
+    }
+    return orders;
+  }
+
+  function resetInternal(seed, runAutomatically) {
+    let seedInt;
+    if (typeof seed === 'number' && Number.isFinite(seed)) {
+      seedInt = normalizeSeed(seed);
+    } else {
+      randomCounter = (randomCounter + 0x9E3779B9) >>> 0;
+      seedInt = (Math.floor(Math.random() * 4294967296) ^ randomCounter) >>> 0;
+      seedInt = normalizeSeed(seedInt);
+    }
+
+    mazeWalls = generateMaze(seedInt);
+    const endpoints = chooseEndpoints(mulberry32((seedInt ^ 0xC2B2AE35) >>> 0));
+    startCell = endpoints.spawn;
+    exitCell = endpoints.exit;
+
+    const orders = shuffledOrders(seedInt);
+    const now = performance.now();
+    const publicBots = [];
+    runtimeBots = [];
+    visuals = [];
+    completedCount = 0;
+
+    for (let i = 0; i < BOT_COUNT; i++) {
+      const bot = {
+        path: [{ r: startCell.r, c: startCell.c }],
+        deadEnds: [],
+        finishTick: null
+      };
+      publicBots.push(bot);
+
+      // This state contains only observations, traversal history, and a local
+      // direction preference. It contains neither the maze graph nor exit data.
+      runtimeBots.push({
+        id: i,
+        bot: bot,
+        r: startCell.r,
+        c: startCell.c,
+        visited: new Set([cellKey(startCell.r, startCell.c)]),
+        knownWalls: new Map(),
+        returnStack: [],
+        deadMarked: new Set(),
+        order: orders[i].slice()
+      });
+
+      visuals.push({
+        fromR: startCell.r,
+        fromC: startCell.c,
+        toR: startCell.r,
+        toC: startCell.c,
+        start: now
+      });
+    }
+
+    api.elapsed = 0;
+    api.spawn = { r: startCell.r, c: startCell.c };
+    api.exit = { r: exitCell.r, c: exitCell.c };
+    api.bots = publicBots;
+
+    autoRunning = runAutomatically;
+    accumulator = 0;
+    lastFrame = performance.now();
+    updateHUD();
+    draw(performance.now());
+  }
+
+  function observeCurrentCell(rt) {
+    const key = cellKey(rt.r, rt.c);
+    let walls = rt.knownWalls.get(key);
+    if (!walls) {
+      // A bot senses only the walls of the cell it currently occupies.
+      const actual = mazeWalls[rt.r][rt.c];
+      walls = { n: actual.n, e: actual.e, s: actual.s, w: actual.w };
+      rt.knownWalls.set(key, walls);
+    }
+    return walls;
+  }
+
+  function moveRuntime(rt, nr, nc, now) {
+    const visual = visuals[rt.id];
+    visual.fromR = rt.r;
+    visual.fromC = rt.c;
+    visual.toR = nr;
+    visual.toC = nc;
+    visual.start = now;
+
+    rt.r = nr;
+    rt.c = nc;
+    rt.bot.path.push({ r: nr, c: nc });
+  }
+
+  function markBranchDead(rt) {
+    const key = cellKey(rt.r, rt.c);
+    if (!rt.deadMarked.has(key)) {
+      rt.deadMarked.add(key);
+      rt.bot.deadEnds.push({ r: rt.r, c: rt.c });
+    }
+  }
+
+  function advanceOne(now) {
+    if (completedCount === BOT_COUNT) return;
+
+    api.elapsed += 1;
+
+    for (let i = 0; i < BOT_COUNT; i++) {
+      const rt = runtimeBots[i];
+      const bot = rt.bot;
+      if (bot.finishTick !== null) continue;
+
+      const walls = observeCurrentCell(rt);
+      let chosen = null;
+
+      // Standard depth-first / Tremaux traversal: try only locally known,
+      // unvisited passages. Direction order is private to this bot.
+      for (let j = 0; j < rt.order.length; j++) {
+        const d = DIRS[rt.order[j]];
+        if (walls[d.name]) continue;
+        const nr = rt.r + d.dr;
+        const nc = rt.c + d.dc;
+        if (nr < 0 || nr >= ROWS || nc < 0 || nc >= COLS) continue;
+        if (!rt.visited.has(cellKey(nr, nc))) {
+          chosen = { r: nr, c: nc };
+          break;
+        }
+      }
+
+      if (chosen) {
+        rt.returnStack.push({ r: rt.r, c: rt.c });
+        rt.visited.add(cellKey(chosen.r, chosen.c));
+        moveRuntime(rt, chosen.r, chosen.c, now);
+
+        // Exit information is used only upon physical arrival.
+        if (rt.r === exitCell.r && rt.c === exitCell.c) {
+          bot.finishTick = api.elapsed;
+          completedCount++;
+        }
+      } else if (rt.returnStack.length) {
+        // The branch rooted at this cell is exhausted. Record it and retreat
+        // exactly one cell, so a passage is used once forward and once back.
+        markBranchDead(rt);
+        const parent = rt.returnStack.pop();
+        moveRuntime(rt, parent.r, parent.c, now);
+      }
+    }
+  }
+
+  function updateHUD() {
+    completedEl.textContent = String(completedCount);
+    timerEl.textContent = String(api.elapsed);
+    if (completedCount === BOT_COUNT) {
+      statusEl.textContent = 'All bots exited — timer frozen';
+    } else {
+      statusEl.textContent = 'Bots are searching…';
+    }
+  }
+
+  function visualPosition(index, now) {
+    const rt = runtimeBots[index];
+    const visual = visuals[index];
+    if (!rt || !visual) {
+      return { r: 0, c: 0 };
+    }
+
+    if (rt.bot.finishTick === null) {
+      const age = now - visual.start;
+      if (age >= 0 && age < TICK_MS) {
+        const t = age / TICK_MS;
+        return {
+          r: visual.fromR + (visual.toR - visual.fromR) * t,
+          c: visual.fromC + (visual.toC - visual.fromC) * t
+        };
+      }
+    }
+    return { r: rt.r, c: rt.c };
+  }
+
+  function draw(now) {
+    ctx.clearRect(0, 0, CANVAS_SIZE, CANVAS_SIZE);
+    ctx.fillStyle = '#0c172a';
+    ctx.fillRect(0, 0, CANVAS_SIZE, CANVAS_SIZE);
+
+    if (!mazeWalls.length || !startCell || !exitCell) return;
+
+    const gridSize = CANVAS_SIZE - PAD * 2;
+    const cellW = gridSize / COLS;
+    const cellH = gridSize / ROWS;
+
+    ctx.fillStyle = '#13233d';
+    ctx.fillRect(PAD, PAD, gridSize, gridSize);
+
+    // Subtle floor tiles make corridors and intersections easy to read.
+    ctx.fillStyle = 'rgba(77, 111, 158, 0.07)';
+    for (let r = 0; r < ROWS; r++) {
+      for (let c = 0; c < COLS; c++) {
+        if ((r + c) % 2 === 0) {
+          ctx.fillRect(PAD + c * cellW, PAD + r * cellH, cellW, cellH);
+        }
+      }
+    }
+
+    const ex = PAD + exitCell.c * cellW;
+    const ey = PAD + exitCell.r * cellH;
+    ctx.fillStyle = 'rgba(52, 211, 153, 0.35)';
+    ctx.fillRect(ex + 2, ey + 2, cellW - 4, cellH - 4);
+    ctx.fillStyle = '#6ee7b7';
+    ctx.beginPath();
+    ctx.arc(ex + cellW / 2, ey + cellH / 2, Math.min(cellW, cellH) * 0.2, 0, Math.PI * 2);
+    ctx.fill();
+
+    const sx = PAD + startCell.c * cellW;
+    const sy = PAD + startCell.r * cellH;
+    ctx.strokeStyle = '#60a5fa';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(sx + 3, sy + 3, cellW - 6, cellH - 6);
+
+    ctx.beginPath();
+    for (let r = 0; r < ROWS; r++) {
+      for (let c = 0; c < COLS; c++) {
+        const w = mazeWalls[r][c];
+        const x = PAD + c * cellW;
+        const y = PAD + r * cellH;
+        if (w.n) {
+          ctx.moveTo(x, y);
+          ctx.lineTo(x + cellW, y);
+        }
+        if (w.e) {
+          ctx.moveTo(x + cellW, y);
+          ctx.lineTo(x + cellW, y + cellH);
+        }
+        if (w.s) {
+          ctx.moveTo(x, y + cellH);
+          ctx.lineTo(x + cellW, y + cellH);
+        }
+        if (w.w) {
+          ctx.moveTo(x, y);
+          ctx.lineTo(x, y + cellH);
+        }
+      }
+    }
+    ctx.strokeStyle = '#e4edff';
+    ctx.lineWidth = 3.1;
+    ctx.lineCap = 'square';
+    ctx.stroke();
+
+    const radius = Math.max(3, Math.min(5.2, cellW * 0.145));
+    for (let i = 0; i < runtimeBots.length; i++) {
+      const pos = visualPosition(i, now);
+      const x = PAD + (pos.c + 0.5) * cellW;
+      const y = PAD + (pos.r + 0.5) * cellH;
+      const hue = Math.round((i * 137.508) % 360);
+
+      ctx.beginPath();
+      ctx.arc(x, y, radius + 1.5, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(4, 10, 22, 0.9)';
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.arc(x, y, radius, 0, Math.PI * 2);
+      ctx.fillStyle = 'hsl(' + hue + ', 90%, 63%)';
+      ctx.fill();
+    }
+  }
+
+  function frame(now) {
+    const delta = Math.min(120, Math.max(0, now - lastFrame));
+    lastFrame = now;
+
+    if (autoRunning) {
+      accumulator += delta;
+      let steps = 0;
+      while (accumulator >= TICK_MS && steps < 6) {
+        if (completedCount === BOT_COUNT) break;
+        advanceOne(now);
+        accumulator -= TICK_MS;
+        steps++;
+      }
+
+      if (completedCount === BOT_COUNT) {
+        autoRunning = false;
+        accumulator = 0;
+      }
+      updateHUD();
+    }
+
+    draw(now);
+    requestAnimationFrame(frame);
+  }
+
+  const api = {
+    elapsed: 0,
+    size: { rows: ROWS, cols: COLS },
+    spawn: null,
+    exit: null,
+    bots: [],
+
+    tick: function (n) {
+      autoRunning = false;
+      accumulator = 0;
+      const numeric = Number(n);
+      const count = Number.isFinite(numeric) ? Math.max(0, Math.floor(numeric)) : 0;
+      const now = performance.now();
+
+      for (let i = 0; i < count && completedCount < BOT_COUNT; i++) {
+        advanceOne(now);
+      }
+      updateHUD();
+    },
+
+    reset: function (seed) {
+      // API resets are left stationary at tick zero. This makes immediate
+      // inspection and repeated deterministic API experiments unambiguous.
+      // The visible Reset button starts autonomous exploration.
+      resetInternal(seed, false);
+    },
+
+    walls: function (r, c) {
+      if (!Number.isInteger(r) || !Number.isInteger(c) ||
+          r < 0 || r >= ROWS || c < 0 || c >= COLS || !mazeWalls.length) {
+        return null;
+      }
+      const w = mazeWalls[r][c];
+      return { n: w.n, e: w.e, s: w.s, w: w.w };
+    }
+  };
+
+  window.game = api;
+
+  resetButton.addEventListener('click', function () {
+    resetInternal(undefined, true);
+  });
+
+  resetInternal(undefined, true);
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

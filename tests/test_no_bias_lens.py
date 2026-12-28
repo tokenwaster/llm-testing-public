@@ -79,8 +79,9 @@ def test_the_lens_is_wired_into_the_overview():
 
     from harness import config
     src = ((config.ROOT / "harness" / "report.py").read_text(encoding="utf-8") + "\n" + "\n".join(p.read_text(encoding="utf-8") for p in sorted((config.ROOT / "harness" / "presentation").glob("*"))))
-    assert 'data-f="nobias"' in src
-    assert "nobias:  {label:'No Bias'" in src
+    assert '<select id="rank-by">' in src
+    assert '<option value="nobias">Automated checks only</option>' in src
+    assert "nobias:  {label:'Automated'" in src
     assert 'data-nobias="{{ r.nobias_v }}"' in src
     assert 'data-nobias="{{ r.m_nobias }}"' in src
     assert 'id="nobias"' in src

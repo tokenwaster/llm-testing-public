@@ -92,7 +92,7 @@ def registration_name(model_id, models, suffix):
 def _sync_variants(entries, models, base_url, key, progress):
     import yaml
     from dataclasses import replace
-    from . import quantization as q
+    from . import gguf, quantization as q
     from .registry import _atomic_bytes, infer_family
 
     catalog = q.catalog()
@@ -122,6 +122,8 @@ def _sync_variants(entries, models, base_url, key, progress):
         alias = next((x for x in sorted(item["aliases"], key=lambda x: (len(x), x))
                       if x.lower().endswith("@" + quant.lower())
                       and len(aliases[x.casefold()]) == 1), None)
+        if not alias and item["gguf_file"] in item["aliases"] and gguf.nemotron_precision(gguf.read_meta(path)) == quant:
+            alias = item["gguf_file"]
         if not alias:
             progress(f"  ! {path.name}: no unique LM Studio key for {quant}. Skipping.")
             continue
@@ -274,6 +276,9 @@ def probe_models(models, probe_local: bool = True) -> dict[str, dict]:
                                      "codex exec"}
         elif m.provider == "mock":
             out[m.name] = {"status": "ready", "ok": True, "detail": "offline mock"}
+        elif getattr(m, "runtime", "default") == "llama.cpp-dory2":
+            from .standalone import availability
+            out[m.name] = availability(m)
         elif m.local and not probe_local:
             out[m.name] = {"status": "not probed", "ok": False,
                            "detail": "open the Local section to query the server"}

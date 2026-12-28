@@ -22,7 +22,7 @@ def trial(placement="full", **changes):
     row = dict(model="m", task="t", task_hash="hash", status="ok", n_retries=0,
                weights=dict(verified=True, gguf_file="a.gguf", quantization="Q4",
                             gguf_bytes=FP["gguf_bytes"]), sampling_used={}, model_meta=meta,
-               hardware=group, gen_tokens_per_sec=40 if placement == "full" else 20)
+               hardware=group, effective_tokens_per_sec=40 if placement == "full" else 20)
     return dict(run_id="one", results=[row], manifest=dict(finished=True, mode="serial",
                 env=dict(gpu="card, 24576 MiB, driver"), model_sampling={"m": dict(max_tokens=100)}))
 

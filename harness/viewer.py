@@ -9,7 +9,7 @@ _CONTROL_PATHS = {"/run", "/run/", "/watch", "/watch/", "/backend", "/backend/",
                   "/manage", "/manage/", "/families-edit", "/families-edit/",
                   "/organize", "/review", "/review/"}
 
-_CONTROL_STUB = ("""<!doctype html><meta charset="utf-8">
+_CONTROL_STUB = (f"""<!doctype html><meta charset="utf-8">{report.FAVICON_LINK}
 <title>operator-only</title>
 <body style="background:#0d0d0d;color:#c3c2b7;font:15px system-ui;padding:40px;max-width:640px">
 <h2 style="color:#fff">Operator-only page</h2>
@@ -93,7 +93,7 @@ class Handler(BaseHTTPRequestHandler):
                                f' <small>({p.stat().st_size:,} B)</small>') + "</li>")
             up = "/data/" + quote(str(target.parent.relative_to(root)).replace("\\", "/")) \
                 if target != root else None
-            page = ("<!doctype html><meta charset='utf-8'>"
+            page = (f"<!doctype html><meta charset='utf-8'>{report.FAVICON_LINK}"
                     "<body style='background:#0d0d0d;color:#c3c2b7;"
                     "font:14px system-ui;padding:24px'>"
                     f"<h3 style='color:#fff'>runs/{_html.escape(rel)}</h3>"
@@ -148,13 +148,12 @@ class Handler(BaseHTTPRequestHandler):
         elif path.startswith(("/runs/", "/tasks/", "/models/", "/datasets/")) \
                 and path.endswith(".html"):
             rel = path.lstrip("/")
-            if rel.startswith("datasets/") \
-                    and not (config.REPORTS_DIR / rel).is_file():
+            if rel.startswith("datasets/"):
                 import re as _re
+                from .archive import needs_render, render_dataset
                 m = _re.match(r"datasets/v(\d+\.\d+)/", rel)
-                if m:
+                if m and needs_render(rel):
                     try:
-                        from .archive import render_dataset
                         render_dataset(m.group(1), progress=lambda *_: None, public_nav=True)
                     except FileNotFoundError:
                         pass

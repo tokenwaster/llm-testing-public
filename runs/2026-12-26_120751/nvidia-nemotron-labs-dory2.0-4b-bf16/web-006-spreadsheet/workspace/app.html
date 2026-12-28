@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Mini Spreadsheet</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: Arial, sans-serif; }
+  #app { width: 600px; min-height: 600px; display: flex; flex-direction: column; }
+  table { width: 100%; border-collapse: collapse; }
+  th { background: #ddd; padding: 8px; text-align: center; width: 20px; }
+  td { height: 25px; text-align: center; width: 20px; }
+  input { border: 1px solid #ccc; padding: 3px; width: 100%; font-size: 14px; }
+  #export { margin-top: 10px; padding: 5px 10px; cursor: pointer; }
+  #csv { width: 100%; min-height: 40px; margin-top: 5px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <table id="grid"></table>
+  <button id="export">Export CSV</button>
+  <textarea id="csv"></textarea>
+</div>
+
+<script>
+/* ------------------------------------------------------------------
+   Mini spreadsheet
+   ------------------------------------------------------------------ */
+
+const COL_CHARS = "ABCDEFGHIJ";
+
+let raw = {}; // raw[cellId] = stored raw string (including "=" prefix if formula)
+const cellEls = {}; // cellId -> DOM element
+
+function getCellEl(cellId) {
+  if (!cellEls[cellId]) {
+    cellEls[cellId] = document.getElementById('cell-' + cellId);
+  }
+  return cellEls[cellId];
+}
+
+function buildGrid() {
+  const grid = document.getElementById('grid');
+  grid.innerHTML = '';
+  // header
+  let thead = '<thead><tr>';
+  for (let c = 0; c < 10; c++) {
+    thead += '<th>' + COL_CHARS[c] + '</th>';
+  }
+  thead += '</tr></thead>';
+  const tbody = '<tbody>';
+  for (let r = 1; r <= 10; r++) {
+    tbody += '<tr>';
+    for (let c = 0; c < 10; c++) {
+      const col = COL_CHARS[c];
+      const cellId = col + (r.toString());
+      const id = 'cell-' + cellId;
+      tbody += '<td><input type="text" id="' + id + '"></td>';
+    }
+    tbody += '</tr>';
+  }
+  tbody += '</tbody>';
+  grid.innerHTML = thead + tbody;
+  // attach listeners
+  const inputs = document.querySelectorAll('input[type="text"]');
+  inputs.forEach(el => {
+    const cellId = el.id.replace('cell-', '');
+    cellEls[cellId] = el;
+    el.addEventListener('focus', function() {
+      onFocus(cellId);
+    });
+    el.addEventListener('blur', function() {
+      commitCell(cellId);
+    });
+    el.addEventListener('keydown', function(e) {
+      if (e.key === 'Enter') {
+        commitCell(cellId);
+        e.preventDefault();
+      }
+    });
+  });
+}
+
+function onFocus(cellId) {
+  const el = getCellEl(cellId);
+  if (el) {
+    el.value = raw[cellId] || '';
+  }
+}
+
+function commitCell(cellId) {
+  const el = getCellEl(cellId);
+  if (el) {
+    raw[cellId] = el.value;
+    recalcAll();
+  }
+}
+
+function recalcAll() {
+  for (let r = 1; r <= 10; r++) {
+    for (let c = 0; c < 10; c++) {
+      const col = COL_CHARS[c];
+      const cellId = col + (r.toString());
+      const el = getCellEl(cellId);
+      if (el) {
+        el.value = getDisplayValue(cellId);
+      }
+    }
+  }
+}
+
+function getDisplayValue(cellId) {
+  const rv = raw[cellId];
+  if (rv === '') {
+    return '';
+  }
+  if (!rv.startsWith('=')) {
+    return rv;
+  }
+  const inProgress = new Set();
+  const result = computeCell(cellId, inProgress);
+  if (result.type === 'cycle') {
+    return '#CYCLE';
+  }
+  if (result.type === 'error') {
+    return '#ERR';
+  }
+  return String(result.value);
+}
+
+// --- evaluation helpers ---
+
+function computeCell(cellId, inProgress) {
+  if (inProgress.has(cellId)) {
+    return { type: 'cycle' };
+  }
+  const nextInProgress = new Set(inProgress);
+  nextInProgress.add(cellId);
+  const rv = raw[cellId];
+  if (!rv) {
+    return 0;
+  }
+  if (!rv.startsWith('=')) {
+    const num = parseFloat(rv);
+    if (isNaN(num)) {
+      return { type: 'error' };
+    }
+    return num;
+  }
+  const formula = rv.slice(1);
+  const result = evaluateFormula(formula, nextInProgress);
+  if (result.type === 'cycle') {
+    return { type: 'cycle' };
+  }
+  if (result.type === 'error') {
+    return { type: 'error' };
+  }
+  return result.value;
+}
+
+function evaluateFormula(formula, inProgress) {
+  const tokens = tokenize(formula);
+  if (!tokens) {
+    return { type: 'error' };
+  }
+  const rpn = shuntingYard(tokens);
+  if (!rpn) {
+    return { type: 'error' };
+  }
+  return evaluateRPN(rpn, inProgress);
+}
+
+function tokenize(s) {
+  const tokens = [];
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === ' ' || ch === '\t') { i++; continue; }
+    if (ch === '(' || ch === ')') {
+      tokens.push({ type: 'paren', value: ch });
+      i++;
+    } else if (ch === '+' || ch === '-' || ch === '*' || ch === '/') {
+      tokens.push({ type: 'op', value: ch });
+      i++;
+    } else if (ch >= '0' && ch <= '9') {
+      let num = '';
+      while (i < s.length && s[i] >= '0' && s[i] <= '9') {
+        num += s[i];
+        i++;
+      }
+      tokens.push({ type: 'num', value: parseFloat(num) });
+    } else if (ch >= 'A' && ch <= 'J') {
+      const col = ch;
+      i++;
+      let rowStr = '';
+      while (i < s.length && s[i] >= '0' && s[i] <= '9') {
+        rowStr += s[i];
+        i++;
+      }
+      if (rowStr.length === 0) {
+        return null;
+      }
+      const row = parseInt(rowStr, 10);
+      if (row < 1 || row > 10) {
+        return null;
+      }
+      tokens.push({ type: 'ref', value: col + rowStr });
+    } else {
+      return null;
+    }
+  }
+  return tokens;
+}
+
+function precedence(op) {
+  if (op === '+' || op === '-') return 1;
+  if (op === '*' || op === '/') return 2;
+  return 0;
+}
+
+function shuntingYard(tokens) {
+  const rpn = [];
+  const opStack = [];
+  for (const token of tokens) {
+    if (token.type === 'num' || token.type === 'ref') {
+      rpn.push(token);
+    } else if (token.type === 'op') {
+      const op = token.value;
+      while (opStack.length > 0 && opStack[opStack.length - 1].type === 'op' &&
+             precedence(opStack[opStack.length - 1].value) >= precedence(op)) {
+        rpn.push(opStack.pop());
+      }
+      opStack.push(token);
+    } else if (token.type === 'paren') {
+      if (token.value === '(') {
+        opStack.push(token);
+      } else {
+        while (opStack.length > 0 && opStack[opStack.length - 1].type !== 'paren') {
+          rpn.push(opStack.pop());
+        }
+        if (opStack.length === 0) {
+          return null;
+        }
+        opStack.pop(); // discard '('
+      }
+    }
+  }
+  while (opStack.length > 0) {
+    const top = opStack.pop();
+    if (top.type === 'paren') {
+      return null; // unmatched '('
+    }
+    rpn.push(top);
+  }
+  return rpn;
+}
+
+function evaluateRPN(rpn, inProgress) {
+  const stack = [];
+  for (const token of rpn) {
+    if (token.type === 'num') {
+      stack.push(token.value);
+    } else if (token.type === 'ref') {
+      const val = getNumericValue(token.value, inProgress);
+      if (val.type === 'cycle') {
+        return { type: 'cycle' };
+      }
+      if (val.type === 'error') {
+        return { type: 'error' };
+      }
+      stack.push(val.value);
+    } else if (token.type === 'op') {
+      if (stack.length < 2) {
+        return { type: 'error' };
+      }
+      const b = stack.pop();
+      const a = stack.pop();
+      let res;
+      try {
+        switch (token.value) {
+          case '+': res = a + b; break;
+          case '-': res = a - b; break;
+          case '*': res = a * b; break;
+          case '/': if (b === 0) return { type: 'error' }; res = a / b; break;
+        }
+      } catch {
+        return { type: 'error' };
+      }
+      stack.push(res);
+    } else {
+      return { type: 'error' };
+    }
+  }
+  if (stack.length !== 1) {
+    return { type: 'error' };
+  }
+  return { type: 'ok', value: stack[0] };
+}
+
+function getNumericValue(cellId, inProgress) {
+  if (inProgress.has(cellId)) {
+    return { type: 'cycle' };
+  }
+  const rv = raw[cellId];
+  if (!rv) {
+    return 0;
+  }
+  if (!rv.startsWith('=')) {
+    const num = parseFloat(rv);
+    if (isNaN(num)) {
+      return { type: 'error' };
+    }
+    return num;
+  }
+  const formula = rv.slice(1);
+  const nextInProgress = new Set(inProgress);
+  nextInProgress.add(cellId);
+  const result = evaluateFormula(formula, nextInProgress);
+  if (result.type === 'cycle') {
+    return { type: 'cycle' };
+  }
+  if (result.type === 'error') {
+    return { type: 'error' };
+  }
+  return result.value;
+}
+
+/* Export button */
+document.getElementById('export').addEventListener('click', function() {
+  const csv = document.getElementById('csv');
+  csv.value = '';
+  const lines = [];
+  for (let r = 1; r <= 10; r++) {
+    let line = '';
+    for (let c = 0; c < 10; c++) {
+      const col = COL_CHARS[c];
+      const cellId = col + (r.toString());
+      const display = getDisplayValue(cellId);
+      line += display + ',';
+    }
+    lines.push(line.slice(0, -1));
+  }
+  csv.value = lines.join('\n');
+});
+
+/* Scripting API */
+window.sheet = {
+  set: function(cellId, text) {
+    raw[cellId] = text;
+    recalcAll();
+  },
+  get: function(cellId) {
+    return getDisplayValue(cellId);
+  },
+  raw: function(cellId) {
+    return raw[cellId] || '';
+  }
+};
+
+buildGrid();
+</script>
+</body>
+</html>

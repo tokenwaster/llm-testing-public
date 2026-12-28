@@ -1,6 +1,6 @@
 
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 import yaml
@@ -47,6 +47,36 @@ class Model:
     youtube_id: str = ""
     quantization: str = ""
     variant_group: str = ""
+    runtime: str = "default"
+    paid_task: dict = field(default_factory=dict)
+    legacy_route: str = ""
+
+    def for_task(self, task_id):
+        """Use the paid sibling of a free OpenRouter model only for the named task."""
+        if not self.paid_task or task_id != self.paid_task["id"]:
+            return self
+        if (self.local or self.provider != "openai" or not self.model.endswith(":free")
+                or self.base_url != "https://openrouter.ai/api/v1"):
+            raise ValueError("Paid task overrides require a free OpenRouter model")
+        tag = self.paid_task["endpoint"]
+        if not isinstance(tag, str) or not tag.strip():
+            raise ValueError("Paid routing requires a specific provider endpoint")
+        rates = self.paid_task["pricing"]
+        if not all(isinstance(rates.get(k), (int, float)) and rates[k] > 0
+                   for k in ("input_per_mtok", "output_per_mtok")):
+            raise ValueError("Paid routing requires input and output prices")
+        provider = {"only": [tag], "allow_fallbacks": False, "require_parameters": True}
+        return replace(self, model=self.model.removesuffix(":free"), paid_task={},
+                       pricing=rates, pricing_endpoint=tag,
+                       pricing_set=True, extra={**self.extra, "provider": provider})
+
+    @property
+    def paid_task_note(self):
+        if not self.paid_task:
+            return ""
+        route = self.for_task(self.paid_task["id"])
+        return (f"{self.paid_task['id'][:6].upper()} paid via {route.pricing_endpoint} · "
+                f"${route.pricing['input_per_mtok']:g} in / ${route.pricing['output_per_mtok']:g} out per Mtok")
 
     @property
     def weight_id(self):

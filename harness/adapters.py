@@ -9,6 +9,7 @@ import httpx
 from . import config
 from .registry import Model
 from .util import now_ms
+from .throughput import runtime_timings
 
 
 @dataclass
@@ -39,13 +40,16 @@ class ChatResult:
     tool_format_error: str | None = None
     identity: dict | None = None
     continuation: dict | None = field(default=None, repr=False)
+    timings: dict = field(default_factory=dict)
+    stream_fallback: bool = False
 
 
 class AdapterError(Exception):
     def __init__(self, message: str, kind: str = "api", retryable: bool = True,
                  reset_at: float | None = None, reset_hint: str = "",
                  retry_after: float | None = None,
-                 stream: dict | None = None, identity: dict | None = None):
+                 stream: dict | None = None, identity: dict | None = None,
+                 provider_failure: bool = False):
         super().__init__(message)
         self.kind = kind
         self.retryable = retryable
@@ -54,6 +58,8 @@ class AdapterError(Exception):
         self.retry_after = retry_after
         self.stream = stream
         self.identity = identity
+        self.stream_fallback = False
+        self.provider_failure = provider_failure
 
 
 _USAGE_LIMIT_PHRASES = (
@@ -256,7 +262,8 @@ def _classify_http(status: int, body: str, headers=None) -> AdapterError:
                             retryable=True,
                             retry_after=_retry_after_s(headers, body))
     if status >= 500:
-        return AdapterError(f"HTTP {status}: {body[:300]}", kind="api", retryable=True)
+        return AdapterError(f"HTTP {status}: {body[:300]}", kind="api", retryable=True,
+                            provider_failure=500 <= status < 600)
     low = (body or "").lower()
     if any(p in low for p in (
             "context window", "context length", "context size",
@@ -268,6 +275,30 @@ def _classify_http(status: int, body: str, headers=None) -> AdapterError:
         return AdapterError(f"HTTP {status}: {body[:300]}", kind="tools_rejected", retryable=False)
     return AdapterError(f"HTTP {status}: {body[:300]}", kind="request_rejected",
                         retryable=False)
+
+
+class _StreamingUnsupported(AdapterError):
+    """Only raised for an explicit rejection before a stream opens."""
+
+
+def _stream_handshake_error(status, body, headers):
+    failure = _classify_http(status, body, headers)
+    if status not in (400, 422) or failure.kind != "request_rejected":
+        return failure
+    data = _safe_json(body)
+    error = data.get("error", data) if isinstance(data, dict) and data else body
+    if isinstance(error, dict):
+        if error.get("param") not in (None, "stream", "stream_options"):
+            return failure
+        if error.get("param") and error.get("code") in ("unsupported_parameter", "unknown_parameter"):
+            return _StreamingUnsupported(str(failure), retryable=False)
+        error = error.get("message") or error.get("detail")
+    if isinstance(error, str) and re.search(
+            r"\bstream(?:ing|_options)?\b['\x22\x60]?(?: mode| requests)? (?:is |are )?(?:not supported|unsupported|disabled)\b"
+            r"|\b(?:does not support|unsupported (?:parameter|field):?|unknown (?:parameter|field):?) ['\x22\x60]?stream(?:ing|_options)?\b",
+            error, re.I):
+        return _StreamingUnsupported(str(failure), retryable=False)
+    return failure
 
 
 def _classify_stream_error(error: dict) -> AdapterError:
@@ -310,18 +341,22 @@ class OpenAICompatAdapter(BaseAdapter):
         return None
 
     @property
-    def _moonshot_k31(self):
-        return (self.model.model == "kimi-k3.1-pro" and
+    def _moonshot_tool_replay(self):
+        return (self.model.model in ("kimi-k3.1-pro", "kimi-k3.1-pro-highspeed", "kimi-k3.2-flash") and
                 (self.model.base_url or "").rstrip("/") == "https://api.moonshot.ai/v1")
 
     def _headers(self) -> dict:
         h = {"Content-Type": "application/json"}
-        key = self.model.api_key
+        key = self.runtime.token if getattr(self, "runtime", None) else self.model.api_key
         if key:
             h["Authorization"] = f"Bearer {key}"
         return h
 
     def _url(self) -> str:
+        if getattr(self, "runtime", None):
+            return self.runtime.url + "/v1/chat/completions"
+        if getattr(self.model, "runtime", "default") != "default":
+            raise AdapterError("Standalone runtime is not loaded", kind="infra", retryable=False)
         base = (self.model.base_url or "https://api.openai.com/v1").rstrip("/")
         return f"{base}/chat/completions"
 
@@ -333,7 +368,7 @@ class OpenAICompatAdapter(BaseAdapter):
             if m["role"] == "tool_results":
                 for r in m["results"]:
                     out.append({"role": "tool", "tool_call_id": r["id"], "content": r["output"]})
-            elif self._moonshot_k31 and m.get("continuation"):
+            elif self._moonshot_tool_replay and m.get("continuation"):
                 out.append(m["continuation"])
             elif m["role"] == "assistant" and m.get("tool_calls"):
                 out.append({
@@ -389,7 +424,7 @@ class OpenAICompatAdapter(BaseAdapter):
             raise AdapterError("Pinned GGUF requires a verified loaded instance", kind="infra", retryable=False)
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
-        if self._moonshot_k31 or self.direct_openai:
+        if self._moonshot_tool_replay or self.direct_openai:
             payload["max_completion_tokens"] = payload.pop("max_tokens")
         _require_sampling_delivery(payload, self.model)
         _lmstudio_param_names(payload, self.model)
@@ -403,20 +438,29 @@ class OpenAICompatAdapter(BaseAdapter):
                 for t in tools
             ]
         if self.model.stream and not tools:
+            started = now_ms()
             try:
                 return self._chat_stream(payload, timeout_s)
-            except AdapterError as e:
-                if e.kind == "api" and "stream" in str(e).lower():
-                    pass
-                else:
+            except _StreamingUnsupported:
+                elapsed = now_ms() - started
+                remaining = timeout_s - elapsed / 1000
+                if remaining <= 0:
+                    raise AdapterError("Deadline expired before streaming fallback", kind="timeout")
+                try:
+                    result = self._chat_plain(payload, remaining)
+                except AdapterError as exc:
+                    exc.stream_fallback = True
                     raise
+                result.total_ms += elapsed
+                result.stream_fallback = True
+                return result
         return self._chat_plain(payload, timeout_s)
 
     def _post(self, payload: dict, timeout_s: int, *, responses=False) -> httpx.Response:
         url = "https://api.openai.com/v1/responses" if responses else self._url()
         try:
             resp = httpx.post(url, headers=self._headers(), json=payload,
-                              timeout=httpx.Timeout(timeout_s, connect=15))
+                              timeout=httpx.Timeout(timeout_s, connect=min(15, timeout_s)))
         except httpx.ConnectError as e:
             raise AdapterError(f"connect failed: {e}", kind="connect", retryable=True)
         except httpx.TimeoutException as e:
@@ -439,6 +483,8 @@ class OpenAICompatAdapter(BaseAdapter):
                                kind="api", retryable=True)
         if data.get("error"):
             err = data["error"]
+            if isinstance(err, dict) and isinstance(err.get("code"), int) and 500 <= err["code"] < 600:
+                raise _classify_http(err["code"], json.dumps(err))
             if _credit_hold(err):
                 raise _classify_stream_error(err)
             raise AdapterError(f"in-body error: {err.get('message') or err}",
@@ -468,7 +514,8 @@ class OpenAICompatAdapter(BaseAdapter):
             stop_reason=choice.get("finish_reason"),
             reasoning_tokens=rt,
             tool_calls=tool_calls,
-            continuation=msg if self._moonshot_k31 and tool_calls else None,
+            continuation=msg if self._moonshot_tool_replay and tool_calls else None,
+            timings=runtime_timings(data),
             cost_usd=usage.get("cost"),
             served_by=data.get("provider"),
             cache_read_tokens=((usage.get("prompt_tokens_details") or {})
@@ -485,6 +532,7 @@ class OpenAICompatAdapter(BaseAdapter):
         tokens_in = tokens_out = reasoning_tokens = None
         cache_read = None
         reasoning_chars = 0
+        timings = {}
         stop_reason = None
         cost_usd = served_by = None
         guard = _LoopGuard()
@@ -494,7 +542,7 @@ class OpenAICompatAdapter(BaseAdapter):
                               timeout=httpx.Timeout(timeout_s, connect=15)) as resp:
                 if resp.status_code != 200:
                     resp.read()
-                    raise _classify_http(resp.status_code, resp.text, resp.headers)
+                    raise _stream_handshake_error(resp.status_code, resp.text, resp.headers)
                 for line in resp.iter_lines():
                     if (now_ms() - t0) / 1000 > timeout_s:
                         vis = len("".join(text_parts))
@@ -515,6 +563,8 @@ class OpenAICompatAdapter(BaseAdapter):
                         continue
                     if data.get("provider"):
                         served_by = data["provider"]
+                    if data.get("timings"):
+                        timings.update(runtime_timings(data))
                     if data.get("error"):
                         err = data["error"]
                         raise _classify_stream_error(err)
@@ -559,7 +609,7 @@ class OpenAICompatAdapter(BaseAdapter):
         except httpx.HTTPError as e:
             raise AdapterError(f"stream broke mid-response: {type(e).__name__}: {e}",
                                kind="connect", retryable=True)
-        if reasoning_tokens is None and reasoning_chars > 0:
+        if reasoning_tokens is None and reasoning_chars > 0 and not getattr(self, "runtime", None):
             reasoning_tokens = round(reasoning_chars / 4)
         result = ChatResult(
             text="".join(text_parts),
@@ -570,6 +620,7 @@ class OpenAICompatAdapter(BaseAdapter):
             reasoning_tokens=reasoning_tokens,
             cache_read_tokens=cache_read,
             stop_reason=stop_reason,
+            timings=timings,
             cost_usd=cost_usd,
             served_by=served_by,
         )
@@ -710,7 +761,7 @@ def _reject_degenerate(res: "ChatResult", local: bool) -> None:
         raise AdapterError(
             f"provider ended the response with finish_reason=error after "
             f"{res.tokens_out or 0:,} tokens - an upstream failure, not the "
-            f"model's answer", kind="api", retryable=True)
+            f"model's answer", kind="api", retryable=True, provider_failure=True)
     if res.text or res.tool_calls or res.tokens_out is not None \
             or res.stop_reason is not None:
         return
@@ -1016,7 +1067,8 @@ def parse_cli_calls(text, tools, turn):
                 raise ValueError(f"{name}.{key} must be a string")
         if "path" in args:
             path = args["path"].replace("\\", "/")
-            if not path or not path.strip("./") or ":" in path or "\0" in path or any(
+            root_discovery = name == "run_pytest" and path == "."
+            if (not path.strip("./") and not root_discovery) or ":" in path or "\0" in path or any(
                     part in ("", "..") for part in path.split("/")):
                 raise ValueError("expected a relative workspace file path")
         if name == "run_python" and not path.lower().endswith(".py"):

@@ -1,0 +1,448 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Billiards</title>
+<style>
+body{margin:0;background:#0b3d14;color:#f0f0f0;font-family:system-ui,-apple-system,Segoe UI,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;overflow:hidden;}
+#panel{position:relative;text-align:center;}
+canvas{display:block;background:#166534;border:10px solid #5d4037;border-radius:8px;box-shadow:0 20px 60px rgba(0,0,0,.6);max-width:98vw;max-height:78vh;width:auto;height:auto;}
+#controls{margin:12px 0 4px;}
+button{font:inherit;padding:8px 14px;cursor:pointer;background:#d97706;color:#fff;border:none;border-radius:6px;box-shadow:0 2px 6px rgba(0,0,0,.3);}
+button:hover{background:#b45309;}
+#hint{max-width:700px;margin:6px auto 0;line-height:1.55;color:#dfe6e9;}
+</style>
+</head>
+<body>
+<div id="panel">
+  <div id="controls"><button id="resetBtn">Reset / Rack</button></div>
+  <canvas id="cv" width="960" height="540"></canvas>
+  <div id="hint"><strong>How to shoot:</strong> click the white cue ball, drag <em>back</em> away from your target, then release. Longer drag = harder shot. Use <strong>Reset / Rack</strong> to return the balls.</div>
+</div>
+<script>
+const canvas=document.getElementById('cv');
+const ctx=canvas.getContext('2d');
+const W=960, H=540, R=15;
+
+const FIXED_SUB=1/120;
+const ROLLING=150;
+const CUSHION_E=0.85;
+const RESTITUTION=1.0;
+const POT_R=22;
+const POWER_SCALE=6;
+const MAX_CUE_SPEED=950;
+const MIN_SHOOT_SPEED=50;
+const AIM_LEN_FACTOR=0.05;
+const COLLISION_ITER=6;
+
+const COLORS=[
+ '#f1c40f','#3498db','#e74c3c','#9b59b6','#e67e22','#16a085','#7b2c2c','#1a1a1a',
+ '#f1c40f','#3498db','#e74c3c','#9b59b6','#e67e22','#16a085','#7b2c2c'
+];
+
+const POCKETS=[
+ {x:R,        y:R},
+ {x:W-R,      y:R},
+ {x:R,        y:H-R},
+ {x:W-R,      y:H-R},
+ {x:R,        y:H/2},
+ {x:W-R,      y:H/2}
+];
+
+let balls=[];
+let paused=false;
+let rafId=0;
+let lastTime=null;
+
+let dragging=false;
+let dragStart={x:0,y:0};
+let dragCur={x:0,y:0};
+
+function defaultBalls(){
+ const arr=[{x:W*0.25, y:H/2, cue:true}];
+ const rackX=W*0.72;
+ const cy=H/2;
+ for(let r=0;r<5;r++){
+   for(let i=0;i<=r;i++){
+     arr.push({x:rackX+r*(R*Math.sqrt(3)), y:cy-r*R+i*2*R, cue:false});
+   }
+ }
+ return arr;
+}
+
+function resetBalls(ballsArg){
+ let src;
+ if(!Array.isArray(ballsArg)||ballsArg.length===0){
+   src=defaultBalls();
+ } else {
+   src=ballsArg;
+ }
+ balls=src.map((b,i)=>{
+   const cue=!!b.cue;
+   return {
+     x: Number(b.x)||0,
+     y: Number(b.y)||0,
+     vx: Number(b.vx)||0,
+     vy: Number(b.vy)||0,
+     cue,
+     potted:false,
+     active:true,
+     radius:R,
+     color: cue?'#ffffff':COLORS[i%COLORS.length],
+     number: cue?0:i+1
+   };
+ });
+ render();
+}
+
+function luminance(hex){
+ const m=String(hex).match(/#?([0-9a-fA-F]{2})([0-9a-fA-F]{2})([0-9a-fA-F]{2})/);
+ if(!m) return 0.5;
+ const r=parseInt(m[1],16)/255;
+ const g=parseInt(m[2],16)/255;
+ const bl=parseInt(m[3],16)/255;
+ return 0.2126*r+0.7152*g+0.0722*bl;
+}
+
+function pointerPos(e){
+ const r=canvas.getBoundingClientRect();
+ const sx=r.width?canvas.width/r.width:1;
+ const sy=r.height?canvas.height/r.height:1;
+ const ev=e.touches?e.touches[0]:e;
+ return {x:(ev.clientX-r.left)*sx, y:(ev.clientY-r.top)*sy};
+}
+
+function findCue(){
+ return balls.find(b=>b.cue&&b.active&&!b.potted);
+}
+
+function allResting(){
+ return balls.every(b=>!b.active||Math.hypot(b.vx,b.vy)<0.5);
+}
+
+function resolvePair(a,b){
+ let dx=a.x-b.x;
+ let dy=a.y-b.y;
+ let dist=Math.hypot(dx,dy);
+ const minDist=2*R;
+ if(dist<1e-6){dx=1;dy=0;dist=1e-6;}
+ const nx=dx/dist;
+ const ny=dy/dist;
+ let overlap=minDist-dist;
+ if(overlap>0){
+   a.x+=nx*overlap*0.5;
+   a.y+=ny*overlap*0.5;
+   b.x-=nx*overlap*0.5;
+   b.y-=ny*overlap*0.5;
+ }
+ const vrx=a.vx-b.vx;
+ const vry=a.vy-b.vy;
+ const vn=vrx*nx+vry*ny;
+ if(vn<0){
+   const j=-(1+RESTITUTION)*vn*0.5;
+   a.vx+=j*nx;
+   a.vy+=j*ny;
+   b.vx-=j*nx;
+   b.vy-=j*ny;
+ }
+}
+
+function applyCushion(b){
+ if(b.x<R){b.x=R;b.vx=-b.vx*CUSHION_E;}
+ else if(b.x>W-R){b.x=W-R;b.vx=-b.vx*CUSHION_E;}
+ if(b.y<R){b.y=R;b.vy=-b.vy*CUSHION_E;}
+ else if(b.y>H-R){b.y=H-R;b.vy=-b.vy*CUSHION_E;}
+ if((b.x===R||b.x===W-R)&&Math.abs(b.vx)<1) b.vx=0;
+ if((b.y===R||b.y===H-R)&&Math.abs(b.vy)<1) b.vy=0;
+}
+
+function potCheck(b){
+ for(const p of POCKETS){
+   if(Math.hypot(b.x-p.x,b.y-p.y)<=POT_R){
+     b.potted=true;
+     b.active=false;
+     b.vx=0;
+     b.vy=0;
+     b.x=p.x;
+     b.y=p.y;
+     return true;
+   }
+ }
+ return false;
+}
+
+function substep(sub){
+ for(const b of balls){
+   if(!b.active||b.potted) continue;
+   let sp=Math.hypot(b.vx,b.vy);
+   if(sp>0){
+     const dec=ROLLING*sub;
+     let ns=sp-dec;
+     if(ns<=0){
+       b.vx=0;
+       b.vy=0;
+     } else {
+       const s=ns/sp;
+       b.vx*=s;
+       b.vy*=s;
+     }
+   }
+   b.x+=b.vx*sub;
+   b.y+=b.vy*sub;
+ }
+
+ for(let it=0;it<COLLISION_ITER;it++){
+   for(let i=0;i<balls.length;i++){
+     const a=balls[i];
+     if(!a.active||a.potted) continue;
+     for(let j=i+1;j<balls.length;j++){
+       const c=balls[j];
+       if(!c.active||c.potted) continue;
+       resolvePair(a,c);
+     }
+   }
+ }
+
+ for(const b of balls){
+   if(!b.active||b.potted) continue;
+   applyCushion(b);
+   potCheck(b);
+ }
+}
+
+function step(dt){
+ if(!dt||dt<=0){render();return;}
+ const n=Math.max(1,Math.ceil(dt/FIXED_SUB));
+ const sub=dt/n;
+ for(let s=0;s<n;s++) substep(sub);
+ render();
+}
+
+function state(){
+ return balls.map(b=>({
+   x:b.x,
+   y:b.y,
+   vx:b.vx,
+   vy:b.vy,
+   potted:b.potted,
+   cue:b.cue
+ }));
+}
+
+function shoot(vx,vy){
+ const cue=findCue();
+ if(!cue) return;
+ cue.vx=Number(vx)||0;
+ cue.vy=Number(vy)||0;
+ render();
+}
+
+function pause(){
+ paused=true;
+ if(rafId) cancelAnimationFrame(rafId);
+ rafId=0;
+}
+
+function resume(){
+ if(paused){
+   paused=false;
+   lastTime=null;
+   if(!rafId) rafId=requestAnimationFrame(loop);
+ }
+}
+
+function loop(now){
+ if(paused){rafId=0;return;}
+ const t=now||performance.now();
+ if(lastTime===null) lastTime=t;
+ let dt=(t-lastTime)/1000;
+ lastTime=t;
+ if(!isFinite(dt)||dt<0) dt=0;
+ if(dt>0.2) dt=0.2;
+ step(dt);
+ rafId=requestAnimationFrame(loop);
+}
+
+function drawArrowHead(ctx,x,y,angle,len){
+ ctx.beginPath();
+ ctx.moveTo(x,y);
+ ctx.lineTo(x-len*Math.cos(angle-Math.PI/6), y-len*Math.sin(angle-Math.PI/6));
+ ctx.lineTo(x-len*Math.cos(angle+Math.PI/6), y-len*Math.sin(angle+Math.PI/6));
+ ctx.closePath();
+ ctx.fill();
+}
+
+function drawAim(){
+ const cue=findCue();
+ if(!cue) return;
+ let dx=dragStart.x-dragCur.x;
+ let dy=dragStart.y-dragCur.y;
+ const len=Math.hypot(dx,dy);
+ if(len<1) return;
+ ctx.save();
+ ctx.strokeStyle='rgba(255,255,255,0.4)';
+ ctx.lineWidth=2;
+ ctx.beginPath();
+ ctx.moveTo(cue.x,cue.y);
+ ctx.lineTo(dragCur.x,dragCur.y);
+ ctx.stroke();
+
+ const spd=Math.min(len*POWER_SCALE,MAX_CUE_SPEED);
+ const aimLen=spd*AIM_LEN_FACTOR;
+ const ax=cue.x+(dx/len)*aimLen;
+ const ay=cue.y+(dy/len)*aimLen;
+
+ ctx.strokeStyle='#f5d762';
+ ctx.lineWidth=2.8;
+ ctx.lineCap='round';
+ ctx.beginPath();
+ ctx.moveTo(cue.x,cue.y);
+ ctx.lineTo(ax,ay);
+ ctx.stroke();
+
+ const angle=Math.atan2(ay-cue.y,ax-cue.x);
+ ctx.fillStyle='#f5d762';
+ drawArrowHead(ctx,ax,ay,angle,9);
+
+ ctx.restore();
+ ctx.fillStyle='#f5d762';
+ ctx.font='13px sans-serif';
+ ctx.textAlign='left';
+ ctx.fillText(Math.round(spd)+' px/s', ax+10, ay+6);
+}
+
+function drawBall(b){
+ ctx.save();
+ ctx.translate(b.x,b.y);
+ ctx.beginPath();
+ ctx.arc(0,0,R,0,Math.PI*2);
+ ctx.fillStyle=b.color;
+ ctx.fill();
+ ctx.strokeStyle=b.cue?'#7a7a7a':'rgba(255,255,255,0.85)';
+ ctx.lineWidth=2;
+ ctx.stroke();
+
+ ctx.fillStyle='rgba(255,255,255,0.25)';
+ ctx.beginPath();
+ ctx.arc(-R*0.35,-R*0.35,R*0.45,0,Math.PI*2);
+ ctx.fill();
+
+ if(b.cue){
+   ctx.fillStyle='#9aa0a6';
+   ctx.beginPath();
+   ctx.arc(0,0,R*0.3,0,Math.PI*2);
+   ctx.fill();
+ } else if(b.number>0){
+   ctx.fillStyle=luminance(b.color)>0.6?'#1a1a1a':'#f5f5f5';
+   ctx.font='bold 11px sans-serif';
+   ctx.textAlign='center';
+   ctx.textBaseline='middle';
+   ctx.fillText(b.number,0,1);
+ }
+ ctx.restore();
+}
+
+function render(){
+ ctx.clearRect(0,0,W,H);
+
+ ctx.fillStyle='#4a3728';
+ ctx.fillRect(0,0,W,H);
+
+ ctx.fillStyle='#14532d';
+ ctx.fillRect(R,R,W-2*R,H-2*R);
+
+ ctx.strokeStyle='#0e3b18';
+ ctx.lineWidth=4;
+ ctx.strokeRect(R,R,W-2*R,H-2*R);
+
+ ctx.fillStyle='#050505';
+ for(const p of POCKETS){
+   ctx.beginPath();
+   ctx.arc(p.x,p.y,POT_R,0,Math.PI*2);
+   ctx.fill();
+ }
+
+ if(dragging) drawAim();
+
+ for(const b of balls){
+   if(!b.active||b.potted) continue;
+   drawBall(b);
+ }
+}
+
+function onDown(e){
+ e.preventDefault();
+ const p=pointerPos(e);
+ if(dragging) return;
+ if(!allResting()) return;
+ const cue=findCue();
+ if(!cue) return;
+ if(Math.hypot(p.x-cue.x,p.y-cue.y)>R*1.6) return;
+ dragging=true;
+ dragStart={x:cue.x,y:cue.y};
+ dragCur={x:cue.x,y:cue.y};
+ render();
+}
+
+function onMove(e){
+ if(!dragging) return;
+ e.preventDefault();
+ const p=pointerPos(e);
+ dragCur.x=Math.max(0,Math.min(W,p.x));
+ dragCur.y=Math.max(0,Math.min(H,p.y));
+ render();
+}
+
+function onUp(e){
+ if(!dragging) return;
+ dragging=false;
+ const p=dragCur;
+ let dx=dragStart.x-p.x;
+ let dy=dragStart.y-p.y;
+ let spd=Math.hypot(dx,dy)*POWER_SCALE;
+ if(spd>=MIN_SHOOT_SPEED){
+   if(spd>MAX_CUE_SPEED){
+     const s=MAX_CUE_SPEED/spd;
+     dx*=s;
+     dy*=s;
+     spd=MAX_CUE_SPEED;
+   }
+   const cue=findCue();
+   if(cue){
+     cue.vx=dx;
+     cue.vy=dy;
+   }
+ }
+ render();
+}
+
+canvas.addEventListener('mousedown',onDown);
+canvas.addEventListener('touchstart',onDown,{passive:false});
+canvas.addEventListener('mousemove',onMove);
+canvas.addEventListener('touchmove',onMove,{passive:false});
+window.addEventListener('mouseup',onUp);
+window.addEventListener('touchend',onUp);
+
+document.getElementById('resetBtn').addEventListener('click',()=>{
+ resume();
+ resetBalls();
+});
+
+window.sim={
+ W,
+ H,
+ R,
+ reset:resetBalls,
+ step,
+ state,
+ shoot,
+ pause,
+ resume
+};
+
+resume();
+resetBalls();
+</script>
+</body>
+</html>

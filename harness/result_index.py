@@ -7,7 +7,7 @@ from pathlib import Path
 import sqlite3
 import threading
 
-from . import config
+from . import config, throughput
 
 _LOCK = threading.Lock()
 _SCHEMA = 1
@@ -116,7 +116,7 @@ def _load(db):
                 meta[model] = value
             elif kind == "metrics" and value:
                 last_key = (rid, model, task)
-                current["results"].append({**value, "score": {}, "model_meta": meta.get(model, {})})
+                current["results"].append({**throughput.refresh(value), "score": {}, "model_meta": meta.get(model, {})})
             elif kind == "score" and current["results"]:
                 last = current["results"][-1]
                 if last_key == (rid, model, task):

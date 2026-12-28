@@ -13,7 +13,7 @@
     const path = key(location.pathname);
     const name = path.split('/').pop();
     const parent = path.split('/').at(-2);
-    const nearby = {stories:'stories', models:'family', tasks:'discriminate', runs:'history'};
+    const nearby = {stories:'stories', models:'family', tasks:'tasks', runs:'history'};
     const target = name.startsWith('compare--') ? 'compare' :
       name === 'families' ? 'family' : name === 'organize' ? 'families-edit' :
       Object.hasOwn(nearby, parent) ? nearby[parent] : null;
@@ -28,7 +28,7 @@
       else a.removeAttribute('aria-current');
     }
     for (const g of groups) g.classList.toggle('current', g.contains(selected || null));
-    if (selected) button.setAttribute('aria-label', 'Menu, current section: ' + selected.textContent);
+    if (selected) button.setAttribute('aria-label', 'Menu, current section: ' + (selected.querySelector('span')?.textContent || selected.textContent));
   }
   function closeGroups(except) {
     for (const g of groups) if (g !== except) g.open = false;
@@ -37,11 +37,14 @@
     button.hidden = !small.matches;
     button.setAttribute('aria-expanded', String(open));
     menu.hidden = small.matches && !open;
-    if (!open) closeGroups();
+    if (!open) {closeGroups();menu.scrollTop=0;}
   }
   button.addEventListener('click', () => expand(menu.hidden));
   for (const g of groups) g.addEventListener('toggle', () => {
-    if (g.open) closeGroups(g);
+    if (g.open) {
+      closeGroups(g);
+      if (small.matches) menu.scrollTop += g.getBoundingClientRect().top-menu.getBoundingClientRect().top-8;
+    }
   });
   nav.addEventListener('keydown', e => {
     if (e.key !== 'Escape') return;
@@ -54,10 +57,22 @@
       button.focus();
     }
   });
-  document.addEventListener('click', e => {
-    if (!nav.contains(e.target) || e.target.closest('a')) expand(false);
+  function dismiss(event) {
+    const target = event.target;
+    if (!nav.contains(target) || (event.type === 'click' && target.closest('a'))) {
+      expand(false);
+      return;
+    }
+    if (event.type === 'click') closeGroups(target.closest('.nav-group'));
+  }
+  document.addEventListener('pointerdown', dismiss, true);
+  document.addEventListener('click', dismiss, true);
+  window.addEventListener('blur', () => {
+    if (document.activeElement?.tagName === 'IFRAME') expand(false);
   });
-  nav.addEventListener('focusin', e => closeGroups(e.target.closest('details')));
+  nav.addEventListener('focusin', e => {
+    if (!small.matches) closeGroups(e.target.closest('details'));
+  });
   nav.addEventListener('focusout', e => {
     if (e.relatedTarget && !nav.contains(e.relatedTarget)) expand(false);
   });

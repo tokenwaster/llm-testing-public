@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Maze Bots</title>
+<style>
+  body {margin:0;font-family:sans-serif;background:#f0f0f0;}
+  #maze {position:relative;width:400px;height:400px;background:#fff;}
+  #maze svg {position:absolute;top:0;left:0;}
+  .bot {fill:hsl(0,0%,0%);r:8;}
+  #completed,#timer {margin:10px;font-size:18px;}
+  #reset {padding:5px 10px;font-size:14px;cursor:pointer;}
+</style>
+</head>
+<body>
+<div id="maze"></div>
+<div id="completed">0</div>
+<div id="timer">0</div>
+<button id="reset">Reset</button>
+<script>
+class XorShift32 {
+  constructor(seed) {
+    this.x = (seed>>>0)||123456789;
+  }
+  next() {
+    let x=this.x;
+    x^=x<<13;
+    x^=x>>>17;
+    x^=x<<5;
+    this.x=x>>>0;
+    return this.x/0x100000000;
+  }
+}
+
+let rows=15,cols=15;
+let prng;
+let cells;
+let currentTick=0;
+let lastArrivalTick=null;
+let frozen=false;
+
+const game={
+  elapsed:0,
+  size:{rows,cols},
+  spawn:{r:0,c:0},
+  exit:{r:0,c:0},
+  walls:function(r,c){return {n:true,e:true,s:true,w:true};},
+  bots:[]
+};
+window.game=game;
+
+function generateMaze(rows,cols,prng){
+  const cells=[];
+  for(let r=0;r<rows;r++){
+    cells[r]= [];
+    for(let c=0;c<cols;c++) cells[r][c]={n:true,e:true,s:true,w:true};
+  }
+  const visited=Array.from({length:rows},()=>Array(cols).fill(false));
+  const startR=Math.floor(prng.next()*rows);
+  const startC=Math.floor(prng.next()*cols);
+  const stack=[[startR,startC]];
+  visited[startR][startC]=true;
+  const dirs=[
+    {dr:-1,dc:0,wall:'n',opposite:'s'},
+    {dr:0,dc:1,wall:'e',opposite:'w'},
+    {dr:1,dc:0,wall:'s',opposite:'n'},
+    {dr:0,dc:-1,wall:'w',opposite:'e'}
+  ];
+  while(stack.length>0){
+    const[r,c]=stack[stack.length-1];
+    const neighbors=[];
+    for(const d of dirs){
+      const nr=r+d.dr,nc=c+d.dc;
+      if(nr>=0&&nr<rows&&nc>=0&&nc<cols&&!visited[nr][nc])
+        neighbors.push(d);
+    }
+    if(neighbors.length>0){
+      for(let i=0;i<neighbors.length;i++){
+        const j=Math.floor(prng.next()*(neighbors.length-i))+i;
+        [neighbors[i],neighbors[j]]= [neighbors[j],neighbors[i]];
+      }
+      const chosen=neighbors[0];
+      const nr=r+chosen.dr,nc=c+chosen.dc;
+      cells[r][c][chosen.wall]=false;
+      cells[nr][nc][chosen.opposite]=false;
+      visited[nr][nc]=true;
+      stack.push([nr,nc]);
+    }else{
+      stack.pop();
+    }
+  }
+  let exitR,exitC;
+  do{
+    exitR=Math.floor(prng.next()*rows);
+    exitC=Math.floor(prng.next()*cols);
+  }while(exitR===startR&&exitC===startC);
+  return {cells,rows,cols,startR,startC,exitR,exitC};
+}
+
+function createMazeSVG(){
+  const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');
+  svg.setAttribute('width','400');
+  svg.setAttribute('height','400');
+  document.getElementById('maze').innerHTML='';
+  document.getElementById('maze').appendChild(svg);
+  const cellSize=400/cols;
+  for(let r=0;r<rows;r++){
+    for(let c=0;c<cols;c++){
+      const cell=cells[r][c];
+      const x=c*cellSize,y=r*cellSize;
+      if(cell.n){
+        const line=document.createElementNS('http://www.w3.org/2000/svg','line');
+        line.setAttribute('x1',x);line.setAttribute('y1',y);
+        line.setAttribute('x2',x+cellSize);line.setAttribute('y2',y);
+        line.setAttribute('stroke','black');line.setAttribute('stroke-width','2');
+        svg.appendChild(line);
+      }
+      if(cell.e){
+        const line=document.createElementNS('http://www.w3.org/2000/svg','line');
+        line.setAttribute('x1',x+cellSize);line.setAttribute('y1',y);
+        line.setAttribute('x2',x+cellSize);line.setAttribute('y2',y+cellSize);
+        line.setAttribute('stroke','black');line.setAttribute('stroke-width','2');
+        svg.appendChild(line);
+      }
+      if(cell.s){
+        const line=document.createElementNS('http://www.w3.org/2000/svg','line');
+        line.setAttribute('x1',x);line.setAttribute('y1',y+cellSize);
+        line.setAttribute('x2',x+cellSize);line.setAttribute('y2',y+cellSize);
+        line.setAttribute('stroke','black');line.setAttribute('stroke-width','2');
+        svg.appendChild(line);
+      }
+      if(cell.w){
+        const line=document.createElementNS('http://www.w3.org/2000/svg','line');
+        line.setAttribute('x1',x);line.setAttribute('y1',y);
+        line.setAttribute('x2',x);line.setAttribute('y2',y+cellSize);
+        line.setAttribute('stroke','black');line.setAttribute('stroke-width','2');
+        svg.appendChild(line);
+      }
+    }
+  }
+}
+
+function getBotColor(i){
+  const hue=(i/24)*360;
+  return `hsl(${hue},70%,60%)`;
+}
+
+function onBotTransitionEnd(e){
+  const idx=parseInt(e.target.getAttribute('data-bot-index'),10);
+  const bot=game.bots[idx];
+  if(bot.targetIdx!==null){
+    bot.cellIdx=bot.targetIdx;
+    bot.targetIdx=null;
+    bot.moving=false;
+    const cell=bot.path[bot.cellIdx];
+    if(cell.r===game.exit.r&&cell.c===game.exit.c){
+      if(bot.finishTick===null) bot.finishTick=currentTick;
+    }
+  }
+}
+
+game.reset=function(seed){
+  const s=seed!==undefined?seed:0;
+  prng=new XorShift32(s);
+  currentTick=0;
+  lastArrivalTick=null;
+  frozen=false;
+
+  const maze=generateMaze(rows,cols,prng);
+  cells=maze.cells;
+  rows=maze.rows;
+  cols=maze.cols;
+
+  game.size={rows,cols};
+  game.spawn={r:maze.startR,c:maze.startC};
+  game.exit={r:maze.exitR,c:maze.exitC};
+  game.walls=function(r,c){return cells[r][c];};
+
+  const botDirOrders=[];
+  for(let i=0;i<24;i++){
+    const arr=[0,1,2,3];
+    for(let j=0;j<4;j++){
+      const idx=Math.floor(prng.next()*(4-j))+j;
+      [arr[j],arr[idx]]= [arr[idx],arr[j]];
+    }
+    botDirOrders.push(arr);
+  }
+
+  createMazeSVG();
+
+  const mazeSvg=document.querySelector('#maze svg');
+  game.bots=[];
+  for(let i=0;i<24;i++){
+    const bot={
+      path:[{r:maze.startR,c:maze.startC}],
+      deadEnds:[],
+      finishTick:null,
+      cellIdx:0,
+      moving:false,
+      targetIdx:null,
+      targetX:0,targetY:0,
+      directionOrder:botDirOrders[i]
+    };
+    game.bots.push(bot);
+
+    const el=document.createElementNS('http://www.w3.org/2000/svg','circle');
+    el.setAttribute('id',`bot${i}`);
+    el.setAttribute('data-bot-index',i);
+    el.setAttribute('r','8');
+    el.setAttribute('fill',getBotColor(i));
+    el.setAttribute('cx','0');
+    el.setAttribute('cy','0');
+    el.style.position='absolute';
+    el.style.left='0px';
+    el.style.top='0px';
+    el.style.transition='transform 0.2s ease-out';
+    el.addEventListener('transitionend',onBotTransitionEnd);
+    mazeSvg.appendChild(el);
+
+    const cellSize=400/cols;
+    const initX=(maze.startC+0.5)*cellSize;
+    const initY=(maze.startR+0.5)*cellSize;
+    el.style.transform=`translate(${initX}px,${initY}px)`;
+  }
+
+  document.getElementById('timer').textContent='0';
+  document.getElementById('completed').textContent='0';
+  game.elapsed=0;
+};
+
+game.tick=function(n){
+  if(frozen) return;
+  for(let t=0;t<n;t++){
+    currentTick++;
+    for(let i=0;i<24;i++){
+      const bot=game.bots[i];
+      if(bot.finishTick!==null) continue;
+
+      const curCell=bot.path[bot.cellIdx];
+      if(curCell.r===game.exit.r&&curCell.c===game.exit.c){
+        if(bot.finishTick===null) bot.finishTick=currentTick;
+        continue;
+      }
+
+      const curWalls=game.walls(curCell.r,curCell.c);
+      const dirOrder=bot.directionOrder;
+      let moved=false;
+
+      for(const dir of dirOrder){
+        let nr=curCell.r,nc=curCell.c;
+        if(dir===0) nr--; // N
+        else if(dir===1) nc++; // E
+        else if(dir===2) nr++; // S
+        else if(dir===3) nc--; // W
+
+        if(nr<0||nr>=rows||nc<0||nc>=cols) continue;
+        const wallKey=dir===0?'n':dir===1?'e':dir===2?'s':'w';
+        if(curWalls[wallKey]) continue;
+
+        const neighbor={r:nr,c:nc};
+        if(bot.deadEnds.some(d=>d.r===nr&&d.c===nc)) continue;
+
+        const pathIndices=bot.path.map((p,idx)=>p.r===nr&&p.c===nc?idx:-1).filter(x=>x!==-1);
+        if(pathIndices.length>0){
+          const firstIdx=pathIndices[0];
+          if(firstIdx===bot.cellIdx-1){
+            // backtrack to previous cell
+            bot.targetIdx=firstIdx;
+            bot.moving=true;
+            const cellSize=400/cols;
+            bot.targetX=(nc+0.5)*cellSize;
+            bot.targetY=(nr+0.5)*cellSize;
+            const el=document.getElementById(`bot${i}`);
+            el.style.transform=`translate(${bot.targetX}px,${bot.targetY}px)`;
+            el.style.transition='transform 0.2s ease-out';
+            moved=true;
+            break;
+          }else{
+            continue;
+          }
+        }
+
+        if(neighbor.r===game.exit.r&&neighbor.c===game.exit.c){
+          bot.path.push(neighbor);
+          bot.cellIdx=bot.path.length-1;
+          bot.finishTick=currentTick;
+          bot.moving=false;
+          const cellSize=400/cols;
+          bot.targetX=(neighbor.c+0.5)*cellSize;
+          bot.targetY=(neighbor.r+0.5)*cellSize;
+          const el=document.getElementById(`bot${i}`);
+          el.style.transform=`translate(${bot.targetX}px,${bot.targetY}px)`;
+          el.style.transition='transform 0s ease-out';
+          moved=true;
+          break;
+        }
+
+        // forward move
+        bot.targetIdx=bot.path.length;
+        bot.path.push(neighbor);
+        bot.moving=true;
+        const cellSize=400/cols;
+        bot.targetX=(nc+0.5)*cellSize;
+        bot.targetY=(nr+0.5)*cellSize;
+        const el=document.getElementById(`bot${i}`);
+        el.style.transform=`translate(${bot.targetX}px,${bot.targetY}px)`;
+        el.style.transition='transform 0.2s ease-out';
+        moved=true;
+        break;
+      }
+
+      if(!moved){
+        if(!(curCell.r===game.exit.r&&curCell.c===game.exit.c)){
+          if(!bot.deadEnds.some(d=>d.r===curCell.r&&d.c===curCell.c))
+            bot.deadEnds.push({r:curCell.r,c:curCell.c});
+          if(bot.cellIdx>0){
+            bot.targetIdx=bot.cellIdx-1;
+            const prevCell=bot.path[bot.cellIdx-1];
+            const cellSize=400/cols;
+            bot.targetX=(prevCell.c+0.5)*cellSize;
+            bot.targetY=(prevCell.r+0.5)*cellSize;
+            const el=document.getElementById(`bot${i}`);
+            el.style.transform=`translate(${bot.targetX}px,${bot.targetY}px)`;
+            el.style.transition='transform 0.2s ease-out';
+            bot.moving=true;
+          }else{
+            bot.moving=false;
+          }
+        }else{
+          bot.moving=false;
+        }
+      }
+    } // end bot loop
+
+    let comp=0;
+    for(const b of game.bots)if(b.finishTick!==null)comp++;
+    if(comp===24&&lastArrivalTick===null){
+      lastArrivalTick=currentTick;
+      frozen=true;
+    }
+    game.elapsed=frozen?lastArrivalTick:currentTick;
+    document.getElementById('timer').textContent=game.elapsed;
+    document.getElementById('completed').textContent=comp;
+  } // end tick loop
+};
+
+// initialize
+game.reset();
+</script>
+</body>
+</html>

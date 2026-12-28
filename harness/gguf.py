@@ -128,6 +128,11 @@ def read_meta(path: Path) -> dict:
     return out
 
 
+def nemotron_precision(meta):
+    if meta.get("general.architecture") == "nemotron_h_moe":
+        return {19: "IQ2_XXS", 39: "NVFP4"}.get(meta.get("general.file_type"))
+
+
 def _kv_components(path: "Path", meta: dict) -> dict | None:
     arch = meta.get("general.architecture")
     if not arch:
@@ -168,6 +173,19 @@ def _kv_components(path: "Path", meta: dict) -> dict | None:
     swa_width = (p("attention.key_length_swa") or kdim) + (p("attention.value_length_swa") or vdim)
     state, inner = p("ssm.state_size", 0), p("ssm.inner_size", 0)
     conv = max(0, p("ssm.conv_kernel", 1) - 1) * (inner + 2 * p("ssm.group_count", 0) * state)
+    if arch == "dory2":
+        kinds = p("layer_pattern", "")
+        start, count = p("input_layer_count"), p("recurrent_layer_count")
+        if (not isinstance(kinds, str) or len(kinds) != layers or set(kinds) - set("M*-")
+                or not isinstance(start, int) or not isinstance(count, int)
+                or not (0 <= start < start + count <= layers) or not isinstance(kvh, int)):
+            return None
+        kinds = kinds[:start] + kinds[start:start + count] * 2 + kinds[start + count:]
+        cached = len(kinds)
+        recurrent = [kind == "M" for kind in kinds]
+        heads_by_layer = [kvh if kind == "*" else 0 for kind in kinds]
+        m = p("ssm.householder_count", 1)
+        conv = (p("ssm.conv_kernel", 1) - 1) * (m * inner + (m + 1) * p("ssm.group_count", 0) * state)
     per_tok = fixed = 0
     for i in range(cached):
         is_recurrent = recurrent[i] if recurrent is not None else interval and (i + 1) % interval
@@ -179,7 +197,7 @@ def _kv_components(path: "Path", meta: dict) -> dict | None:
         else:
             per_tok += heads_by_layer[i] * (kdim + vdim) * 2
     weights = path.stat().st_size
-    quant = re.split(r"[-.]", path.stem)[-1] if "-" in path.stem else "?"
+    quant = nemotron_precision(meta) or (re.split(r"[-.]", path.stem)[-1] if "-" in path.stem else "?")
     return {"weights": weights, "per_tok": per_tok, "fixed": fixed,
             "native": native, "sliding": sliding, "quant": quant}
 

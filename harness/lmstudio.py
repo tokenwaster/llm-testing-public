@@ -157,8 +157,14 @@ def _instance_row(info, identifier, pin):
             or not isinstance(key, str) or key.casefold() not in aliases
             or not isinstance(indexed, str) or indexed.casefold() not in aliases):
         raise WeightError("Loaded instance does not match the pinned local GGUF")
+    quant = info.get("quantization")
+    if pin.get("exact_file"):
+        if indexed != pin["gguf_file"]:
+            raise WeightError("Loaded file differs from the exact GGUF pin")
+        if quant is None:
+            quant = pin["quantization"]
     return {"key": key, "architecture": info.get("architecture"), "publisher": info.get("publisher"),
-            "max_context_length": info.get("maxContextLength"), "quantization": info.get("quantization"),
+            "max_context_length": info.get("maxContextLength"), "quantization": quant,
             "size_bytes": info.get("sizeBytes"), "loaded_instances": [
                 {"id": identifier, "config": {"context_length": info.get("contextLength"),
                                                "parallel": info.get("parallel")}}]}
@@ -229,7 +235,9 @@ def verified_info(model, identifier, pin=None):
                    if any(i.get("id") == identifier for i in row.get("loaded_instances", []))]
     except (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise WeightError("Cannot verify the loaded LM Studio instance") from exc
-    if not matches and pin.get("sdk_instance") == identifier:
+    if pin.get("exact_file") and pin.get("sdk_instance") != identifier:
+        raise WeightError("Missing SDK receipt for the exact GGUF file")
+    if (pin.get("exact_file") or not matches) and pin.get("sdk_instance") == identifier:
         matches = [_loaded_variant(identifier, pin)]
     if len(matches) != 1:
         raise WeightError("Missing or ambiguous loaded LM Studio instance")
@@ -282,11 +290,18 @@ def load_model(model_id: str, progress=print,
                model=None, pin=None) -> float | None:
     if pin is not None:
         from .quantization import WeightError
+        exact_file = bool(model and model_id == pin.get("gguf_file") == model.gguf_file)
         if (not identifier or model is None or model_id != model.model
-                or not model_id.casefold().endswith("@" + model.quantization.casefold())
+                or not (exact_file or model_id.casefold().endswith("@" + model.quantization.casefold()))
                 or model_id.casefold() not in {alias.casefold() for alias in pin["aliases"]}):
             raise WeightError("An exact registered model key and instance ID are required")
         sdk = _variant_sdk()
+        if exact_file:
+            from . import gguf
+            from .quantization import pinned_path
+            if not sdk or gguf.nemotron_precision(gguf.read_meta(pinned_path(model))) != model.quantization:
+                raise WeightError("Exact Nemotron file requires SDK and matching GGUF metadata")
+            pin["exact_file"] = True
         if sdk:
             t0 = now_ms()
             _load_variant(model, pin, identifier, context_length, gpu_offload, sdk)

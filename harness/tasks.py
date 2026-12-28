@@ -23,6 +23,7 @@ class Task:
     checker_timeout_s: int = config.CHECKER_TIMEOUT_S
     content_hash: str = ""
     staging: bool = False
+    selected_for: tuple[str, ...] | None = None
 
     @property
     def scoring_type(self) -> str:
@@ -37,6 +38,10 @@ class Task:
     def setup_dir(self) -> Path | None:
         p = self.path / "setup"
         return p if p.is_dir() else None
+
+
+def tasks_for(model, tasks):
+    return [t for t in tasks if getattr(t, "selected_for", None) is None or model.name in t.selected_for]
 
 
 def display_id(task_id):

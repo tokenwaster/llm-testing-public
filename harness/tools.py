@@ -29,12 +29,20 @@ TOOL_DEFS = [
     {
         "name": "run_python",
         "description": ("Run a Python file from your workspace and get its stdout/stderr and exit code. "
-                        "Use this to test your work before finishing."),
+                        "Use run_pytest for tests. Child processes and shell commands are unavailable."),
         "parameters": {"type": "object", "properties": {
             "path": {"type": "string", "description": "Relative path of the .py file to run"},
             "args": {"type": "array", "items": {"type": "string"},
                      "description": "Optional command-line arguments"},
         }, "required": ["path"]},
+    },
+    {
+        "name": "run_pytest",
+        "description": ("Collect and run workspace tests with pytest. Omit path to discover all tests. "
+                        "Returns failures and a summary. Test side effects are discarded."),
+        "parameters": {"type": "object", "properties": {
+            "path": {"type": "string", "description": "Relative test file or directory, e.g. tests"},
+        }, "required": []},
     },
 ]
 
@@ -70,17 +78,31 @@ def execute_tool(workspace: Path, name: str, args: dict, *, deadline=None) -> st
             p.write_bytes(args["content"].encode("utf-8"))
             return f"OK: wrote {len(args['content'])} chars to {args['path']}"
 
-        if name == "run_python":
-            p = _resolve(workspace, args["path"])
+        if name in ("run_python", "run_pytest"):
+            pytest_mode = name == "run_pytest"
+            if pytest_mode and set(args) - {"path"}:
+                raise ValueError("run_pytest accepts only a workspace path")
+            p = workspace.resolve() if pytest_mode and args.get("path", ".") == "." else _resolve(workspace, args["path"])
             if not p.exists():
                 return f"ERROR: file not found: {args['path']}"
-            if not p.is_file() or p.suffix.lower() != ".py":
+            if not (pytest_mode and p.is_dir()) and (not p.is_file() or p.suffix.lower() != ".py"):
                 raise ValueError("Expected a Python script")
             budget = config.TOOL_RUN_TIMEOUT_S
             if deadline is not None:
                 budget = min(budget, max(0, deadline - time.monotonic()))
-            output = isolation.run_python(workspace, p, [str(a) for a in args.get("args", [])],
-                                          budget)
+                if budget <= 0:
+                    return "ERROR: tool deadline expired"
+            if pytest_mode:
+                output = isolation.run_python(workspace, p, [], budget, pytest_mode=True)
+                if len(output) > config.TOOL_OUTPUT_LIMIT:
+                    marker = "\n...\n"
+                    tail = config.TOOL_OUTPUT_LIMIT // 2
+                    return output[:config.TOOL_OUTPUT_LIMIT - tail - len(marker)] + marker + output[-tail:]
+            else:
+                output = isolation.run_python(workspace, p, [str(a) for a in args.get("args", [])],
+                                              budget)
+                if p.name.startswith("test_") or p.name.endswith("_test.py"):
+                    output += "\nrun_python executes a script. Use run_pytest to collect tests and see pass/fail counts."
             return output[:config.TOOL_OUTPUT_LIMIT]
 
         return f"ERROR: unknown tool '{name}'"

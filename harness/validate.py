@@ -65,6 +65,11 @@ def validate_models(models=None) -> list[str]:
     names: dict[str, str] = {}
     for m in models:
         w = f"{m.source_file or m.name}"
+        if m.runtime != "default":
+            from .standalone import configuration_error
+            error = configuration_error(m)
+            if error:
+                out.append(f"{w}: {error}")
         if not m.sampling_settable:
             why = m.unsettable_reason
             if m.temperature is not None:
@@ -118,6 +123,12 @@ def validate_models(models=None) -> list[str]:
                        f"the creator page the values came from, or the numbers have "
                        f"no provenance")
         _check_route(w, m, out)
+        if m.paid_task:
+            try:
+                paid = m.for_task(m.paid_task["id"])
+                _check_route(w, paid, out)
+            except (KeyError, TypeError, ValueError, AttributeError) as exc:
+                out.append(f"{w}: invalid paid task route ({exc})")
         for i, eq in enumerate(m.sampling_equivalent or []):
             if not isinstance(eq, dict):
                 out.append(f"{w}: sampling_equivalent[{i}] must be a mapping of "

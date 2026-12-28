@@ -28,7 +28,7 @@ _EFFORT_DOCS = {
          "claude-opus-4-7": "xhigh"}),
     ("openai", "https://api.moonshot.ai/v1"): (
         "Moonshot API", "https://platform.kimi.ai/docs/guide/use-reasoning-effort",
-        {"kimi-k3.1-pro": "max"}),
+        {"kimi-k3.1-pro": "max", "kimi-k3.2-flash": "max"}),
     ("openai", "https://api.openai.com/v1"): (
         "OpenAI API", "https://developers.openai.com/api/docs/guides/reasoning",
         {"gpt-6.3-astra": "medium"}),
@@ -44,6 +44,10 @@ def effort_policy(model):
     route = (getattr(model, "base_url", "") or "").rstrip("/")
     transport, source, levels = _EFFORT_DOCS.get((provider, route), ("", "", {}))
     default = levels.get(getattr(model, "model", ""))
+    checked = _EFFORT_CHECKED
+    if default and model.model == "kimi-k3.2-flash":
+        source = "https://platform.kimi.ai/docs/guide/kimi-k3-2-flash-quickstart"
+        checked = "2026-12-26"
     cli = provider in ("claude-cli", "codex-cli")
     extra = getattr(model, "extra", None) or {}
     if cli:
@@ -62,7 +66,7 @@ def effort_policy(model):
              "Inherited · level unknown")
     return dict(label=label, requested=chosen or "inherited", default=default,
                 transport=transport if default else "", source=source if default else "",
-                checked=_EFFORT_CHECKED if default else "", cli=cli)
+                checked=checked if default else "", cli=cli)
 
 
 def effort_record(model):
@@ -206,6 +210,7 @@ def setup(model, history, manifests, local):
     if len(verified) > 1 or (not verified and observed_quants - {quant}):
         file, size, quant = "", None, None
     commands = []
+    dory = getattr(model, "runtime", "") == "llama.cpp-dory2"
     if usable and model and model.local and type(size) is int and size > 0:
         for profile, category in (("Coding", "coding-python"), ("Reasoning", "reasoning"),
                                   ("General", "long-context")):
@@ -221,7 +226,12 @@ def setup(model, history, manifests, local):
             flags = " ".join(f"--{_FLAGS[k]} {v}" for k, v in settings.items() if k in _FLAGS)
             name = PurePosixPath(file).name
             ctx = min(32768, model.context_length or 32768)
+            if dory:
+                ctx = 65536
             cmd = f'llama-server --model "./{name}" --parallel 1 --ctx-size {ctx}'
+            if dory:
+                cmd += (' --jinja --reasoning on --flash-attn on --no-context-shift'
+                        ' --override-kv "dory2.num_loops=int:2,dory2.recurrent_kv_cache_mode=str:per_loop"')
             if flags:
                 cmd += " " + flags
             from .adapters import _lmstudio_param_names
@@ -242,7 +252,7 @@ def setup(model, history, manifests, local):
     records = [dict(profile=category.capitalize(), sampling=payload, budget=budget, count=n)
                for (category, payload, budget), n in observed.most_common()]
     return dict(file=file, size=size, quant=quant, link=link, revision=source_revision(file, size),
-                records=records,
+                records=records, dory=dory,
                 verified=len(verified) == 1, conflict=bool((registered[0] or verified) and not usable),
                 identifier=model.model if usable else "", loads=loads, commands=commands,
                 max_tokens=getattr(model, "max_tokens", None) if usable else None)
